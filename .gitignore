@@ -37,3 +37,7 @@ __pycache__/
 .sindexer/
 .rust-indexer/
 .worktrees/
+
+.qoder/
+rules.json
+rules.md
