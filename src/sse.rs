@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 /// Context for token verification on streaming responses.
 pub struct StreamVerifyCtx {
     pub tier_name: String,
+    /// Model that answered on the wire; may differ from the requested route.
+    pub served_model: String,
     /// Rate-limit state key (`provider,model` route). Successes must reset
     /// the exact key that 429s dirty, which is per model, not per provider.
     pub ratelimit_key: String,
@@ -135,6 +137,28 @@ impl SseFrameDecoder {
 
     pub fn pending_bytes(&self) -> usize {
         self.buf.len()
+    }
+
+    /// Parse the pending buffer as the stream's final frame.
+    ///
+    /// A frame is recoverable only when the buffer ends with a newline, so it
+    /// contains at least one complete line. A buffer that ends mid-line is a
+    /// genuinely partial read, not a lost tail, and stays discarded. An
+    /// oversized frame put the decoder into discard mode, so its tail stays
+    /// discarded too.
+    pub fn finish(&mut self) -> Vec<SseFrame> {
+        if self.discard_until_boundary {
+            self.buf.clear();
+            return Vec::new();
+        }
+
+        if self.buf.last() != Some(&b'\n') {
+            return Vec::new();
+        }
+
+        let frame = parse_frame(&self.buf);
+        self.buf.clear();
+        frame.into_iter().collect()
     }
 }
 
@@ -341,5 +365,45 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].event.as_deref(), Some("update"));
         assert_eq!(frames[0].data, "1234");
+    }
+
+    #[test]
+    fn finish_recovers_complete_frame_without_trailing_blank_line() {
+        let mut decoder = SseFrameDecoder::new();
+
+        assert!(decoder.push(b"data: {\"ok\":true}\n").is_empty());
+        let frames = decoder.finish();
+
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].event, None);
+        assert_eq!(frames[0].data, "{\"ok\":true}");
+        assert_eq!(decoder.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn finish_does_not_emit_partial_line() {
+        let mut decoder = SseFrameDecoder::new();
+
+        assert!(decoder.push(b"data: {\"ok\":tr").is_empty());
+        assert!(decoder.finish().is_empty());
+    }
+
+    #[test]
+    fn finish_on_drained_decoder_is_a_no_op() {
+        let mut decoder = SseFrameDecoder::new();
+
+        assert_eq!(decoder.push(b"data: done\n\n").len(), 1);
+        assert!(decoder.finish().is_empty());
+        assert_eq!(decoder.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn finish_is_a_no_op_while_discarding_until_boundary() {
+        let mut decoder = SseFrameDecoder::new();
+
+        let malformed = vec![b'x'; MAX_PENDING_BYTES + 1];
+        assert!(decoder.push(&malformed).is_empty());
+        assert!(decoder.finish().is_empty());
+        assert_eq!(decoder.pending_bytes(), 0);
     }
 }

@@ -115,11 +115,21 @@ On a new task, enumerate its pieces before touching the work, reading only
 what the briefs need: owned paths, entry points, and acceptance commands.
 Send every piece that can be stated as a bounded `codex-ccr-worker` order with
 its own scope, owned files or surface, acceptance check, and finish line; a
-one-piece task is still delegated. Keep only live conversation, cross-piece
-judgment, credentials or other irreversible actions, live-service
-coordination, tools the worker infrastructure cannot reach, and final
-integration with the parent. Size, file count, elapsed time, and effort
-already spent are not the criterion.
+one-piece task is still delegated. Path, symbol, and entry-point discovery is
+a bounded read-only worker brief, not parent exploration: a parent grep, a
+file read for orientation, or broad shell discovery is a delegated piece that
+was not delegated. Source audit, patch authoring, test running, log and
+evidence collection, and drafting findings are worker work even when the
+parent could do them faster. Route judgment-heavy pieces to the judgment tier
+below; send the remaining bounded pieces to `codex-ccr-worker`. Parent-only
+work is a closed list: live conversation, credentials or other irreversible
+action, live-service coordination, parent-harness-only capability, final
+accept/reject/commit/merge, and cross-piece conflict resolution. Size, file
+count, elapsed time, and effort already spent are not the criterion.
+
+`create_thread` and native Codex child tasks are never a delegation
+mechanism; `Workers:` means a `codex-ccr-worker` run or the named judgment
+tier.
 
 State the split before launching: which pieces are workers, which remain with
 the parent, and under which condition. Launch the workers before doing parent
@@ -127,14 +137,98 @@ work, send independent pieces concurrently, and do not ask permission to
 launch a worker the user's task already authorizes. Do not collapse several
 delegable pieces into one broader interactive pass because they share a theme.
 
+Split the request at the start of every actionable user turn, before any
+progress-making tool. The split is internal launch context: it belongs in the
+briefs you write and in the project receipt, never in the conversation. Each
+brief states its owned surface, its acceptance evidence, its finish line, and
+the parent-only boundary the worker must not cross: live conversation,
+credentials or other irreversible action, live-service coordination,
+parent-harness-only capability, final accept/reject/commit/merge, and
+cross-piece conflict resolution. Answer the user in prose, one sentence on the
+split and one on the outcome; never emit a decomposition, ledger, plan block,
+policy markup, XML, or heading text as an artifact.
+
+Fan out before exploring. Launch every independent brief in one concurrent
+batch before any parent-side read or synthesis; a single-threaded start is a
+defect. Give each brief an explicit harvest deadline sized to the question.
+At that deadline, or when its evidence is sufficient, kill the worker and take
+its saved events, partial report, and salvage record; a partial answer now
+beats a complete answer later. Do not wait for a worker once the decision no
+longer depends on it. New user instructions extend or replace briefs, and
+never collapse an active fan-out into parent-side single-threaded work.
+
+Run nontrivial goals as a campaign. Stage one is research: many concurrent
+workers, each with one question and one source universe, local evidence first
+(memory leaves, rollout summaries, `evidence/` receipts, session rollouts) and
+online research as its own lane. A research brief names its question, its
+source universe, and the citations it must return; it does not need exact file
+paths, because finding the evidence is the work. Stage two is a concrete build
+plan synthesized from that evidence, with owned paths, interfaces, and
+acceptance commands. Stage three is implementation fan-out against the plan,
+where exact owned paths and acceptance evidence are mandatory. Do not answer
+your own research questions single-threaded, and do not write a plan without
+local evidence.
+
+Every parent terminal action maps to `Parent-only` or to launching and
+accepting a worker. An action that maps to neither is delegated, not
+justified. While workers run, the parent may prepare independent briefs or
+wait; it may not silently take over a delegated piece. At synthesis, cite
+each worker run beside the parent's independent verification and record the
+consolidated result in the project receipt.
+
+On the maintainer's Mac, fresh offline worker briefs and offline read-only
+resumes first use the launcher-level Qoder lane: Qoder CLI `DeepSeek-Flash`
+(`dfmodel`, DeepSeek V4.1 Flash) with maximum reasoning. Read-only briefs
+expose only Read/Glob/Grep. Briefs launched with `--write-workspace` and one
+or more `--owned-path` declarations run in an isolated git worktree with
+Read/Glob/Grep/Write/Edit, no Bash or network, and only the declared paths
+are applied back; out-of-scope changes are rejected and the worker falls back
+to the MiniMax-first CCR chain. A clean Qoder result bypasses the Responses
+listener; network, write-workspace without `--owned-path`, disabled, and
+unclean tasks use that chain directly as a worker brief, never parent
+execution. Qoder ineligibility changes the selected worker lane, never the
+decision to delegate: command-requiring verify or repair briefs pass
+`--no-qoder-primary` and run on the MiniMax-first chain, while offline source
+audits and scoped patch generation use Qoder first. Qoder has no synthetic
+attempt-count budget; local concurrency, task deadlines, explicit opt-out,
+and real provider errors govern execution. Qoder never enters `Router.tiers`
+or the shared fallback policy.
+
+### Judgment-tier sub-agents
+
+Gemini 4 through the Antigravity CLI (`agy`), pinned to `gemini-4-neon-high`
+per call, is the opt-in judgment tier for delegated sub-agents; it is a
+judgment tier, not a bulk work tier.
+Use it for bounded review, architecture and tradeoff analysis, adjudicating
+ambiguous or conflicting evidence, and independent verification. Keep
+implementation volume, mechanical edits, and broad searches on the bulk
+worker lane. It is a delegation tier, not a CCR route: it never enters
+`Router.tiers` or the shared fallback policy, so it cannot silently become a
+fallback or consume worker capacity. Pin the model and effort per call
+(`gemini-4-neon-high` for every judgment call; Argon is not a routing
+target), set an explicit print timeout, and treat the structured report as
+evidence; the parent keeps the decision and final integration.
+
+The code-review bot's Gemini 3.8 Flash (`gemini-3-8-flash`) profile is being
+retired; Gemini 4 is not a substitute for that bulk review volume.
+
+On the maintainer's Mac, `agy` is at `~/.local/bin/agy`. Check
+`command -v agy` and `agy models` before relying on it; the interactive model
+default is not a policy. Use a disposable worktree when the judgment call must
+not write, and see
+[docs/worker-inspection.md](docs/worker-inspection.md#judgment-tier-sub-agents)
+for the canonical invocation and control surface.
+
 ### Deterministic brief contract
 
-Every brief is mechanically executable and states one bounded outcome, the
-exact owned files or surface, the exact acceptance command or commands, the
-report evidence the worker must produce, and an explicit stop condition. A
-brief that leaves the worker to choose a scope, locate the right files, or
-weigh cross-piece tradeoffs is not a brief: the parent splits it further or
-keeps it. Ambiguity is never delegated.
+Every build brief is mechanically executable and states one bounded outcome,
+the exact owned files or surface, the exact acceptance command or commands,
+the report evidence the worker must produce, and an explicit stop condition. A
+build brief that leaves the worker to choose a scope, locate the right files,
+or weigh cross-piece tradeoffs is not a brief: the parent splits it further or
+keeps it. A research brief is different: it names one question and one source
+universe, and locating the evidence inside that universe is the worker's job,
+not a scope defect. Ambiguity about the deliverable is never delegated.
 
 The worker executes exactly one brief. It does not decide whether it is a
 worker, does not re-plan the parent task, and does not decompose its own
@@ -165,7 +259,7 @@ service activation, and mechanism changes. When synthesizing, cite the worker
 run ID and state the parent verification beside it; never restate a worker
 verdict as the parent's finding.
 
-<worker_inspection>
+### Worker inspection commands
 Use `ccr-rust workers list --limit 5` and `ccr-rust workers show RUN --json`
 to inspect native `codex-ccr-worker` artifacts without loading full JSONL
 transcripts, then summarize adoption with `ccr-worker-usage --days 7`
@@ -177,7 +271,6 @@ path; `latest` can change when other workers start. For progress, use
 EVENT_CURSOR --max-chars 2000`. Completion and final reports are claims, not
 verified success; inspect failed commands and verify the resulting diff and
 tests. See `docs/worker-inspection.md` for limits and exit semantics.
-</worker_inspection>
 
 ## Validation Expectations
 
@@ -185,7 +278,7 @@ Run at least the relevant unit or integration tests for the area you changed. Fo
 
 Integration tests use mocked upstreams, so prefer updating those over inventing ad hoc manual checks. Use `scripts/quality.py --coverage` for measured source coverage and `--mutation` only as an explicit, potentially long diagnostic.
 
-Installing a newly built CLI does not itself require restarting a live listener. Coordinate activation with `scripts/ccr_wait_idle.py` (or the installed wrappers' default idle-gated `restart`) so an active LLM turn is not interrupted. Use `restart-now` only for an explicit emergency.
+After `cargo install --path . --force`, run the idle-gated restart (`ccr-service-restart <service> --wait 5m`, which gates on `ccr-wait-idle`) and verify the listener serves the new binary in the same turn so active LLM turns are not interrupted; do not stop at the install. Use `restart-now` only for an explicit emergency.
 
 ## Pitfalls
 

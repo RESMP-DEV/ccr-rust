@@ -300,6 +300,16 @@ pub struct Provider {
     #[serde(default, alias = "modelPricing")]
     pub model_pricing: HashMap<String, ModelPricing>,
 
+    /// Provider-level model alias map.
+    ///
+    /// Maps a requested model id to the upstream model id this provider
+    /// actually serves, so a retired model name can be aliased onto its
+    /// successor without changing client pins. The lookup happens at
+    /// dispatch time and takes precedence over the built-in canonicalization
+    /// rules. Every target must be listed in this provider's `models` list.
+    #[serde(default, rename = "modelMap", alias = "model_map")]
+    pub model_map: HashMap<String, String>,
+
     /// Upstream API protocol for this provider.
     ///
     /// - `openai` (default): send OpenAI-compatible `/chat/completions` requests.
@@ -618,6 +628,17 @@ pub struct RouterConfig {
     #[serde(default)]
     #[serde(rename = "ignoreDirect")]
     pub ignore_direct: bool,
+
+    /// Make explicit `provider,model` requests strict: only the requested
+    /// route is attempted, and no fallback tier can serve the request. The
+    /// caller can also opt in per request with the `x-ccr-strict-model` header
+    /// or the `strict:` model prefix. Unpinned requests still use the normal
+    /// tier chain. Cannot be combined with `ignoreDirect` (rejected at config
+    /// load): `ignoreDirect` disables the explicit routes this requires.
+    /// Default: false.
+    #[serde(default)]
+    #[serde(rename = "strictDirect")]
+    pub strict_direct: bool,
 
     /// Explicit tier ordering for cascading fallback.
     /// If present, overrides automatic tier construction from default/background/think.

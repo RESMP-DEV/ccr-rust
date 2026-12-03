@@ -88,6 +88,111 @@ pub async fn stream_response_translated(
         let mut ended_with_timeout = false;
         let mut saw_openai_terminal = false;
         let mut upstream_completed_cleanly = true;
+        let mut forwarded;
+        let mut upstream_ended = false;
+
+        // Both frames returned by push() and the final frame recovered by
+        // finish() must take exactly the same path, so the per-frame body
+        // lives here instead of being duplicated at the flush site.
+        macro_rules! handle_translated_frame {
+            ($frame:expr) => {{
+                let frame = $frame;
+                let json_str = frame.data.trim();
+                if json_str == "[DONE]" {
+                    saw_openai_terminal = true;
+                    continue;
+                }
+                if json_str.is_empty() {
+                    continue;
+                }
+
+                // Try to parse as OpenAI stream chunk
+                if let Ok(chunk) = serde_json::from_str::<OpenAIStreamChunk>(json_str) {
+                    // Accumulate usage info
+                    if let Some(ref usage) = chunk.usage {
+                        input_tokens = usage.prompt_tokens;
+                        output_tokens = usage.completion_tokens;
+                        cache_read_input_tokens = usage
+                            .prompt_tokens_details
+                            .as_ref()
+                            .and_then(|details| details.get("cached_tokens"))
+                            .and_then(|value| value.as_u64())
+                            .or(cache_read_input_tokens);
+                        reasoning_tokens = usage
+                            .completion_tokens_details
+                            .as_ref()
+                            .and_then(|details| details.get("reasoning_tokens"))
+                            .and_then(|value| value.as_u64())
+                            .or(reasoning_tokens);
+                    }
+
+                    let was_first = translation_state.is_first;
+                    let events =
+                        translate_stream_chunk_to_anthropic(&chunk, &mut translation_state);
+                    saw_openai_terminal |= translation_state.finish_reason.is_some();
+                    if was_first {
+                        first_token_time = Some(std::time::Instant::now());
+                    }
+                    last_token_time = Some(std::time::Instant::now());
+
+                    for event in events {
+                        let event_json = serde_json::to_string(&event).unwrap_or_default();
+                        let sse_data =
+                            format!("event: {}\ndata: {}\n\n", event.event_type, event_json);
+
+                        if tx.capacity() == 0 {
+                            record_stream_backpressure();
+                        }
+                        if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
+                            upstream_completed_cleanly = false;
+                            break;
+                        }
+                        forwarded = true;
+                    }
+
+                    if let Some(choice) = chunk.choices.first() {
+                        if let Some(ref content) = choice.delta.content {
+                            accumulated_content.push_str(content);
+                        }
+                        if let Some(ref reasoning) = choice.delta.reasoning_content {
+                            accumulated_reasoning.push_str(reasoning);
+                            _has_reasoning = true;
+                        }
+                        if let Some(ref tool_calls) = choice.delta.tool_calls {
+                            for tc in tool_calls {
+                                let idx = tc.index;
+                                while accumulated_tool_calls.len() <= idx {
+                                    accumulated_tool_calls.push((
+                                        String::new(),
+                                        String::new(),
+                                        String::new(),
+                                    ));
+                                }
+                                if let Some(ref id) = tc.id {
+                                    accumulated_tool_calls[idx].0.clone_from(id);
+                                }
+                                if let Some(ref func) = tc.function {
+                                    if let Some(ref name) = func.name {
+                                        accumulated_tool_calls[idx].1.clone_from(name);
+                                    }
+                                    if let Some(ref args) = func.arguments {
+                                        accumulated_tool_calls[idx].2.push_str(args);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Pass through frames that don't parse as OpenAI chunks.
+                    let sse_data = frame.to_sse_string();
+                    if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
+                        upstream_completed_cleanly = false;
+                        break;
+                    }
+                    forwarded = true;
+                }
+            }};
+        }
 
         loop {
             tokio::select! {
@@ -104,113 +209,14 @@ pub async fn stream_response_translated(
                 }
                 chunk = stream.next() => {
                     let Some(chunk) = chunk else {
-                        upstream_completed_cleanly &= saw_openai_terminal;
+                        upstream_ended = true;
                         break;
                     };
                     match chunk {
                         Ok(bytes) => {
-                            let mut forwarded = false;
+                            forwarded = false;
                             for frame in decoder.push(&bytes) {
-                                let json_str = frame.data.trim();
-                                if json_str == "[DONE]" {
-                                    saw_openai_terminal = true;
-                                    continue;
-                                }
-                                if json_str.is_empty() {
-                                    continue;
-                                }
-
-                                // Try to parse as OpenAI stream chunk
-                                if let Ok(chunk) =
-                                    serde_json::from_str::<OpenAIStreamChunk>(json_str)
-                                {
-                                    // Accumulate usage info
-                                    if let Some(ref usage) = chunk.usage {
-                                        input_tokens = usage.prompt_tokens;
-                                        output_tokens = usage.completion_tokens;
-                                        cache_read_input_tokens = usage
-                                            .prompt_tokens_details
-                                            .as_ref()
-                                            .and_then(|details| details.get("cached_tokens"))
-                                            .and_then(|value| value.as_u64())
-                                            .or(cache_read_input_tokens);
-                                        reasoning_tokens = usage
-                                            .completion_tokens_details
-                                            .as_ref()
-                                            .and_then(|details| details.get("reasoning_tokens"))
-                                            .and_then(|value| value.as_u64())
-                                            .or(reasoning_tokens);
-                                    }
-
-                                    let was_first = translation_state.is_first;
-                                    let events =
-                                        translate_stream_chunk_to_anthropic(&chunk, &mut translation_state);
-                                    saw_openai_terminal |= translation_state.finish_reason.is_some();
-                                    if was_first {
-                                        first_token_time = Some(std::time::Instant::now());
-                                    }
-                                    last_token_time = Some(std::time::Instant::now());
-
-                                    for event in events {
-                                        let event_json =
-                                            serde_json::to_string(&event).unwrap_or_default();
-                                        let sse_data = format!(
-                                            "event: {}\ndata: {}\n\n",
-                                            event.event_type, event_json
-                                        );
-
-                                        if tx.capacity() == 0 {
-                                            record_stream_backpressure();
-                                        }
-                                        if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
-                                            upstream_completed_cleanly = false;
-                                            break;
-                                        }
-                                        forwarded = true;
-                                    }
-
-                                    if let Some(choice) = chunk.choices.first() {
-                                        if let Some(ref content) = choice.delta.content {
-                                            accumulated_content.push_str(content);
-                                        }
-                                        if let Some(ref reasoning) = choice.delta.reasoning_content
-                                        {
-                                            accumulated_reasoning.push_str(reasoning);
-                                            _has_reasoning = true;
-                                        }
-                                        if let Some(ref tool_calls) = choice.delta.tool_calls {
-                                            for tc in tool_calls {
-                                                let idx = tc.index;
-                                                while accumulated_tool_calls.len() <= idx {
-                                                    accumulated_tool_calls.push((
-                                                        String::new(),
-                                                        String::new(),
-                                                        String::new(),
-                                                    ));
-                                                }
-                                                if let Some(ref id) = tc.id {
-                                                    accumulated_tool_calls[idx].0.clone_from(id);
-                                                }
-                                                if let Some(ref func) = tc.function {
-                                                    if let Some(ref name) = func.name {
-                                                        accumulated_tool_calls[idx].1.clone_from(name);
-                                                    }
-                                                    if let Some(ref args) = func.arguments {
-                                                        accumulated_tool_calls[idx].2.push_str(args);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // Pass through frames that don't parse as OpenAI chunks.
-                                    let sse_data = frame.to_sse_string();
-                                    if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
-                                        upstream_completed_cleanly = false;
-                                        break;
-                                    }
-                                    forwarded = true;
-                                }
+                                handle_translated_frame!(frame);
                             }
                             if forwarded {
                                 idle_deadline = tokio::time::Instant::now() + idle_timeout;
@@ -235,6 +241,15 @@ pub async fn stream_response_translated(
 
         if ended_with_timeout {
             return;
+        }
+
+        if upstream_ended {
+            forwarded = false;
+            for frame in decoder.finish() {
+                handle_translated_frame!(frame);
+            }
+            let _ = forwarded;
+            upstream_completed_cleanly &= saw_openai_terminal;
         }
 
         // Send final stop events
@@ -327,6 +342,8 @@ pub async fn stream_response_translated(
                     usage.output_tokens,
                     cache_read,
                     0,
+                    Some(ctx.served_model.as_str()),
+                    usage.reasoning_tokens.unwrap_or(0),
                 );
                 verify_token_usage(&ctx.tier_name, ctx.local_estimate, input_tokens);
                 if let Some(cost) = ctx.pricing.and_then(|p| {
@@ -409,6 +426,7 @@ pub async fn stream_anthropic_response_with_tracking(
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(buffer_size);
     let tier_name = verify_ctx.tier_name.clone();
+    let served_model = verify_ctx.served_model.clone();
     let local_estimate = verify_ctx.local_estimate;
     let pricing = verify_ctx.pricing;
 
@@ -420,6 +438,7 @@ pub async fn stream_anthropic_response_with_tracking(
         let mut output_tokens: u64 = 0;
         let mut cache_read_tokens: u64 = 0;
         let mut cache_creation_tokens: u64 = 0;
+        let mut reasoning_tokens: u64 = 0;
         let mut accumulated_content_len: usize = 0;
         // TTFT/throughput timing
         let stream_start = verify_ctx.stream_start;
@@ -430,6 +449,133 @@ pub async fn stream_anthropic_response_with_tracking(
         let mut ended_with_timeout = false;
         let mut saw_message_stop = false;
         let mut upstream_completed_cleanly = true;
+        let mut forwarded;
+        let mut upstream_ended = false;
+
+        // Both frames returned by push() and the final frame recovered by
+        // finish() must take exactly the same path, so the per-frame body
+        // lives here instead of being duplicated at the flush site.
+        macro_rules! handle_anthropic_frame {
+            ($frame:expr) => {{
+                let frame = $frame;
+                let json_str = frame.data.trim();
+                if json_str == "[DONE]" || json_str.is_empty() {
+                    continue;
+                }
+
+                let event_kind = serde_json::from_str::<serde_json::Value>(json_str)
+                    .ok()
+                    .and_then(|event| {
+                        event
+                            .get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    });
+                saw_message_stop |= frame.event.as_deref() == Some("message_stop")
+                    || event_kind.as_deref() == Some("message_stop");
+
+                // Parse Anthropic SSE events to extract usage.
+                // message_start reports usage under
+                // `message.usage` (input plus cache splits);
+                // message_delta reports a top-level `usage`
+                // (cumulative output, and input or cache fields
+                // on some providers). Positive values win so a
+                // later event never zeroes an earlier report.
+                if let Ok(event) = serde_json::from_str::<serde_json::Value>(json_str) {
+                    let usage_sources = [
+                        event.get("usage"),
+                        event.get("message").and_then(|m| m.get("usage")),
+                    ];
+                    for usage in usage_sources.into_iter().flatten() {
+                        if let Some(input) = usage.get("input_tokens").and_then(|v| v.as_u64()) {
+                            if input > 0 {
+                                input_tokens = input;
+                            }
+                        }
+                        if let Some(output) = usage.get("output_tokens").and_then(|v| v.as_u64()) {
+                            if output > 0 {
+                                output_tokens = output;
+                            }
+                        }
+                        if let Some(read) = usage
+                            .get("cache_read_input_tokens")
+                            .and_then(|v| v.as_u64())
+                        {
+                            if read > 0 {
+                                cache_read_tokens = read;
+                            }
+                        }
+                        if let Some(creation) = usage
+                            .get("cache_creation_input_tokens")
+                            .and_then(|v| v.as_u64())
+                        {
+                            if creation > 0 {
+                                cache_creation_tokens = creation;
+                            }
+                        }
+                        let reported =
+                            crate::router::usage_metrics::anthropic_reasoning_tokens(usage);
+                        reasoning_tokens = reasoning_tokens.max(reported);
+                    }
+
+                    // Also track content length for estimation fallback
+                    if let Some(delta) = event.get("delta") {
+                        if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
+                            if first_token_time.is_none() && !text.is_empty() {
+                                first_token_time = Some(std::time::Instant::now());
+                            }
+                            if !text.is_empty() {
+                                last_token_time = Some(std::time::Instant::now());
+                            }
+                            accumulated_content_len += text.len();
+                        }
+                    }
+                    if let Some(content_block) = event.get("content_block") {
+                        if let Some(text) = content_block.get("text").and_then(|v| v.as_str()) {
+                            if first_token_time.is_none() && !text.is_empty() {
+                                first_token_time = Some(std::time::Instant::now());
+                            }
+                            if !text.is_empty() {
+                                last_token_time = Some(std::time::Instant::now());
+                            }
+                            accumulated_content_len += text.len();
+                        }
+                    }
+                }
+
+                // Apply response transformers if chain is not empty
+                let output_frame = if !chain.is_empty() {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) {
+                        if let Ok(transformed) = chain.apply_response(value) {
+                            serde_json::to_string(&transformed)
+                                .unwrap_or_else(|_| json_str.to_string())
+                        } else {
+                            json_str.to_string()
+                        }
+                    } else {
+                        json_str.to_string()
+                    }
+                } else {
+                    json_str.to_string()
+                };
+
+                // Reconstruct SSE frame
+                let sse_data = if let Some(event_type) = &frame.event {
+                    format!("event: {}\ndata: {}\n\n", event_type, output_frame)
+                } else {
+                    format!("data: {}\n\n", output_frame)
+                };
+
+                if tx.capacity() == 0 {
+                    record_stream_backpressure();
+                }
+                if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
+                    upstream_completed_cleanly = false;
+                    break;
+                }
+                forwarded = true;
+            }};
+        }
 
         loop {
             tokio::select! {
@@ -446,121 +592,14 @@ pub async fn stream_anthropic_response_with_tracking(
                 }
                 chunk = stream.next() => {
                     let Some(chunk) = chunk else {
-                        upstream_completed_cleanly &= saw_message_stop;
+                        upstream_ended = true;
                         break;
                     };
                     match chunk {
                         Ok(bytes) => {
-                            let mut forwarded = false;
+                            forwarded = false;
                             for frame in decoder.push(&bytes) {
-                                let json_str = frame.data.trim();
-                                if json_str == "[DONE]" || json_str.is_empty() {
-                                    continue;
-                                }
-
-                                let event_kind = serde_json::from_str::<serde_json::Value>(
-                                    json_str,
-                                )
-                                .ok()
-                                .and_then(|event| {
-                                    event
-                                        .get("type")
-                                        .and_then(serde_json::Value::as_str)
-                                        .map(str::to_string)
-                                });
-                                saw_message_stop |= frame.event.as_deref() == Some("message_stop")
-                                    || event_kind.as_deref() == Some("message_stop");
-
-                                // Parse Anthropic SSE events to extract usage.
-                                // message_start reports usage under
-                                // `message.usage` (input plus cache splits);
-                                // message_delta reports a top-level `usage`
-                                // (cumulative output, and input or cache fields
-                                // on some providers). Positive values win so a
-                                // later event never zeroes an earlier report.
-                                if let Ok(event) = serde_json::from_str::<serde_json::Value>(json_str) {
-                                    let usage_sources = [
-                                        event.get("usage"),
-                                        event.get("message").and_then(|m| m.get("usage")),
-                                    ];
-                                    for usage in usage_sources.into_iter().flatten() {
-                                        if let Some(input) = usage.get("input_tokens").and_then(|v| v.as_u64()) {
-                                            if input > 0 {
-                                                input_tokens = input;
-                                            }
-                                        }
-                                        if let Some(output) = usage.get("output_tokens").and_then(|v| v.as_u64()) {
-                                            if output > 0 {
-                                                output_tokens = output;
-                                            }
-                                        }
-                                        if let Some(read) = usage.get("cache_read_input_tokens").and_then(|v| v.as_u64()) {
-                                            if read > 0 {
-                                                cache_read_tokens = read;
-                                            }
-                                        }
-                                        if let Some(creation) = usage.get("cache_creation_input_tokens").and_then(|v| v.as_u64()) {
-                                            if creation > 0 {
-                                                cache_creation_tokens = creation;
-                                            }
-                                        }
-                                    }
-
-                                    // Also track content length for estimation fallback
-                                    if let Some(delta) = event.get("delta") {
-                                        if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
-                                            if first_token_time.is_none() && !text.is_empty() {
-                                                first_token_time = Some(std::time::Instant::now());
-                                            }
-                                            if !text.is_empty() {
-                                                last_token_time = Some(std::time::Instant::now());
-                                            }
-                                            accumulated_content_len += text.len();
-                                        }
-                                    }
-                                    if let Some(content_block) = event.get("content_block") {
-                                        if let Some(text) = content_block.get("text").and_then(|v| v.as_str()) {
-                                            if first_token_time.is_none() && !text.is_empty() {
-                                                first_token_time = Some(std::time::Instant::now());
-                                            }
-                                            if !text.is_empty() {
-                                                last_token_time = Some(std::time::Instant::now());
-                                            }
-                                            accumulated_content_len += text.len();
-                                        }
-                                    }
-                                }
-
-                                // Apply response transformers if chain is not empty
-                                let output_frame = if !chain.is_empty() {
-                                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) {
-                                        if let Ok(transformed) = chain.apply_response(value) {
-                                            serde_json::to_string(&transformed).unwrap_or_else(|_| json_str.to_string())
-                                        } else {
-                                            json_str.to_string()
-                                        }
-                                    } else {
-                                        json_str.to_string()
-                                    }
-                                } else {
-                                    json_str.to_string()
-                                };
-
-                                // Reconstruct SSE frame
-                                let sse_data = if let Some(event_type) = &frame.event {
-                                    format!("event: {}\ndata: {}\n\n", event_type, output_frame)
-                                } else {
-                                    format!("data: {}\n\n", output_frame)
-                                };
-
-                                if tx.capacity() == 0 {
-                                    record_stream_backpressure();
-                                }
-                                if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
-                                    upstream_completed_cleanly = false;
-                                    break;
-                                }
-                                forwarded = true;
+                                handle_anthropic_frame!(frame);
                             }
                             if forwarded {
                                 idle_deadline = tokio::time::Instant::now() + idle_timeout;
@@ -583,6 +622,15 @@ pub async fn stream_anthropic_response_with_tracking(
 
         if ended_with_timeout {
             return;
+        }
+
+        if upstream_ended {
+            forwarded = false;
+            for frame in decoder.finish() {
+                handle_anthropic_frame!(frame);
+            }
+            let _ = forwarded;
+            upstream_completed_cleanly &= saw_message_stop;
         }
 
         // Anthropic-style usage reports the uncached prompt slice in
@@ -628,6 +676,8 @@ pub async fn stream_anthropic_response_with_tracking(
             final_output_tokens,
             cache_read_tokens,
             cache_creation_tokens,
+            Some(served_model.as_str()),
+            reasoning_tokens,
         );
         verify_token_usage(&tier_name, local_estimate, raw_prompt_tokens);
         if let Some(cost) = pricing.and_then(|p| {
@@ -1021,7 +1071,7 @@ mod tests {
         assert_eq!(usage["reasoning_tokens"], 3);
     }
 
-    fn tracked_context(
+    pub(super) fn tracked_context(
         tracker: &std::sync::Arc<crate::ratelimit::RateLimitTracker>,
     ) -> (
         crate::sse::StreamVerifyCtx,
@@ -1033,6 +1083,7 @@ mod tests {
             .expect("admission fixture");
         let context = crate::sse::StreamVerifyCtx {
             tier_name: "provider".to_string(),
+            served_model: "model-v1".to_string(),
             ratelimit_key: "provider,model".to_string(),
             ratelimit_generation: tracker.generation("provider,model"),
             local_estimate: 1,
@@ -1143,6 +1194,133 @@ data: [DONE]
         let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024).await;
 
         assert!(!tracker.has_backoff("provider,model"));
+    }
+
+    #[tokio::test]
+    async fn translated_stream_recovers_unterminated_final_tool_call_delta() {
+        let first = serde_json::json!({
+            "id": "chatcmpl-tail",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "toolu_tail",
+                        "type": "function",
+                        "function": {"name": "Read", "arguments": "{\"file_path\":"}
+                    }]
+                },
+                "finish_reason": null
+            }]
+        });
+        let last = serde_json::json!({
+            "id": "chatcmpl-tail",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "function": {"arguments": "\"/tmp/a.py\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        // The final delta has a complete data line but no blank-line terminator.
+        let payload = format!("data: {first}\n\ndata: {last}\n");
+        let byte_stream: BoxByteStream =
+            Box::pin(futures::stream::iter([Ok::<Bytes, reqwest::Error>(
+                Bytes::from(payload),
+            )]));
+
+        let response =
+            stream_response_translated(byte_stream, 8, None, "test-model", TransformerChain::new())
+                .await;
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let events: Vec<serde_json::Value> = body
+            .split("\n\n")
+            .filter_map(|frame| {
+                frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .and_then(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+            })
+            .collect();
+
+        let arguments: String = events
+            .iter()
+            .filter(|event| event["type"] == "content_block_delta")
+            .filter(|event| event["delta"]["type"] == "input_json_delta")
+            .filter_map(|event| event["delta"]["partial_json"].as_str())
+            .collect();
+        assert_eq!(arguments, "{\"file_path\":\"/tmp/a.py\"}");
+
+        let stop_reason = events
+            .iter()
+            .find(|event| event["type"] == "message_delta")
+            .and_then(|event| event["delta"]["stop_reason"].as_str());
+        assert_eq!(stop_reason, Some("tool_use"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_recovers_unterminated_final_tool_call_delta() {
+        let tracker = std::sync::Arc::new(crate::ratelimit::RateLimitTracker::new());
+        let (context, _admission) = tracked_context(&tracker);
+        let payload = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_tail\",\"name\":\"Read\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":7}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"/tmp/a.py\\\"}\"}}\n",
+        );
+        let byte_stream: BoxByteStream =
+            Box::pin(futures::stream::iter([Ok::<Bytes, reqwest::Error>(
+                Bytes::from(payload),
+            )]));
+
+        let response = stream_anthropic_response_with_tracking(
+            byte_stream,
+            8,
+            context,
+            TransformerChain::new(),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let events: Vec<serde_json::Value> = body
+            .split("\n\n")
+            .filter_map(|frame| {
+                frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .and_then(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+            })
+            .collect();
+
+        let arguments: String = events
+            .iter()
+            .filter(|event| event["type"] == "content_block_delta")
+            .filter(|event| event["delta"]["type"] == "input_json_delta")
+            .filter_map(|event| event["delta"]["partial_json"].as_str())
+            .collect();
+        assert_eq!(arguments, "{\"file_path\":\"/tmp/a.py\"}");
+
+        let stop_reason = events
+            .iter()
+            .find(|event| event["type"] == "message_delta")
+            .and_then(|event| event["delta"]["stop_reason"].as_str());
+        assert_eq!(stop_reason, Some("tool_use"));
     }
 
     #[tokio::test]
@@ -1476,3 +1654,7 @@ data: [DONE]
         );
     }
 }
+
+#[cfg(test)]
+#[path = "streaming_reasoning_tests.rs"]
+mod streaming_reasoning_tests;

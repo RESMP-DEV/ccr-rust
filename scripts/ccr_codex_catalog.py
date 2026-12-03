@@ -13,79 +13,82 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CATALOG = Path.home() / ".codex" / "ccr-live-model-catalog.json"
-SOURCE_SLUG = "glm-5.3"
+# The metadata donor for every generated entry. It is the model CCR serves as
+# its canonical Z.AI coding-plan primary, and 2026-11-23 moved it from
+# glm-5.3 to glm-5.4. The donor must exist in the live catalog with its own
+# real capability fields: the builder never clones another model's context
+# window, modalities, or effort labels onto a slug that has no entry of its
+# own, because a cloned profile would assert capability fields nobody
+# measured. A live catalog without a glm-5.4 entry therefore fails the sync
+# with a structured error instead of writing a fabricated glm-5.4 profile.
+SOURCE_SLUG = "glm-5.4"
 GLM_REASONING_EFFORTS = ("low", "high", "max")
 
-ENTRIES: tuple[dict[str, str], ...] = (
-    {
-        "slug": "ccr-primary",
-        "display_name": "CCR Primary (GLM 5.3)",
-        "description": "Stable CCR primary alias; metadata mirrors the current GLM 5.3 primary tier.",
-    },
-    {
-        "slug": "glm-5.3-flash",
-        "display_name": "GLM 5.3 Flash (Z.ai via CCR)",
-        "description": "GLM 5.3 Flash through the bare CCR alias; metadata mirrors GLM 5.3.",
-    },
-    {
-        "slug": "zai,glm-5.3-flash",
-        "display_name": "GLM 5.3 Flash (Z.ai via CCR)",
-        "description": "GLM 5.3 Flash through the explicit Z.ai CCR route; metadata mirrors GLM 5.3.",
-    },
-    {
-        "slug": "qwen3.8-flash",
-        "display_name": "Qwen 3.8 Flash (via CCR)",
-        "description": "Qwen 3.8 Flash through the bare CCR alias; metadata mirrors GLM 5.3 tool tuning.",
-    },
-    {
-        "slug": "qwen,qwen3.8-flash",
-        "display_name": "Qwen 3.8 Flash (via CCR)",
-        "description": "Qwen 3.8 Flash through the exact Qwen CCR route; metadata mirrors GLM 5.3 tool tuning.",
-    },
-    {
-        "slug": "qwen3.8-max",
-        "display_name": "Qwen 3.8 Max (via CCR)",
-        "description": "Qwen 3.8 Max through the bare CCR alias; metadata mirrors GLM 5.3 tool tuning.",
-    },
-    {
-        "slug": "qwen,qwen3.8-max",
-        "display_name": "Qwen 3.8 Max (via CCR)",
-        "description": "Qwen 3.8 Max through the exact Qwen CCR route; metadata mirrors GLM 5.3 tool tuning.",
-    },
-    {
-        "slug": "MiniMax-M3.1-Flash",
-        "display_name": "MiniMax M3.1 Flash (via CCR)",
-        "description": "MiniMax M3.1 Flash through the bare CCR alias; metadata mirrors GLM 5.3 tool tuning.",
-    },
-    {
-        "slug": "minimax,MiniMax-M3.1-Flash",
-        "display_name": "MiniMax M3.1 Flash (via CCR)",
-        "description": "MiniMax M3.1 Flash through the exact MiniMax CCR route; metadata mirrors GLM 5.3 tool tuning.",
-    },
-    {
-        "slug": "deepseek-v4.1-flash-1017",
-        "display_name": "DeepSeek V4.1 Flash 1017 (via CCR)",
-        "description": "Qwen's dated DeepSeek checkpoint through the bare CCR alias; metadata mirrors GLM 5.3 tool tuning.",
-    },
-    {
-        "slug": "qwen,deepseek-v4.1-flash-1017",
-        "display_name": "DeepSeek V4.1 Flash 1017 (via CCR)",
-        "description": "Qwen's dated DeepSeek checkpoint through the exact Qwen CCR route; metadata mirrors GLM 5.3 tool tuning.",
-    },
-    {
-        "slug": "deepseek-v4.1-flash",
-        "display_name": "DeepSeek V4.1 Flash (via CCR)",
-        "description": "Qwen's undated DeepSeek checkpoint through the bare CCR alias; metadata mirrors GLM 5.3 tool tuning.",
-    },
-    {
-        "slug": "qwen,deepseek-v4.1-flash",
-        "display_name": "DeepSeek V4.1 Flash (via CCR)",
-        "description": "Qwen's undated DeepSeek checkpoint through the exact Qwen CCR route; metadata mirrors GLM 5.3 tool tuning.",
-    },
-)
+
+def served_targets(policy: dict[str, Any] | None = None) -> dict[str, dict[str, str]]:
+    """Derive catalog targets from the governed policy so routes cannot drift.
+
+    A hardcoded target list silently rots: the 2026-11-23 cutover moved every
+    governed consumer to GLM-5.4 while the list still advertised retired
+    Qwen and DeepSeek checkpoints. Reading the policy makes a new route fail
+    the sync loudly instead of leaving a stale catalog behind.
+    """
+    if policy is None:
+        import ccr_fallback_policy
+
+        policy = ccr_fallback_policy.load_policy()
+    routes = set(policy.get("routes", []))
+    for consumer in policy.get("consumers", {}).values():
+        routes.update(consumer.get("direct_routes", []))
+    targets: dict[str, dict[str, str]] = {}
+    for route in sorted(routes):
+        provider, _, model = route.partition(",")
+        display_name, description = target_metadata(provider, model)
+        targets[route] = {"display_name": display_name, "description": description}
+        targets.setdefault(
+            model,
+            {
+                "display_name": display_name,
+                "description": description,
+            },
+        )
+    targets.setdefault(
+        "ccr-primary",
+        {
+            "display_name": "CCR Primary (GLM 5.4)",
+            "description": (
+                "Stable CCR primary alias; metadata mirrors the current GLM 5.4 "
+                "primary tier."
+            ),
+        },
+    )
+    return targets
+
+
+def target_metadata(provider: str, model: str) -> tuple[str, str]:
+    """Return the display name and provenance for one served model."""
+    if model == "glm-5.4":
+        return (
+            "GLM 5.4 (Z.ai via CCR)",
+            "GLM 5.4 via CCR. Z.AI declares 1M context, 128K max output, "
+            "and text/image/video/file input with text output; see "
+            "docs.z.ai/guides/llm/glm-5.4.",
+        )
+    return (
+        f"{model} (via CCR)",
+        f"{model} through the exact {provider} CCR route; metadata mirrors GLM 5.4.",
+    )
+
 
 RETIRED_SLUGS = frozenset(
     {
+        # 2026-11-23: GLM-5.4 supersedes GLM-5.3 and GLM-5.3 Flash as the
+        # Z.AI coding-plan model and the Z.AI vision head, so their slugs are
+        # no longer advertised routes.
+        "glm-5.3",
+        "zai,glm-5.3",
+        "glm-5.3-flash",
+        "zai,glm-5.3-flash",
         "glm-5.3-flashx",
         "zai,glm-5.3-flashx",
         "MiniMax-M3.1-Flash-Preview",
@@ -142,6 +145,7 @@ def catalog_sync(
     apply: bool = False,
     snapshot_root: Path | None = None,
     take_snapshot: bool = True,
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "catalog": str(path),
@@ -182,8 +186,8 @@ def catalog_sync(
         if result["errors"]:
             raise ValueError("; ".join(result["errors"]))
 
-        for target in ENTRIES:
-            slug = target["slug"]
+        for slug, metadata in served_targets(policy).items():
+            target = {"slug": slug, **metadata}
             matches = [entry for entry in models if entry.get("slug") == slug]
             derived = derive_entry(source, target)
             current = matches[0] if matches else None
@@ -192,6 +196,15 @@ def catalog_sync(
                 result["changes"].append({"action": action, "slug": slug})
             models = [entry for entry in models if entry.get("slug") != slug]
             models.append(derived)
+
+        target_slugs = set(served_targets(policy))
+        # Keep the donor even if a future policy drops its bare alias.
+        target_slugs.add(SOURCE_SLUG)
+        pruned = [entry for entry in models if entry.get("slug") in target_slugs]
+        stale = len(models) - len(pruned)
+        if stale:
+            result["changes"].append({"action": "prune", "count": stale})
+        models = pruned
 
         document["models"] = models
         if result["errors"]:

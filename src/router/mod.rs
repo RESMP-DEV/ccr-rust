@@ -21,6 +21,10 @@ pub use streaming::{
     stream_anthropic_response_with_tracking, stream_response_translated, BoxByteStream,
 };
 
+mod strict_model;
+
+mod selection;
+
 mod openai_compat;
 pub use openai_compat::handle_chat_completions;
 
@@ -411,6 +415,7 @@ fn note_rate_limited_tier(
 fn rate_limit_exhausted_response(
     retry_after: Option<std::time::Duration>,
     rate_limited_tiers: &[RateLimitedRoute],
+    strict_model: bool,
 ) -> Response {
     let details: Vec<_> = rate_limited_tiers
         .iter()
@@ -455,6 +460,9 @@ fn rate_limit_exhausted_response(
             .headers_mut()
             .insert("x-ccr-rate-limited-tiers", value);
     }
+    if strict_model {
+        strict_model::mark_response(&mut response);
+    }
     response
 }
 
@@ -470,72 +478,31 @@ pub async fn handle_messages(
 
     let mut request = request;
 
+    let resolved_model = match strict_model::resolve(config, &headers, &request.model) {
+        Ok(resolved) => resolved,
+        Err(error) => return error.into_response(),
+    };
+    if resolved_model.client_model != request.model {
+        request.model = resolved_model.client_model.clone();
+    }
+    let strict_model = resolved_model.strict.is_some();
+    let requested_model = resolved_model.requested_model.as_str();
+
     // Remember original stream flag; per-provider override is applied inside the tier loop
     let client_wants_stream = request.stream.unwrap_or(false);
 
-    // strictTierOrder keeps the configured tier list as a strict preference
-    // chain (first tier serves unless it fails, then the next in order)
-    // instead of EWMA-weighted reordering, which redistributes traffic by
-    // measured latency and shuffles equal/unmeasured tiers — fine for
-    // load-balanced peers, wrong for a deliberate quality-ordered fallback
-    // chain where a faster cheap model must not preempt a preferred one.
-    let mut ordered = if config.router().strict_tier_order {
-        let strict_order: Vec<(String, String)> = tiers
-            .iter()
-            .map(|t| (t.clone(), config.backend_abbreviation_with_config(t)))
-            .collect();
-        tracing::debug!(order = ?strict_order.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>(), "tier routing order (strict)");
-        strict_order
-    } else {
-        state.ewma_tracker.sort_tiers_with_config(&tiers, config)
-    };
-    let mut pinned_prefix_len = 0_usize;
-
-    // Check if the requested model explicitly targets a specific provider (e.g., "deepseek,deepseek-chat")
-    // If so, route directly to that provider instead of cascading through tiers
-    // (unless ignoreDirect is enabled)
-    let client_model = request.model.clone();
-    let requested_model = if client_model.contains(',') {
-        client_model.clone()
-    } else {
-        config
-            .router()
-            .model_aliases
-            .get(client_model.as_str())
-            .map(|target| target.route().to_string())
-            .unwrap_or(client_model)
-    };
-    if !config.router().ignore_direct && requested_model.contains(',') {
-        // Explicit provider,model - find matching tier and prioritize it
-        if let Some(pos) = ordered
-            .iter()
-            .position(|(tier, _)| tier == &requested_model)
-        {
-            // Move the requested tier to the front
-            let target = ordered.remove(pos);
-            ordered.insert(0, target);
-            pinned_prefix_len = pinned_prefix_len.max(1);
-            info!("Direct routing: {} moved to front", requested_model);
-        } else {
-            // Requested model not in tiers - try it directly as a single-tier request
-            let tier_name = state
-                .config
-                .backend_abbreviation_with_config(&requested_model);
-            ordered = vec![(requested_model.clone(), tier_name)];
-            pinned_prefix_len = pinned_prefix_len.max(1);
-            info!("Direct routing: {} (not in tier list)", requested_model);
-        }
-    } else if config.router().ignore_direct && requested_model.contains(',') {
-        info!(
-            "Ignoring direct routing request for {} (ignoreDirect=true)",
-            requested_model
-        );
-    }
+    let (mut ordered, mut pinned_prefix_len) =
+        selection::candidate_order(config, &state.ewma_tracker, &tiers, &resolved_model);
 
     // Check for web search
     if state.config.router().web_search.enabled && needs_web_search(&request) {
         strip_search_tags(&mut request);
-        if let Some(ref search_provider) = state.config.router().web_search.search_provider {
+        if strict_model {
+            info!(
+                "Web search provider suppressed for strict model request; \
+                 the search tier would be a different model"
+            );
+        } else if let Some(ref search_provider) = state.config.router().web_search.search_provider {
             // Prepend search provider as first tier
             ordered.insert(0, (search_provider.clone(), "search".to_string()));
             #[allow(unused_assignments)]
@@ -547,17 +514,21 @@ pub async fn handle_messages(
     }
 
     #[cfg(feature = "gp")]
-    let gp_plan = state.gp_router.as_ref().map(|gp_router| {
-        let active_streams = state.active_streams.load(Ordering::Relaxed);
-        gp_router.plan_rerank(
-            &ordered,
-            &request,
-            config,
-            active_streams,
-            state.max_streams,
-            pinned_prefix_len,
-        )
-    });
+    let gp_plan = if strict_model {
+        None
+    } else {
+        state.gp_router.as_ref().map(|gp_router| {
+            let active_streams = state.active_streams.load(Ordering::Relaxed);
+            gp_router.plan_rerank(
+                &ordered,
+                &request,
+                config,
+                active_streams,
+                state.max_streams,
+                pinned_prefix_len,
+            )
+        })
+    };
     #[cfg(feature = "gp")]
     if let Some(plan) = gp_plan.as_ref() {
         // strictTierOrder is a preference-chain contract: GP's latency/cost
@@ -569,10 +540,10 @@ pub async fn handle_messages(
         }
     }
 
-    let sticky_key = if config.router().sticky_sessions.enabled {
-        crate::stickiness::StickySessionTracker::conversation_key(&request)
-    } else {
+    let sticky_key = if strict_model || !config.router().sticky_sessions.enabled {
         None
+    } else {
+        crate::stickiness::StickySessionTracker::conversation_key(&request)
     };
     if let Some(key) = sticky_key.as_deref() {
         state
@@ -686,7 +657,7 @@ pub async fn handle_messages(
             !ordered.is_empty() && admission_deferred.len() == ordered.len();
         let pass_order: Vec<&(String, String)> = admission_ready
             .into_iter()
-            .chain(admission_deferred)
+            .chain(admission_deferred.iter().copied())
             .collect();
 
         // Try each tier with retries.
@@ -838,6 +809,10 @@ pub async fn handle_messages(
                                     "Rate-limit passthrough on {} after {:.2}s",
                                     tier_name, total_duration
                                 );
+                                let mut response = response;
+                                if strict_model {
+                                    strict_model::mark_response(&mut response);
+                                }
                                 return response;
                             }
                             // retrySweeps: returning this 429 hands the harness a
@@ -911,13 +886,21 @@ pub async fn handle_messages(
                         // If client wanted streaming but we forced non-streaming for this provider,
                         // wrap the JSON response as pseudo-SSE so Claude CLI can parse it.
                         if client_wants_stream && forced_non_streaming {
-                            return streaming::wrap_json_response_as_sse(
+                            let mut response = streaming::wrap_json_response_as_sse(
                                 response,
                                 frontend == FrontendType::Codex,
                             )
                             .await;
+                            if strict_model {
+                                strict_model::mark_response(&mut response);
+                            }
+                            return response;
                         }
 
+                        let mut response = response;
+                        if strict_model {
+                            strict_model::mark_response(&mut response);
+                        }
                         return response;
                     }
                     Err(TryRequestError::RateLimited(retry_after)) => {
@@ -1038,12 +1021,12 @@ pub async fn handle_messages(
         // sleep itself cannot overshoot maxHoldMs; the loop-top check then
         // catches the expired deadline before another sweep starts.
         let cooldown = std::time::Duration::from_millis(sweeps.sweep_cooldown_ms);
+        // Deferred routes re-check at the jittered base cadence, not another tier's window.
         let cooldown = retry_after_hint
+            .filter(|_| admission_deferred.is_empty())
             .map(|hint| cooldown.max(hint.min(std::time::Duration::from_secs(60))))
             .unwrap_or(cooldown);
         let cooldown = if all_admission_deferred {
-            // Full jitter avoids synchronizing all deferred requests onto the
-            // next admission window (AWS full-jitter pattern).
             cooldown.mul_f64(rand::random::<f64>().clamp(0.0, 1.0))
         } else {
             cooldown
@@ -1079,7 +1062,7 @@ pub async fn handle_messages(
             retry_after = ?retry_after_hint,
             "All candidate tiers exhausted due to rate limits"
         );
-        return rate_limit_exhausted_response(retry_after_hint, &rate_limited_tiers);
+        return rate_limit_exhausted_response(retry_after_hint, &rate_limited_tiers, strict_model);
     }
 
     // All tiers exhausted due to non-rate-limit failures (5xx, timeouts, etc.).
@@ -1088,6 +1071,21 @@ pub async fn handle_messages(
         sweeps = sweep + 1,
         "All tiers exhausted"
     );
+
+    if strict_model {
+        let error_resp = serde_json::json!({
+            "error": {
+                "type": "api_error",
+                "message": format!(
+                    "Strict model request for {requested_model} failed; fallback is disabled"
+                ),
+                "code": "strict_model_unavailable"
+            }
+        });
+        let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(error_resp)).into_response();
+        strict_model::mark_response(&mut response);
+        return response;
+    }
 
     let error_resp = serde_json::json!({
         "error": {
