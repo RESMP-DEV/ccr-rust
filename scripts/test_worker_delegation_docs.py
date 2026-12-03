@@ -33,13 +33,13 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
     def test_repository_guide_defines_an_actionable_delegation_trigger(self) -> None:
         guide = self.read("AGENTS.md")
         self.assertIn("### Delegation-first triage", guide)
-        self.assertIn("enumerate its pieces before touching the work", guide)
-        self.assertIn("reading only what the briefs need", guide)
+        self.assertIn("enumerate its pieces from the task text", guide)
+        self.assertIn("bounded discovery worker brief", guide)
         self.assertIn("Send every piece", guide)
         self.assertIn("a one-piece task is still delegated", guide)
         self.assertIn("own scope, owned files or surface, acceptance check", guide)
         self.assertIn(
-            "Path, symbol, and entry-point discovery is a bounded read-only"
+            "Path, symbol, and entry-point discovery is a bounded discovery"
             " worker brief, not parent exploration",
             guide,
         )
@@ -127,7 +127,7 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
         )
 
     def test_both_guides_define_the_qoder_primary_lane(self) -> None:
-        prefix = "On the maintainer's Mac, fresh offline worker briefs"
+        prefix = "Delegation starts with the launcher-level Qoder lane"
         for relative_path in ("AGENTS.md", "docs/worker-inspection.md"):
             with self.subTest(relative_path=relative_path):
                 guide = self.read(relative_path)
@@ -198,7 +198,7 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                 )
 
     def test_private_split_precedes_launcher_details(self) -> None:
-        launcher_prefix = "On the maintainer's Mac, fresh offline worker briefs"
+        launcher_prefix = "Delegation starts with the launcher-level Qoder lane"
         for relative_path in ("AGENTS.md", "docs/worker-inspection.md"):
             with self.subTest(relative_path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
@@ -240,7 +240,7 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
             "parent runs the acceptance command and inspects the diff", policy
         )
         self.assertIn(
-            "Path, symbol, and entry-point discovery is a bounded read-only"
+            "Path, symbol, and entry-point discovery is a bounded discovery"
             " worker brief, not parent exploration",
             policy,
         )
@@ -271,11 +271,11 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
     ) -> None:
         guide = self.read("docs/worker-inspection.md")
         self.assertIn("by decomposing before exploring", guide)
-        self.assertIn("reading only what the briefs need", guide)
+        self.assertIn("bounded discovery worker brief", guide)
         self.assertIn("send every piece", guide)
         self.assertIn("A one-piece task is still delegated", guide)
         self.assertIn(
-            "Path, symbol, and entry-point discovery is a bounded read-only"
+            "Path, symbol, and entry-point discovery is a bounded discovery"
             " worker brief, not parent exploration",
             guide,
         )
@@ -381,6 +381,70 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                     self.paragraph_starting_with("docs/worker-inspection.md", prefix),
                 )
 
+    def test_both_guides_pin_the_current_qoder_lane_identity(self) -> None:
+        prefix = "Delegation starts with the launcher-level Qoder lane"
+        for relative_path in ("AGENTS.md", "docs/worker-inspection.md"):
+            with self.subTest(relative_path=relative_path):
+                guide = self.read(relative_path)
+                self.assertIn("`DeepSeek-Flash`", guide)
+                self.assertIn("DeepSeek V4.1 Flash", guide)
+                self.assertIn("`dfmodel`", guide)
+                self.assertIn("maximum reasoning", guide)
+                self.assertIn("no Bash or network", guide)
+                self.assertIn("bypasses the Responses listener", guide)
+                self.assertIn("MiniMax-first chain", guide)
+                self.assertNotIn("Qwen4", guide)
+                self.assertNotIn("qmodel", guide)
+        self.assertEqual(
+            self.paragraph_starting_with("AGENTS.md", prefix),
+            self.paragraph_starting_with("docs/worker-inspection.md", prefix),
+        )
+
+    def test_shared_fallback_guide_splits_mixed_tasks_for_the_qoder_lane(self) -> None:
+        guide = self.read("docs/shared-fallback-policy.md")
+        self.assertIn("Mixed tasks keep the launcher-level Qoder lane usable", guide)
+        self.assertIn("live web or account access", guide)
+        self.assertIn("separately authorized network worker", guide)
+        self.assertIn("offline Qoder worker", guide)
+        self.assertIn("discovery worker maps the exact files", guide)
+        self.assertIn("replays only the named acceptance command", guide)
+        self.assertIn("Delegation is not optional for discovery", guide)
+        self.assertIn(
+            "Qoder ineligibility changes the selected worker lane, never the"
+            " decision to delegate",
+            guide,
+        )
+        self.assertIn("`--no-qoder-primary`", guide)
+        self.assertIn(
+            "`create_thread` and native Codex child tasks are never a delegation"
+            " mechanism",
+            guide,
+        )
+        self.assertIn("network-authorized or broad-write worker", guide)
+        self.assertIn("changes no provider policy", guide)
+        self.assertIn("never enters `Router.tiers` or the shared fallback chain", guide)
+        self.assertIn("`DeepSeek-Flash`", guide)
+        self.assertIn("`dfmodel`", guide)
+        self.assertNotIn("Qwen4", guide)
+        self.assertNotIn("qmodel", guide)
+
+    def test_usage_documentation_and_helper_aggregate_the_qoder_lane(self) -> None:
+        for relative_path in (
+            "docs/worker-inspection.md",
+            "scripts/ccr_worker_usage.py",
+        ):
+            with self.subTest(relative_path=relative_path):
+                text = self.read(relative_path)
+                self.assertIn("qoder_primary_attempt", text)
+                self.assertIn("qoder_bypass_reason", text)
+                self.assertIn("not_recorded", text)
+                self.assertIn("served", text)
+                self.assertIn("fell_back", text)
+                self.assertIn("eligible_not_attempted", text)
+        self.assertIn("--parent-sessions", self.read("docs/worker-inspection.md"))
+        self.assertIn("create_thread", self.read("docs/worker-inspection.md"))
+        self.assertIn("qoder_lane", self.read("scripts/ccr_worker_usage.py"))
+
     def test_changelog_records_the_operator_workflow_change(self) -> None:
         changelog = self.read("CHANGELOG.md")
         self.assertIn("decomposition first", changelog)
@@ -388,6 +452,9 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
         self.assertNotIn("five parent tool calls/five minutes", changelog)
         self.assertIn("12-worker ceiling", changelog)
         self.assertIn("scripts/ccr_worker_usage.py", changelog)
+        self.assertIn("`DeepSeek-Flash`", changelog)
+        self.assertIn("`dfmodel`", changelog)
+        self.assertIn("qoder_bypass_reason", changelog)
 
     def test_changelog_records_the_judgment_tier(self) -> None:
         changelog = self.read("CHANGELOG.md")

@@ -11,7 +11,7 @@ Decide delegation by decomposing before exploring. Enumerate the task's
 pieces, reading only what the briefs need, then send every piece that can be a
 bounded work order with its own scope, ownership, acceptance check, and finish
 line. A one-piece task is still delegated. Path, symbol, and entry-point
-discovery is a bounded read-only worker brief, not parent exploration: a
+discovery is a bounded discovery worker brief, not parent exploration: a
 parent grep, a file read for orientation, or broad shell discovery is a
 delegated piece that was not delegated. Source audit, patch authoring, test
 running, log and evidence collection, and drafting findings are worker work
@@ -73,8 +73,9 @@ wait; it may not silently take over a delegated piece. At synthesis, cite
 each worker run beside the parent's independent verification and record the
 consolidated result in the project receipt.
 
-On the maintainer's Mac, fresh offline worker briefs and offline read-only
-resumes first use the launcher-level Qoder lane: Qoder CLI `DeepSeek-Flash`
+Delegation starts with the launcher-level Qoder lane for eligible fresh read-only
+workers, offline read-only resumes, and narrowly scoped writes. On the
+maintainer's Mac, the lane is Qoder CLI `DeepSeek-Flash`
 (`dfmodel`, DeepSeek V4.1 Flash) with maximum reasoning. Read-only briefs
 expose only Read/Glob/Grep. Briefs launched with `--write-workspace` and one
 or more `--owned-path` declarations run in an isolated git worktree with

@@ -258,6 +258,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request concurrency, and a sweep with any admission-deferred route uses the
   jittered base cooldown instead of another tier's rate-limit window.
   Rate-limited tiers keep their own per-route backoff.
+- Stopped dropping the tail of a streamed tool call. The Anthropic-upstream to
+  chat-completions translation discarded every frame that arrived after the
+  upstream `message_stop` or a `[DONE]` marker, and never called the decoder's
+  end-of-stream flush, so a final `input_json_delta` carrying the closing brace
+  was thrown away while the stream still reported success. Measured live on the
+  Responses path: 22 of 36 requests returned arguments that did not parse, and
+  all 22 had lost the upstream usage event, while all 7 requests that parsed
+  had kept it. The translation now separates "terminal seen" from "done
+  emitted", forwards late argument frames, emits `[DONE]` once at stream end,
+  and flushes the decoder at every end-of-stream branch including idle timeout
+  and upstream read error. Anthropic clients now get a `content_block_stop` for
+  every open block, a null `stop_reason` instead of a fabricated `end_turn` when
+  no finish reason arrived, a single `content_block_start` per tool index, and
+  an `event: error` when accumulated arguments are not valid JSON. A Responses
+  client now gets `response.failed` with
+  `invalid arguments for function call <name>: <error>` instead of a
+  `response.completed` carrying truncated arguments. The SSE decoder also
+  reports discarded frames, resynchronises exactly after the next blank line,
+  accepts a bare-CR final terminator, and refuses to emit a truncated
+  multi-line tail. `src/sse.rs` and `src/router/streaming.rs` became directory
+  modules with unchanged public paths. Evidence:
+  `evidence/sse-decoding-root-cause-and-terminal-fix-20261126.md`, harness
+  `build/reports/sse-audit/harness`.
+
+- Added runtime transformer plugins. The `Plugins` config section declares
+  external executable transformers (`command`, `args`, `timeout_ms`, `env`,
+  `stages`, `on_error`) and `~/.claude-code-router/plugins` is scanned for
+  drop-in executables, restoring the Node.js router's plugin extensibility
+  without recompiling. Plugins speak a stdin/stdout JSON protocol with
+  `CCR_STAGE`/`CCR_PLUGIN_NAME` context, register in both transformer
+  registry construction paths with built-in names taking precedence, are
+  validated at config load alongside every other entry-point gate, and are
+  inspectable through the new `ccr-rust plugins [--json]` command. The
+  default `on_error` is passthrough with a warn log; timed-out plugins are
+  torn down by process group. See docs/plugins.md and examples/plugins/.
+- Exposed Qoder lane fields in `ccr-rust workers list` and `workers show`.
+  JSON output now carries `engine`, `served_route`, `model_identity`,
+  `qoder_primary_requested`, `qoder_bypass_reason`, and
+  `qoder_attempt_outcome`, with absent or wrong-typed legacy values serialized
+  as `null`. Human output adds a compact `Qoder:` lane line that distinguishes
+  served, fallback, bypass, requested, not-requested, recorded, and
+  not-recorded receipts. These are saved launcher values, not live provider
+  verification.
+- Closed the parent-only escape hatches in the worker-delegation contract:
+  path, symbol, and entry-point discovery is a bounded read-only worker brief;
+  source audit, patch authoring, test running, log/evidence collection, and
+  drafting findings are worker work; every actionable user turn starts a fresh
+  `Workers:`/`Parent-only:`/`Terminal budget:` ledger; and `Parent-only:` is a
+  closed list. `create_thread` and native Codex child tasks are never
+  delegation mechanisms. Qoder ineligibility selects another worker lane rather
+  than parent execution: command-bearing verification or repair briefs pass
+  `--no-qoder-primary`, while offline audits and scoped patch generation use
+  Qoder first.
+- Extended `ccr-worker-usage` with real Qoder outcome classification and an
+  opt-in Codex parent-session audit. Receipt telemetry now reports `served`,
+  `fell_back`, `outcome:<value>`, and `eligible_not_attempted`, with
+  `attempted = served + fell_back` while `qoder_bypass_reason` values keep
+  their own counters; `--parent-sessions` scans local rollout
+  metadata only to count launcher delegation, native `create_thread` child
+  delegation, ledgers, tool calls, and root parents without storing or printing
+  prompt text.
+- Added a visible parent decomposition ledger (`Workers:`, `Parent-only:`,
+  `Terminal budget:`) to the repository and worker guides, and pinned the
+  launcher-level Qoder lane identity as DeepSeek V4.1 Flash
+  (`DeepSeek-Flash`, internal key `dfmodel`). Mixed tasks keep live web or
+  account access with the parent or a network-authorized worker, then send
+  offline digestion and scoped patches to Qoder while the parent runs
+  acceptance.
+- Extended `ccr-worker-usage` to report Qoder-lane adoption in text and JSON:
+  a recorded `qoder_primary_attempt` counts as attempted, otherwise a recorded
+  `qoder_bypass_reason` is counted by reason, and receipts with neither field
+  count as `not_recorded`.
+- Added an opt-in `memory-graph` cargo feature that exposes an
+  `open_related_nodes` memory tool: it opens the named entities plus everything
+  reachable from them within `depth` hops (default 1) along relation
+  direction, using a bounded breadth-first traversal inside the memory tool
+  over the same entities and relations as the other memory tools. With
+  `depth: 0` it returns exactly what `open_nodes` returns; cycles, self-loops,
+  repeated names, unknown names, and dangling relations never loop. Default
+  builds, the existing memory tools, and the persisted `memory.json` format are
+  unchanged. Build it with `cargo build --release --features memory-graph` or
+  `cargo install --path . --force --features memory-graph`.
 
 - Fixed deterministic DeepSeek 400s on replayed tool-loop history. The DeepSeek
   Anthropic endpoint rejects assistant turns that follow a `tool_result` turn,
@@ -282,6 +364,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to OpenAI-surface clients; the blocks are now kept faithful for
   Anthropic-surface clients and dropped from OpenAI-surface serializations,
   matching the streaming path.
+
+- Added metadata-only agent-tool telemetry. CCR counts each observed tool call
+  and result once per process, buckets serialized definition, argument, and
+  result sizes for native Anthropic and OpenAI-compatible traffic, and caps the
+  tool-label set at 128 names before folding new series into `other`. The new
+  `/v1/tool-metrics` endpoint and Prometheus series never retain or return tool
+  payloads, and Redis persistence restores counters, histogram buckets, and
+  averages across restarts.
 - Specialized SenseNova support for image understanding instead of generic code
   review. The shared worker chain no longer contains SenseNova, and the
   code-review listener remains on its existing primary. A distinct
@@ -1099,8 +1189,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The optional sindexer integration is pinned to its reviewed task-aware
   embedding-prefix release on `main`.
 
-### Added
-
 - **Quickstart-oriented documentation** — README restructured around a
   two-minute quickstart, installation (source + Docker), usage examples, and a
   troubleshooting FAQ. New `examples/` directory with minimal and multi-tier
@@ -1154,8 +1242,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Provider request transformations** — Both `glm` and `minimax` transformers now include
   `transform_request` methods that strip Anthropic-specific passthrough fields (`metadata`,
   `anthropic-beta`, `anthropic-version`) to ensure clean upstream requests.
-
-### Changed
 
 - **Rust dependency security refresh** — Updated `quinn-proto`,
   `crossbeam-epoch`, `anyhow`, and `memmap2` to patched releases and added a
@@ -1249,8 +1335,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   responses that already include `reasoning_content` in the OpenAI format, merging legacy
   `` tag extractions with modern API responses when both are present.
 
-### Added
-
 - **LongCat Thinking response normalization** — Added a `longcat-thinking`
   transformer and changed native Anthropic response dispatch to apply response
   transformers before strict deserialization. This lets CCR-Rust normalize
@@ -1269,8 +1353,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to opt into worker access from other machines.
 - **`--pyright-root` flag for MCP daemon** — Sets the project root for Pyright workspace
   preparation. Gated: tool only registers when the flag or `PYRIGHT_PROJECT_ROOT` env var is set.
-
-### Fixed
 
 - **Security dependency refresh** — Pinned `openssl` to `0.10.80`, `rand`
   to `0.8.6`, and upgraded `ratatui` to `0.30.0` so the router lockfile can

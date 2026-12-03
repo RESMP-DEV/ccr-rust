@@ -74,7 +74,8 @@ use crate::config::ModelAliasTarget;
 use crate::frontend::{detect_frontend, FrontendType};
 use crate::metrics::record_deterministic_rejection;
 use crate::metrics::{
-    estimate_request_tokens, increment_active_requests, record_failure, record_hedge_launched,
+    estimate_request_tokens, increment_active_requests, record_anthropic_request_tools,
+    record_anthropic_response_tools_from_response, record_failure, record_hedge_launched,
     record_hedge_win, record_hold_wait, record_pre_request_tokens, record_primary_hedge_win,
     record_request_duration_with_frontend, record_request_with_frontend, record_retry_sweep,
     sync_ewma_gauge,
@@ -412,6 +413,31 @@ fn note_rate_limited_tier(
     tiers.push((route.to_string(), tier_name.to_string(), retry_after));
 }
 
+/// Terminal response for a `on_error: "fail"` transformer rejection.
+///
+/// The payload is refused as a whole: no retry, no cascade to a tier whose
+/// chain may omit the plugin, and no untransformed passthrough.
+fn plugin_rejected_response(error: anyhow::Error) -> Response {
+    let plugin = error
+        .downcast_ref::<crate::transformer::PluginStageError>()
+        .map(|failure| failure.plugin.as_str());
+    // The client response names the plugin but never includes the plugin's
+    // stderr, which can carry the rejected payload or a secret from the
+    // plugin's environment. The server log keeps the full detail.
+    let message = match plugin {
+        Some(plugin) => format!("request rejected by fail-mode plugin '{plugin}'"),
+        None => "request rejected by a fail-mode transformer".to_string(),
+    };
+    let error_resp = serde_json::json!({
+        "error": {
+            "type": "api_error",
+            "message": message,
+            "code": "transform_rejected"
+        }
+    });
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(error_resp)).into_response()
+}
+
 fn rate_limit_exhausted_response(
     retry_after: Option<std::time::Duration>,
     rate_limited_tiers: &[RateLimitedRoute],
@@ -470,6 +496,24 @@ pub async fn handle_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<AnthropicRequest>,
+) -> Response {
+    handle_messages_inner(state, headers, request, None).await
+}
+
+pub(super) async fn handle_messages_with_frontend(
+    state: AppState,
+    headers: HeaderMap,
+    request: AnthropicRequest,
+    frontend: FrontendType,
+) -> Response {
+    handle_messages_inner(state, headers, request, Some(frontend)).await
+}
+
+async fn handle_messages_inner(
+    state: AppState,
+    headers: HeaderMap,
+    request: AnthropicRequest,
+    frontend_override: Option<FrontendType>,
 ) -> Response {
     let _guard = ActiveRequestGuard::new(&state.retry_budget);
     let start = std::time::Instant::now();
@@ -551,9 +595,21 @@ pub async fn handle_messages(
             .stable_partition(key, &mut ordered, pinned_prefix_len);
     }
 
-    // Detect frontend type from headers and request
-    let body_json = serde_json::to_value(&request).unwrap_or_default();
+    // Detect frontend type from headers and request. OpenAI-compatible callers
+    // pass the type detected from their original body so attribution does not
+    // depend on the Anthropic intermediate representation.
+    let body_json = serde_json::to_value(&request).unwrap_or_else(|error| {
+        warn!(error = %error, "Failed to serialize request for tool telemetry");
+        serde_json::Value::Object(serde_json::Map::new())
+    });
+    // Telemetry attribution uses the frontend detected from the caller's original
+    // body; behavior flags below must use the frontend of the normalized request,
+    // since normalization (e.g. a role-less message becoming role user) can change
+    // the classification.
+    let telemetry_frontend =
+        frontend_override.unwrap_or_else(|| detect_frontend(&headers, &body_json));
     let frontend = detect_frontend(&headers, &body_json);
+    record_anthropic_request_tools(&body_json, telemetry_frontend);
     info!(
         "Incoming request for model: {} (frontend: {:?})",
         request.model, frontend
@@ -875,13 +931,23 @@ pub async fn handle_messages(
                                 state.sticky_sessions.remember(key, &provider);
                             }
                         }
-                        record_request_with_frontend(tier_name, frontend);
-                        record_request_duration_with_frontend(tier_name, total_duration, frontend);
+                        record_request_with_frontend(tier_name, telemetry_frontend);
+                        record_request_duration_with_frontend(
+                            tier_name,
+                            total_duration,
+                            telemetry_frontend,
+                        );
                         sync_ewma_gauge(&state.ewma_tracker);
                         info!(
                             "Success on {} after {:.2}s (attempt {:.3}s)",
                             tier_name, total_duration, attempt_duration
                         );
+
+                        let response = record_anthropic_response_tools_from_response(
+                            response,
+                            telemetry_frontend,
+                        )
+                        .await;
 
                         // If client wanted streaming but we forced non-streaming for this provider,
                         // wrap the JSON response as pseudo-SSE so Claude CLI can parse it.
@@ -962,6 +1028,28 @@ pub async fn handle_messages(
                         // instead of re-attempting it once per sweep.
                         rejected_tiers.insert(tier.to_string());
                         break;
+                    }
+                    Err(TryRequestError::PluginRejected(e)) => {
+                        timer.finish_failure_with_limit(effective_timeout_secs);
+                        #[cfg(feature = "gp")]
+                        if let (Some(gp_router), Some(plan)) =
+                            (state.gp_router.as_ref(), gp_plan.as_ref())
+                        {
+                            gp_router.record_attempt(plan, tier, attempt, None, config);
+                        }
+                        sync_ewma_gauge(&state.ewma_tracker);
+                        error!(
+                            tier = tier_name,
+                            "fail-mode transformer rejected the request; not retrying or cascading: {e}"
+                        );
+                        record_failure(tier_name, "transform_rejected");
+                        // `on_error: "fail"` exists so a correctness-critical
+                        // transform (PII redaction) is never bypassed. Retrying
+                        // the same tier re-runs a deterministic failure, and
+                        // cascading would reach a tier whose chain may not
+                        // include the plugin at all, forwarding the untransformed
+                        // payload. Reject the whole request here instead.
+                        return plugin_rejected_response(e);
                     }
                     Err(TryRequestError::Other(e)) => {
                         timer.finish_failure_with_limit(effective_timeout_secs);
@@ -1285,6 +1373,28 @@ mod tests {
     use super::translate_response::*;
     use super::*;
 
+    #[tokio::test]
+    async fn plugin_rejection_response_names_the_plugin() {
+        let error = anyhow::Error::new(crate::transformer::PluginStageError {
+            plugin: "redact-pii".to_string(),
+            message: "plugin 'redact-pii': request stage timed out".to_string(),
+        });
+        let response = plugin_rejected_response(error);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "transform_rejected");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("redact-pii"),
+            "unexpected message: {body}"
+        );
+    }
+
     #[test]
     fn test_normalize_string_content() {
         let content = serde_json::Value::String("Hello world".to_string());
@@ -1574,13 +1684,20 @@ mod tests {
             usage: None,
         };
         let events = translate_stream_chunk_to_anthropic(&finish_chunk, &mut state);
-        // Should have content_block_stop for text (index 0) and tool (index 1)
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].event_type, "content_block_stop");
-        assert_eq!(events[0].index, Some(0));
-        assert_eq!(events[1].event_type, "content_block_stop");
-        assert_eq!(events[1].index, Some(1));
+        // A finish chunk leaves blocks open so late argument frames are still
+        // emitted; the terminal flush closes each block exactly once.
+        assert!(
+            events.is_empty(),
+            "a finish chunk must not close blocks before the terminal: {events:?}"
+        );
         assert_eq!(state.finish_reason.as_deref(), Some("tool_calls"));
+
+        let stops = close_open_content_blocks(&mut state);
+        assert_eq!(stops.len(), 2);
+        assert_eq!(stops[0].event_type, "content_block_stop");
+        assert_eq!(stops[0].index, Some(0));
+        assert_eq!(stops[1].event_type, "content_block_stop");
+        assert_eq!(stops[1].index, Some(1));
     }
 
     #[test]

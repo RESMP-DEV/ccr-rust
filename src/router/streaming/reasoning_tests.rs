@@ -2,11 +2,13 @@
 
 //! Reasoning and served-model accounting on the Anthropic streaming path.
 //!
-//! Split out of `streaming.rs` so that hotspot keeps its headroom; this is a
-//! sibling child module of `streaming`, compiled only for `cargo test`.
+//! Split out of `streaming/tests.rs` so the streaming hotspot keeps its
+//! headroom; this is a sibling child module of `streaming`, compiled only for
+//! `cargo test`.
 
 use super::tests::tracked_context;
 use super::*;
+use crate::transformer::TransformerChain;
 
 /// Counter value for one metric family and label set, read from the
 /// default Prometheus registry.

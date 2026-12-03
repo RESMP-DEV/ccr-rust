@@ -104,6 +104,18 @@ the harness exposing it, with a fallback checklist and a no-retry rule.
 - Full worker reports: `build/reports/toolcall-census/census.md` and
   `build/reports/prompt-inventory/inventory.md`.
 
+## Follow-up
+
+- The router-side transport fix landed after this receipt: PRs #86, #87, and
+  #88 merged to `main`, and the merged binary was deployed to all four
+  listeners. The root-cause and deployment record is
+  `evidence/sse-decoding-root-cause-and-terminal-fix-20261126.md`.
+- Post-receipt observation, 2026-11-26 22:55 PST: `~/.agent-core.md` is
+  52,995 bytes (mtime 16:49), 6,221 bytes below the 59,216 recorded above, so
+  a later edit trimmed it further. `agent-instructions-sync` reports all seven
+  parity checks OK at that size. The pre-change backup is still the 66,117-byte
+  copy at `build/reports/prompt-inventory/agent-core.md.bak`.
+
 ## Non-claims
 
 - The census is observational. It does not prove that any prompt edit reduces

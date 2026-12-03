@@ -111,12 +111,12 @@ For new CLI commands:
 
 ### Delegation-first triage
 
-On a new task, enumerate its pieces before touching the work, reading only
+On a new task, enumerate its pieces from the task text, durable instructions, and prior worker reports before touching the work, reading only
 what the briefs need: owned paths, entry points, and acceptance commands.
 Send every piece that can be stated as a bounded `codex-ccr-worker` order with
 its own scope, owned files or surface, acceptance check, and finish line; a
 one-piece task is still delegated. Path, symbol, and entry-point discovery is
-a bounded read-only worker brief, not parent exploration: a parent grep, a
+a bounded discovery worker brief, not parent exploration: a parent grep, a
 file read for orientation, or broad shell discovery is a delegated piece that
 was not delegated. Source audit, patch authoring, test running, log and
 evidence collection, and drafting findings are worker work even when the
@@ -176,8 +176,9 @@ wait; it may not silently take over a delegated piece. At synthesis, cite
 each worker run beside the parent's independent verification and record the
 consolidated result in the project receipt.
 
-On the maintainer's Mac, fresh offline worker briefs and offline read-only
-resumes first use the launcher-level Qoder lane: Qoder CLI `DeepSeek-Flash`
+Delegation starts with the launcher-level Qoder lane for eligible fresh read-only
+workers, offline read-only resumes, and narrowly scoped writes. On the
+maintainer's Mac, the lane is Qoder CLI `DeepSeek-Flash`
 (`dfmodel`, DeepSeek V4.1 Flash) with maximum reasoning. Read-only briefs
 expose only Read/Glob/Grep. Briefs launched with `--write-workspace` and one
 or more `--owned-path` declarations run in an isolated git worktree with
@@ -263,7 +264,11 @@ verdict as the parent's finding.
 Use `ccr-rust workers list --limit 5` and `ccr-rust workers show RUN --json`
 to inspect native `codex-ccr-worker` artifacts without loading full JSONL
 transcripts, then summarize adoption with `ccr-worker-usage --days 7`
-(source: `scripts/ccr_worker_usage.py`). Keep the launcher's verbose
+(source: `scripts/ccr_worker_usage.py`). Its Qoder breakdown distinguishes
+served, fell-back, bypassed, and eligible-not-attempted receipts;
+`--parent-sessions` audits local rollout metadata for launcher delegation
+versus native `create_thread` child delegation without printing prompt text.
+Keep the launcher's verbose
 stdout/stderr redirected to private files. Select an exact run ID or receipt
 path; `latest` can change when other workers start. For progress, use
 `workers events RUN --after CURSOR --limit 10 --json` and retain
