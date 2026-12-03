@@ -67,9 +67,22 @@
 
 Quality receipt: `build/reports/quality/receipt.json`, `aggregate_passed: true`, `source_revision: 7427a1b0d5804746c949f7431932329def6fd8c6`, recorded 2026-12-03T04:24:19Z.
 
+## Deployment
+
+| Step | Command | Exit | Result |
+|---|---|---:|---|
+| Build/install | `cargo install --path . --force` | 0 | release build 1m53s, replaced `ccr-rust` and `stress` |
+| Restart main | `ccr-service-restart main --wait 5m` | 0 | PID 70615 -> 46806, health true |
+| Restart worker | `ccr-service-restart worker --wait 5m` | 0 | PID 70735 -> 46920, health true |
+| Restart auth | `ccr-service-restart auth --wait 5m` | 0 | PID 70851 -> 47035, health true |
+| Restart ocr | `ccr-service-restart ocr --wait 5m` | 0 | PID 70986 -> 47152, health true |
+| Binary | `shasum -a 256 ~/.cargo/bin/ccr-rust` | 0 | `b437100b515ec1aa0e9dc0db9e498b4f64d7cc8c53847935e9faa9af1a824a17`, 47,003,760 bytes, mtime 2026-12-02 20:31 |
+| Gemini request | explicit `gemini-api,gemini-4-hydrogen` | 200 | `x-ccr-tier: gemini-api`, model `gemini-4-hydrogen`, text `OK`, usage 39/2/41 |
+| Usage | `GET /v1/usage` | 200 | gemini-api 1 request, 0 failures, 39 input, 2 output |
+| Metrics | `GET /metrics` | 200 | `ccr_served_model_requests_total{served_model="gemini-4-hydrogen",tier="gemini-api"} 1` |
+
 ## Non-claims
 
-- The live router was not restarted onto the merged binary. The repository is reconciled and green, but deployment is a separate operational step.
 - The quality receipt's `source_revision` is the pre-merge preservation commit because the gate ran before the merge commit; the post-merge tree is the same content plus the merge metadata.
-- `cargo install --path . --force` and listener verification were not run in this cleanup.
 - Historical `CHANGELOG.md` entries still mention Argon and Qwen4; only the current policy assertions were reconciled.
+- The deployment was verified with one Gemini request and the usage/metrics endpoints; a full multi-tier failover exercise was not run.
