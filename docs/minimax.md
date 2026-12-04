@@ -4,7 +4,9 @@ Use this page when adding MiniMax to an ordinary CCR configuration, running
 several MiniMax credentials, or operating the main workstation's shared
 fallback chain. The two hard requirements are easy to miss:
 
-1. Use the official `MiniMax-M3.1-Flash` ID.
+1. Use the official model ID `MiniMax-M4`. The governed shared policy routes
+   and advertises only `MiniMax-M4`; `MiniMax-M3.1-Flash` was removed from
+   every route and from the provider's model list on 2026-12-04.
 2. Configure `transformer: {use: ["minimax"]}` explicitly. CCR does not select
    a transformer from the provider name.
 
@@ -16,7 +18,7 @@ model or omitting all MiniMax compatibility handling.
 | Situation | Correct path |
 | --- | --- |
 | One ordinary CCR config | Add the provider fragment below, add its exact route, validate, start or restart that router, and run a representative tool round trip. |
-| Multiple MiniMax credentials or a custom provider name | Use separate provider names and credential variables. Keep the MiniMax API host and explicit transformer. Names containing `minimax`, or a MiniMax API host, receive M3-family canonicalization. |
+| Multiple MiniMax credentials or a custom provider name | Use separate provider names and credential variables. Keep the MiniMax API host and explicit transformer. Names containing `minimax`, or a MiniMax API host, receive the dispatch-level M3-family guard. |
 | Main workstation shared fallback | Change `scripts/ccr_fallback_policy.py` in a reviewed source change. Deploy the source module to the service root, align the derived policy, run policy tests and preflight, sync consumers, and restart only idle listeners. See [Shared fallback policy](shared-fallback-policy.md). |
 | Existing route behaves oddly | Check the exact model ID, transformer entry, running process image, live route counters, and a real tool call. A model catalog or health response alone is not acceptance. |
 
@@ -31,7 +33,8 @@ For a standalone configuration, start with this provider fragment:
   "api_key": "${MINIMAX_API_KEY}",
   "protocol": "anthropic",
   "auth_header": "authorization",
-  "models": ["MiniMax-M3.1-Flash"],
+  "models": ["MiniMax-M4"],
+  "modelMap": {"MiniMax-M3.1-Flash": "MiniMax-M4"},
   "transformer": {"use": ["minimax"]}
 }
 ```
@@ -39,8 +42,12 @@ For a standalone configuration, start with this provider fragment:
 Add a matching route to `Router.default` or `Router.tiers`:
 
 ```json
-"minimax,MiniMax-M3.1-Flash"
+"minimax,MiniMax-M4"
 ```
+
+The `modelMap` entry is what keeps a stale `minimax,MiniMax-M3.1-Flash` pin off
+the retired model: dispatch matches the provider name rather than model
+membership, so `Provider.models` alone does not stop an explicit pin.
 
 The router process must have `MINIMAX_API_KEY` in its environment. CCR does
 not load a `.env` file itself. Keep credential values out of the config and
@@ -56,8 +63,8 @@ namespaces are preferable when the plans must not share quota or fallback.
 `MiniMax-M3.1-Flash` is the official launched ID. A live 2026-10-19 model
 listing contains it (and not a preview entry), and direct requests to both the
 official ID and a legacy preview pin return HTTP 200 with the response `model`
-matching each request. CCR therefore sends M3-family requests as the official
-ID and redirects legacy preview pins to that ID before dispatch.
+matching each request. CCR therefore resolves M3-family requests through the
+dispatch guard described below instead of passing an ambiguous alias upstream.
 
 CCR recognizes the M3 family as:
 
@@ -65,8 +72,12 @@ CCR recognizes the M3 family as:
 - any model beginning with `MiniMax-M3.`;
 - the legacy preview ID.
 
-For a MiniMax provider, CCR sends M3-family requests as
-`MiniMax-M3.1-Flash`. It injects only Anthropic-style
+For a MiniMax provider, dispatch resolves an M3-family request through a guard
+before the transformer chain is built: it sends `MiniMax-M3.1-Flash` only when
+the provider lists that exact id in `models`; otherwise it sends the provider's
+first configured model, and it keeps the requested name when the provider
+configures no models at all. A provider-level `modelMap` resolves first and
+wins over the guard. The transformer injects only Anthropic-style
 `thinking: {type: "adaptive"}` and does not add the OpenAI-only
 `reasoning_split: true`.
 
@@ -78,10 +89,46 @@ so a differently named MiniMax provider does not lose canonical pricing.
 Model-keyed transformer overrides still resolve by the requested route name;
 do not rely on that as a reason to keep an ambiguous model alias.
 
+On the main workstation's governed policy the M3.1 ID is no longer routed or
+advertised: the `minimax` provider lists only `MiniMax-M4`, and its
+provider-level `modelMap` rewrites an explicit `MiniMax-M3.1-Flash` request
+onto `MiniMax-M4` at dispatch time. That map key is the exact
+`MiniMax-M3.1-Flash` id, so the other M3-family names are held by the dispatch
+guard instead: the governed provider does not list `MiniMax-M3.1-Flash` in
+`models`, so an M3-family pin resolves to the provider's first configured
+model, `MiniMax-M4`. That guard closes the alias hole where `MiniMax-M3`,
+`minimax-m3`, `MiniMax-M3.1`, and `MiniMax-M3.1-Flash-Preview` were still
+served `MiniMax-M3.1-Flash`.
+
 M2.x models are a different compatibility family. They keep the
 `reasoning_split` handling and are not canonicalized to M3.1.
 Check MiniMax's current model reference before assigning capabilities or
 context limits across generations.
+
+## MiniMax M4
+
+`MiniMax-M4` is the official M4 model ID. It uses the same Anthropic-compatible
+provider shape as M3.1: `api_base_url` `https://api.minimax.io/anthropic/v1`,
+`protocol: "anthropic"`, `auth_header: "authorization"`, and the explicit
+`minimax` transformer. Since the 2026-12-04 per-use redesign the governed
+shared provider lists only `MiniMax-M4` and the shared chain routes
+`minimax,MiniMax-M4`; `MiniMax-M3.1-Flash` is removed from both, and an
+explicit `minimax,MiniMax-M3.1-Flash` pin is rewritten onto `MiniMax-M4` by
+the provider `modelMap`.
+
+M4 requires adaptive thinking, and it cannot be disabled: the transformer
+injects `thinking: {type: "adaptive"}` on every M4 request. A disabled-thinking
+configuration is not supported for this model.
+
+M4 has a 1M context window. Its maximum output is 262144 tokens, with 131072
+recommended.
+
+Only the M3 family is subject to the dispatch guard. A request for
+`MiniMax-M4` is sent upstream as `MiniMax-M4`; CCR does not rewrite it onto
+the M3.1 ID. A provider-level `modelMap` wins over the guard, which is how the
+governed `minimax` provider sends an explicit `MiniMax-M3.1-Flash` request as
+`MiniMax-M4`, while the guard resolves every other M3-family name to that
+provider's first configured model.
 
 ## Required transformer
 
@@ -158,8 +205,13 @@ curl --fail --silent http://127.0.0.1:3456/v1/models
 catalog is exposed, not that the account can complete a request. Finish with a
 representative client tool round trip as described in
 [Local operation](local-operation.md#prove-the-selected-path). For MiniMax,
-also confirm that a non-streaming response echoes `MiniMax-M3.1-Flash`,
-including when the route uses an M3-family alias or the legacy preview ID.
+also confirm that a non-streaming response echoes the served model:
+`MiniMax-M4` for an M4 route, `MiniMax-M4` for an explicit
+`minimax,MiniMax-M3.1-Flash` pin on a provider that carries the `modelMap`
+entry above, `MiniMax-M4` for any other M3-family alias or the legacy preview
+ID on that same provider because the dispatch guard resolves it to the first
+configured model, and `MiniMax-M3.1-Flash` only on a provider that still lists
+that id in `models`.
 
 ## Governed fallback runbook
 
@@ -224,6 +276,7 @@ is an account-funding condition, not a MiniMax routing result.
 | Symptom | First checks |
 | --- | --- |
 | HTTP 200 but the served model is `MiniMax-M3` | Request the exact preview ID; inspect a non-streaming model echo rather than trusting status. |
+| HTTP 200 but the served model is `MiniMax-M3.1-Flash` on the governed chain | The removed model must not be served: confirm the `minimax` provider `modelMap` entry, that `models` does not list the M3.1 ID so the dispatch guard resolves M3-family pins to the first configured model, and that the listener restarted after the change. |
 | No adaptive thinking or malformed-output cleanup | Confirm `transformer: {use: ["minimax"]}` in the active config and that the listener restarted after the change. |
 | Worker startup fails with a shared-provider mismatch | Compare both the installed `~/.claude-code-router/ccr_fallback_policy.py` and derived provider definitions with reviewed source. Deploy the module and clear stale bytecode only if it is outdated. |
 | Config edit has no effect | CCR loads config at startup. Restart the listener when it is idle. |

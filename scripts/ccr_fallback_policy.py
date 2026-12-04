@@ -26,58 +26,47 @@ ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 # JSON. Route changes require a source change, tests, and live qualification.
 MACHINE_ROOT = ROOT
 MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
-    # User-approved 2026-10-11 removal of the former first tier
-    # "zai,glm-5.3-flashx": its coding-plan trial expired 2026-10-09
-    # (429 code 1311, "plan does not yet include access"), so leading
-    # with it made every dispatch pay one guaranteed-refusal round trip.
-    # Restored 2026-10-18 by user direction after the cordon's premise was
-    # disproved: the monthly counter (4000/4000, resets 2026-10-28) drew no
-    # enforcement wall. Z.AI meters usage without distinguishing model
-    # sessions from tool use, the router served thousands of successful GLM
-    # calls after that probe read 0%, and the ZCode app kept serving GLM on
-    # the same plan. The observed completion limits are the rolling 5-hour
-    # prompt window and concurrency caps.
-    # Worker order (2026-10-21 user authorization): MiniMax M3.1 Flash is the
-    # scoped-worker primary because the Z.AI GLM plan keeps exhausting its
-    # monthly utilization window, while MiniMax absorbs that volume. The
-    # MiniMax ID below is the reviewed one in this source tree and is what the
-    # live listeners
-    # already serve; legacy `-Preview` aliases are canonicalized on
-    # dispatch rather than pinned here.
-    # Qwen was removed 2026-10-19 by user direction: the token plan's monthly
-    # utilization window was exhausted, so every dispatch paid a guaranteed
-    # refusal before reaching a tier that could still serve. The provider and
-    # its credential stay registered below so a dated re-approval restores it
-    # without rewiring keys. Live utilization at removal is not re-checked here
-    # on purpose: an exhausted window cannot be optimized around, only skipped.
-    "minimax,MiniMax-M3.1-Flash",
+    # 2026-12-04 user direction: M4 does not lead the shared chain.
+    # GLM-5.4 stays the primary driver for the main, auth, and OCR lanes,
+    # Gemini 4 Hydrogen is the first shared fallback, MiniMax M4 follows as
+    # the sub-agent primary, and GLM-5.3-Flash is a real cheap route rather
+    # than a modelMap rewrite. M3.1-Flash is removed entirely.
     # 2026-12-02 user direction: Gemini 4 Hydrogen is the cheap, high-context
-    # cloud fallback behind the Z.AI primary and MiniMax. It uses the Gemini
-    # Developer API through the OpenAI-compatible endpoint, so no transformer
-    # or Rust change is needed. Dynamic per-request reasoning_effort is left
-    # untouched; do not set force_reasoning_effort on this provider. The
-    # `gemini-4-neon` model is deliberately excluded for now because existing
-    # Neon utilization is already high. Evidence:
+    # cloud fallback. It uses the Gemini Developer API through the
+    # OpenAI-compatible endpoint, so no transformer or Rust change is needed.
+    # Dynamic per-request reasoning_effort is left untouched; do not set
+    # force_reasoning_effort on this provider. The `gemini-4-neon` model is
+    # deliberately excluded for now because existing Neon utilization is
+    # already high. Evidence:
     # evidence/google-gemini-fallback-baseline-20261202.md.
     "gemini-api,gemini-4-hydrogen",
-    # 2026-11-23 user direction: GLM-5.4 supersedes GLM-5.3 and GLM-5.3
-    # Flash as the Z.AI coding-plan model, so the shared Z.AI tier below moves
-    # from `zai,glm-5.3-flash` to `zai,glm-5.4`. The tier keeps its role (the
-    # Z.AI lane's own fallback) and becomes the Z.AI vision head: a live
-    # two-color PNG probe through the exact Responses endpoint CCR uses
-    # returned `left=red, right=blue` and `left=green, right=yellow`, while
-    # `glm-5.3` answered that it could not see any image content. Evidence:
+    # 2026-12-04 user direction: MiniMax M4 is the sub-agent primary and the
+    # second shared tier. It burns fewer reasoning tokens than the GLM
+    # primary, so the worker lane starts here.
+    "minimax,MiniMax-M4",
+    # 2026-12-04 user direction: GLM-5.3-Flash is a real cheap route. It is
+    # no longer rewritten to glm-5.4 in the provider modelMap.
+    # 2026-12-24 checkpoint: Z.AI publishes GLM-5.3-Flash at one quarter of
+    # the GLM-5.4 credit rate until 2026-12-24 and one half of that rate after
+    # that date, on one shared pool. Re-examine this entry on 2026-12-24 and
+    # keep the route unless that re-examination says otherwise: half the
+    # GLM-5.4 rate is still expected to be worth it, so there is no hard stop
+    # and nothing is scheduled for removal. This comment records a review date
+    # only and changes no route, pin, provider definition, or behavior.
+    "zai,glm-5.3-flash",
+    # 2026-11-23 user direction: GLM-5.4 supersedes GLM-5.3 as the Z.AI
+    # coding-plan model and is the Z.AI vision head: a live two-color PNG
+    # probe through the exact Responses endpoint CCR uses returned
+    # `left=red, right=blue` and `left=green, right=yellow`, while `glm-5.3`
+    # answered that it could not see any image content. Evidence:
     # evidence/glm54-vision-qualification-20261123.md.
     "zai,glm-5.4",
-    # 2026-12-02 user direction: DeepSeek and Meta are removed from the shared
-    # chain for now because they add noise. Their provider definitions and
-    # credentials stay registered below so a dated re-approval restores them
-    # without rewiring keys.
-    # 2026-10-21 user direction: the keyed B550 Strata Coder service is the
-    # stronger local coding crawl-back. It sits ahead of local27, but remains
-    # constrained to one in-flight request because its current engine config is
-    # a FIFO server with a 16384-token context.
-    "strata-b550,qwen3.8-flash-next-coder",
+    # 2026-12-04 user direction: `strata-b550,qwen3.8-flash-next-coder` left
+    # the automatic shared chain to uplift the sub-agent floor. Strata is a
+    # one-in-flight FIFO server with a 16384-token context and cannot hold the
+    # observed 77K-token worker shape; `local27` has 262144 context and stays
+    # the free crawl-back. The provider definition remains registered below so
+    # an explicit pin still resolves.
     # 2026-10-21 user direction: the resident local Qwen3.8-27B MXFP4 MLX
     # server is the very last crawl-back tier for every consumer (standard,
     # interactive/auth, workers), so a cloud-wide outage or exhausted windows
@@ -86,24 +75,12 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     "local27,qwen3.8-27b-mxfp4",
 )
 MACHINE_CONSUMERS: dict[str, str] = {
-    # Primaries returned to their pre-cordon tiers with the 2026-10-18
-    # user-directed GLM restore.
-    # 2026-11-23 user direction: GLM-5.4 is the canonical coding-plan
-    # primary for the main and auth lanes, superseding GLM-5.3. The scoped
-    # worker keeps its MiniMax primary and the OCR lane keeps its code-review
-    # primary.
-    # 2026-11-23 user direction (later the same day): every governed consumer
-    # now defaults to GLM-5.4, because GLM-5.3 must never be served again.
-    # The scoped worker drops its MiniMax primary and the OCR lane drops its
-    # code-review primary for zai,glm-5.4; MiniMax and OpenRouter stay in the
-    # shared chain and keep working as fallbacks, so a Z.AI window exhaustion
-    # degrades the lane instead of ending it.
+    # 2026-12-04 user direction: main, auth, and OCR keep GLM-5.4 as the
+    # primary driver. The sub-agent lane uses MiniMax M4 because it burns
+    # fewer reasoning tokens.
     "config.json": "zai,glm-5.4",
     "config-auth.json": "zai,glm-5.4",
-    # 2026-11-23 user direction: the worker primary moves to GLM-5.4 so no
-    # lane defaults to a non-GLM-5.4 model. MiniMax remains the first shared
-    # chain entry and therefore the first fallback.
-    "glm-workers.json": "zai,glm-5.4",
+    "glm-workers.json": "minimax,MiniMax-M4",
     # OCR keeps its distinct code-review route, but that route is no longer the
     # default: the lane now defaults to GLM-5.4 and the OpenRouter pin moves
     # to a direct-only seat below. SenseNova is not inserted: that consumer is
@@ -111,10 +88,19 @@ MACHINE_CONSUMERS: dict[str, str] = {
     # SenseNova from review work.
     "ocr-reviewers.json": "zai,glm-5.4",
 }
-# No consumer holds a private route seat. The 2026-10-19 Qwen removal took
-# the main/auth `qwen,qwen3.8-max` seat out with it; every consumer now uses the
-# shared chain, and a new private seat needs a dated approval here.
-MACHINE_CONSUMER_ADDITIONAL_ROUTES: dict[str, tuple[str, ...]] = {}
+# Additional routes are private seats ahead of the shared chain. The
+# 2026-10-19 Qwen removal took the main/auth `qwen,qwen3.8-max` seat out with
+# it; the worker lane's dated GLM-5.3-Flash seat is the only one, and a new
+# private seat needs a dated approval here.
+MACHINE_CONSUMER_ADDITIONAL_ROUTES: dict[str, tuple[str, ...]] = {
+    # 2026-12-04 user direction: the sub-agent lane adds GLM-5.3-Flash as a
+    # real cheap route behind its MiniMax M4 primary.
+    # 2026-12-24 checkpoint: re-examine this seat together with the shared
+    # chain entry above when the GLM-5.3-Flash credit rate moves from one
+    # quarter to one half of the GLM-5.4 rate; keep it unless that
+    # re-examination says otherwise, with no hard stop.
+    "glm-workers.json": ("zai,glm-5.3-flash",),
+}
 # Direct-only seats are configured in consumer JSON but never inserted into
 # Router.tiers. CCR serves an explicit provider,model pin as a one-tier request
 # while normal failures continue through the shared chain.
@@ -152,14 +138,14 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
         # derive() filters it out of generated consumer configs.
         # 2026-11-23 user direction: GLM-5.3 must never be served again.
         # Provider.models is an advertisement, not an access control: a
-        # client that names "zai,glm-5.3" or "zai,glm-5.3-flash" explicitly
-        # was still forwarded upstream verbatim and answered by the retired
-        # model. The model map below rewrites every retired Z.AI id onto
-        # glm-5.4 at dispatch time, so a stale client pin is served the
-        # successor instead of the retired model.
+        # client that names "zai,glm-5.3" explicitly was still forwarded
+        # upstream verbatim and answered by the retired model. The model map
+        # below rewrites the retired Z.AI ids onto glm-5.4 at dispatch time,
+        # so a stale client pin is served the successor instead of the
+        # retired model. 2026-12-04 user direction: glm-5.3-flash leaves the
+        # map because it is a real cheap route in the shared chain.
         "modelMap": {
             "glm-5.3": "glm-5.4",
-            "glm-5.3-flash": "glm-5.4",
             "glm-5.3-flashx": "glm-5.4",
         },
         "models": ["glm-5.4", "glm-5.3", "glm-5.3-flashx", "glm-5.3-flash"],
@@ -349,8 +335,18 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
         "api_key": "${CCR_MINIMAX_API_KEY}",
         "protocol": "anthropic",
         "auth_header": "authorization",
-        "models": ["MiniMax-M3.1-Flash"],
-        # Required for MiniMax M3/M3.1 compatibility: adaptive thinking
+        # 2026-12-04 user direction: MiniMax-M3.1-Flash must never be served.
+        # Provider.models is an advertisement, not an access control: dispatch
+        # matches the provider name rather than model membership, so an
+        # explicit "minimax,MiniMax-M3.1-Flash" pin still reached the upstream
+        # and was answered by the retired model. The model map below rewrites
+        # that explicit pin onto MiniMax-M4 at dispatch time, so a stale client
+        # pin is served the successor instead of the retired model.
+        "modelMap": {
+            "MiniMax-M3.1-Flash": "MiniMax-M4",
+        },
+        "models": ["MiniMax-M4"],
+        # Required for MiniMax M4 compatibility: adaptive thinking
         # injection and malformed-output sanitization live in the transformer.
         # Without this the registry builds an empty chain and neither runs.
         "transformer": {"use": ["minimax"]},
@@ -381,11 +377,17 @@ os.umask(UMASK)
 # editor could still change an unconstrained field. Any change to the approved
 # policy body must update this pin in the same reviewed source change.
 MACHINE_POLICY_INTEGRITY_SHA256 = (
-    # 2026-12-02 user direction: add gemini-api,gemini-4-hydrogen as the
-    # second cloud fallback behind MiniMax, with dynamic reasoning left to the
-    # caller and no static force_reasoning_effort. Later the same day,
-    # DeepSeek and Meta left the chain for noise reduction but stay registered.
-    "803359c5554806584f061e6e807f7075d7993a2f50ffab6bea68583fd4e1f6e7"
+    # 2026-12-04 user direction: Strata B550 left the automatic shared chain
+    # to uplift the sub-agent floor; the provider stays registered but
+    # unrouted, and this pin covers the resulting five-route policy body.
+    # 2026-12-04 user direction: per-use redesign. Gemini 4 Hydrogen leads
+    # the shared chain, MiniMax M4 is the worker primary with GLM-5.3-Flash
+    # as its additional route, GLM-5.4 remains the main/auth/OCR primary
+    # driver, and M3.1-Flash is removed.
+    # 2026-12-04 user direction: the minimax provider gains a modelMap that
+    # rewrites an explicit MiniMax-M3.1-Flash pin onto MiniMax-M4, because
+    # dispatch matches provider names rather than model membership.
+    "69ba4874956bfe4b68f83acfcac8d04d0505fb583b4466a68437d244d3bf55ef"
 )
 
 
@@ -604,11 +606,11 @@ def derive(
     # The /v1/models listing advertises every tier's bare model id, but the
     # router only dispatches qualified provider,model routes and explicit
     # aliases: a bare id with no alias entry silently falls through to
-    # Router.default (observed serving zai,glm-5.3 for a requested
-    # MiniMax-M3.1-Flash-Preview). Derive one alias per unambiguous tier
-    # model so advertised ids stay routable without hand-editing every
-    # consumer; an operator entry is never overridden, and a name two
-    # providers share stays unaliased rather than silently choosing a winner.
+    # Router.default (observed serving zai,glm-5.3 for a requested bare model
+    # id). Derive one alias per unambiguous tier model so advertised ids stay
+    # routable without hand-editing every consumer; an operator entry is never
+    # overridden, and a name two providers share stays unaliased rather than
+    # silently choosing a winner.
     derived_aliases = result["Router"].get("modelAliases")
     if not isinstance(derived_aliases, dict):
         derived_aliases = {}

@@ -51,7 +51,10 @@ SOURCE_ROOT = ROOT / "src"
 # routing, provider modelMap, and served-model/reasoning-token accounting.
 # Measured total 47186; hotspots are pinned at their measured values.
 # Hotspots are pinned at measured values.
-TOTAL_CEILING = 47_186
+# Re-pinned 2026-12-04 for the MiniMax M3-family canonicalization guard: the
+# canonicalization tests moved to router/dispatch/tests.rs to keep dispatch.rs
+# below its hotspot ceiling. Measured total 47288.
+TOTAL_CEILING = 47_288
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

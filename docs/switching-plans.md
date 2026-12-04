@@ -55,6 +55,46 @@ that must never mix, keep their provider sets in different router instances.
 The GLM route in this example is `zai,glm-5.4`, which reads images as well as
 text. The superseded `zai,glm-5.3` is text-only and refuses image content.
 
+## Z.AI GLM routes on the governed plan
+
+The governed main-workstation policy
+([Shared fallback policy](shared-fallback-policy.md)) routes two Z.AI models:
+
+| Route | Role | Notes |
+| --- | --- | --- |
+| `zai,glm-5.4` | Primary for the main, auth, and OCR consumers, and a shared-chain tier | Reads images as well as text |
+| `zai,glm-5.3-flash` | Real cheap route in the shared chain, and the worker consumer's additional route behind its `minimax,MiniMax-M4` primary | No longer rewritten onto `glm-5.4` |
+
+`zai,glm-5.3-flash` is a real route, not an alias: the `zai` provider's
+`modelMap` no longer rewrites it onto `glm-5.4`. The same map still rewrites an
+explicit `zai,glm-5.3` or `zai,glm-5.3-flashx` pin onto `glm-5.4`, so a stale
+client pin is served the successor instead of a retired model.
+
+The governed shared chain is five routes: `gemini-api,gemini-4-hydrogen`,
+`minimax,MiniMax-M4`, `zai,glm-5.3-flash`, `zai,glm-5.4`, and
+`local27,qwen3.8-27b-mxfp4`. On 2026-12-04 the keyed B550 Strata Coder left
+the automatic chain to uplift the sub-agent floor; it stays a registered
+provider for explicit pins.
+
+FlashX (`glm-5.3-flashx`) is not on the plan. Its coding-plan trial expired
+2026-10-09, no chain entry routes it, and derived consumer configs filter it
+out; it stays a registered capability only.
+
+Credit multipliers on the shared Z.AI pool, per
+[Z.AI's devpack overview](https://docs.z.ai/devpack/overview): GLM-5.3-Flash
+burns that pool at one quarter of the GLM-5.4 rate until 2026-12-24, and at one
+half of the GLM-5.4 rate after that date. Both routes draw the same plan pool,
+so a cheaper multiplier is not a separate quota. These are provider-published
+rates, not a measurement made here; check the live plan console before relying
+on one.
+
+Dated checkpoint, 2026-12-24: re-examine `zai,glm-5.3-flash` when its published
+credit rate moves from one quarter to one half of the GLM-5.4 rate. Keep the
+route unless that re-examination says otherwise: half the GLM-5.4 rate is still
+expected to be worth it, so there is no hard stop and nothing is scheduled for
+removal. This note records a review date only and changes no route, pin, or
+provider definition.
+
 ## Claude Code: select a plan for a new session
 
 This shell function is a recipe, not a built-in CCR command. It sets the main,

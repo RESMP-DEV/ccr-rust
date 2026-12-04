@@ -14,13 +14,14 @@ The policy deliberately authorizes requests to cross its provider tiers.
 
 Keep `fallback-policy.json` beside the existing listener configurations. For
 example, with `zai` and `minimax` already defined in both consumers and
-advertising the GLM model ID below:
+advertising the model IDs below:
 
 ```json
 {
   "version": 1,
   "routes": [
-    "minimax,MiniMax-M3.1-Flash",
+    "minimax,MiniMax-M4",
+    "zai,glm-5.3-flash",
     "zai,glm-5.4",
     "kimi,k3-256k"
   ],
@@ -33,7 +34,10 @@ advertising the GLM model ID below:
     "transformer": {"use": [["maxtoken", {"max_tokens": 32768}]]}
   }],
   "consumers": {
-    "glm-workers.json": {"primary": "minimax,MiniMax-M3.1-Flash"},
+    "glm-workers.json": {
+      "primary": "minimax,MiniMax-M4",
+      "additional_routes": ["zai,glm-5.3-flash"]
+    },
     "config.json": {"primary": "zai,glm-5.4"}
   }
 }
@@ -96,29 +100,65 @@ ids that the router otherwise silently dispatches to `Router.default` (a
 requested `MiniMax-M3.1-Flash-Preview` was measured serving `zai,glm-5.3`
 before the alias existed). An operator alias entry is never overridden, and a
 model name offered by two providers stays unaliased rather than guessing.
-The approved main-machine shared chain is MiniMax `MiniMax-M3.1-Flash`,
-`gemini-api,gemini-4-hydrogen` (added 2026-12-02 as the second cloud fallback;
-dynamic per-request `reasoning_effort`, with no static
-`force_reasoning_effort`), GLM-5.4, the keyed B550 Strata Coder
-(`strata-b550,qwen3.8-flash-next-coder`), and resident
-`local27,qwen3.8-27b-mxfp4`, with no private consumer seat. DeepSeek
-`deepseek-flash` and Meta Model API `meta,muse-spark-1.3` are
-registered but unrouted since 2026-12-02 for noise reduction. GLM-5.4 is
-the main and auth primary and the Z.AI vision head: it reads images, while the
-superseded GLM-5.3 is text-only. It is the only Z.AI tier in the chain, so a
-rate-limited GLM falls through to the next tier instead of a second GLM model.
+The approved main-machine shared chain is `gemini-api,gemini-4-hydrogen`
+(added 2026-12-02 as the cloud fallback; dynamic per-request
+`reasoning_effort`, with no static `force_reasoning_effort`), MiniMax
+`minimax,MiniMax-M4`, `zai,glm-5.3-flash`, GLM-5.4 (`zai,glm-5.4`), and
+resident `local27,qwen3.8-27b-mxfp4`. On 2026-12-04 the keyed B550 Strata
+Coder (`strata-b550,qwen3.8-flash-next-coder`) left the automatic chain to
+uplift the sub-agent floor: it is a one-in-flight FIFO server with a
+16384-token context and cannot hold the observed 77K-token worker shape,
+while `local27` has 262144 context and remains the free crawl-back. The
+Strata provider stays registered but unrouted, so an explicit pin still
+resolves. The 2026-12-04 per-use redesign reordered that chain and removed
+MiniMax `MiniMax-M3.1-Flash` from every route and from the `minimax`
+provider's model list. DeepSeek `deepseek-flash` and Meta Model API
+`meta,muse-spark-1.3` are registered but unrouted since 2026-12-02 for noise
+reduction. Consumer primaries are per use: `config.json`, `config-auth.json`,
+and `ocr-reviewers.json` keep `zai,glm-5.4`, while the scoped-worker consumer
+`glm-workers.json` uses `minimax,MiniMax-M4` as its primary and carries
+`zai,glm-5.3-flash` as its only `additional_routes` seat, which puts the cheap
+Z.AI flash route directly behind MiniMax M4 for worker traffic. GLM-5.4 is
+still the main, auth, and OCR primary and the Z.AI vision head: it reads
+images, while the superseded GLM-5.3 is text-only.
 On 2026-11-23 every consumer primary moved back to `zai,glm-5.4`: the
 scoped-worker primary moved off MiniMax and the OCR lane moved off its
 OpenRouter code-review primary, by user direction that GLM-5.3 must never be
-served again. MiniMax stays first in the shared chain and OpenRouter stays
+served again. The 2026-12-04 redesign kept that primary for main, auth, and
+OCR and moved only the scoped-worker primary to MiniMax M4; OpenRouter stays
 available to the OCR consumer as a direct-only seat, so an exhausted Z.AI
 window degrades a lane instead of ending it. `Provider.models` is an
 advertisement, not an access control: an explicit client pin such as
 `zai,glm-5.3` was dispatched to that provider with that model id on the wire
 and the retired model answered it. The `zai` provider therefore carries a
-provider-level `modelMap` that rewrites `glm-5.3`, `glm-5.3-flash`, and
-`glm-5.3-flashx` onto `glm-5.4` at dispatch time, so a stale client pin is
-served the successor. Evidence: `evidence/glm54-cutover-20261123.md`.
+provider-level `modelMap` that rewrites `glm-5.3` and `glm-5.3-flashx` onto
+`glm-5.4` at dispatch time, so a stale client pin is served the successor;
+`glm-5.3-flash` left that map on 2026-12-04 because it is a real route in the
+shared chain. The `minimax` provider gained the same kind of map for the
+removed M3.1 model: dispatch matches provider names rather than model
+membership, so an explicit `minimax,MiniMax-M3.1-Flash` pin still reached the
+upstream and the retired model answered it, and the provider's `modelMap` now
+rewrites that pin onto `MiniMax-M4`. Because that map key is only the exact
+M3.1 id, a dispatch-level guard in `src/router/dispatch.rs` closes the
+remaining alias hole: an M3-family request resolves to `MiniMax-M3.1-Flash`
+only when the provider lists that id in `models`, otherwise to the provider's
+first configured model, or to the requested name when the provider has no
+models. On the governed provider that means `MiniMax-M3`, `minimax-m3`,
+`MiniMax-M3.1`, and `MiniMax-M3.1-Flash-Preview` all resolve to `MiniMax-M4`,
+which the main listener on port 3456 served for all four. Evidence:
+`evidence/glm54-cutover-20261123.md` and
+`evidence/routing-per-use-redesign-20261204.md`.
+
+Dated checkpoint, 2026-12-24: Z.AI publishes GLM-5.3-Flash at one quarter of
+the GLM-5.4 credit rate until 2026-12-24 and one half of that rate after that
+date, on one shared pool. Both the `zai,glm-5.3-flash` shared-chain entry and
+the `glm-workers.json` `additional_routes` seat stay in place through that
+switch: re-examine them on 2026-12-24 and keep them unless that re-examination
+says otherwise, because half the GLM-5.4 rate is still expected to be worth
+it. There is no hard stop, no scheduled removal, and no change to the routes,
+the policy integrity pin, or any provider definition; the checkpoint records a
+review date only.
+
 The scoped-worker
 primary had moved to MiniMax on 2026-10-21 by user authorization: the Z.AI GLM
 plan kept exhausting its monthly utilization window, so GLM Flash moved
@@ -146,14 +186,22 @@ on 2026-10-19: its monthly utilization window was exhausted, so every dispatch
 paid one guaranteed refusal before reaching a tier that could still serve. An
 exhausted window is not something routing can optimize around; the lane is
 skipped until it recovers. Qwen and native GMI stay registered but unrouted,
-as do the superseded GLM-5.3, GLM-5.3-Flash, and former FlashX heads, so a
-dated re-approval restores them without rewiring credentials. DeepSeek
+as do the superseded GLM-5.3 and former FlashX heads, so a dated re-approval
+restores them without rewiring credentials; GLM-5.3-Flash left that group on
+2026-12-04 when it became a real route. DeepSeek
 returned to the chain on 2026-10-21 after its
 balance was topped up and a live request passed. The B550 Strata service is
-single-flight with a 16384-token context; local27 remains the final tier for
-over-long or unavailable B550 requests. MiniMax
-canonicalizes M3-family and legacy preview requests to the official
-`MiniMax-M3.1-Flash` ID.
+single-flight with a 16384-token context; it left the automatic chain on
+2026-12-04 (registered but unrouted), and local27, with 262144 context, is
+the final free tier. MiniMax
+resolves M3-family and legacy preview requests through a dispatch-level guard:
+`MiniMax-M3.1-Flash` is sent only when the provider lists that id in `models`,
+otherwise the provider's first configured model is sent, and a provider with
+no models keeps the requested name. `MiniMax-M4` requests keep the
+`MiniMax-M4` ID. On the governed `minimax` provider the provider-level
+`modelMap` rewrites an explicit `MiniMax-M3.1-Flash` request onto
+`MiniMax-M4`, and the guard resolves every other M3-family name to that same
+first configured model, so the removed model is not served on the wire.
 Tetra stays registered but unrouted as of 2026-11-23 until live host
 authorization, `com.kearm.tetra-vllm-tunnel`, its credential reference, and
 endpoint health are restored together. Its prepared endpoint is loopback-only

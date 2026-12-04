@@ -13,8 +13,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Added `gemini-api,gemini-4-hydrogen` as the second cloud fallback behind
-  MiniMax in the shared chain. The provider uses the Gemini Developer API's
+- Removed `strata-b550,qwen3.8-flash-next-coder` from the automatic shared
+  chain to uplift the sub-agent floor. Strata is a one-in-flight FIFO server
+  with a 16384-token context and cannot hold the observed 77K-token worker
+  shape; `local27,qwen3.8-27b-mxfp4` has 262144 context and remains the free
+  crawl-back. The Strata provider stays registered but unrouted, so an
+  explicit pin still resolves. The five-route chain is
+  `gemini-api,gemini-4-hydrogen`, `minimax,MiniMax-M4`, `zai,glm-5.3-flash`,
+  `zai,glm-5.4`, and `local27,qwen3.8-27b-mxfp4`; the policy integrity pin is
+  recomputed to
+  `69ba4874956bfe4b68f83acfcac8d04d0505fb583b4466a68437d244d3bf55ef`.
+  Verification: `ruff check` on both owned script files passes (exit 0), and
+  all 45 `PolicyTests` in the fallback-policy suite pass (exit 0) under
+  `uv run --no-project python -m unittest discover -s scripts -p
+  'test_ccr_fallback_*.py' -k PolicyTests`; the sandboxed worker could not
+  bind the suite's `127.0.0.1` test listeners (7 tests, 10 setUp errors), so
+  the exact discover command and the live routing surface remain unverified
+  here. Evidence: `evidence/strata-floor-removal-20261204.md`.
+- Replaced the M4-first shared chain with a per-use routing design. The shared
+  chain is now `gemini-api,gemini-4-hydrogen`, `minimax,MiniMax-M4`,
+  `zai,glm-5.3-flash`, `zai,glm-5.4`, and `local27,qwen3.8-27b-mxfp4`.
+  The main, auth, and OCR consumers keep `zai,glm-5.4` as their primary; the
+  worker consumer `glm-workers.json` uses `minimax,MiniMax-M4` as its primary
+  and adds `zai,glm-5.3-flash` as its only additional route.
+  `minimax,MiniMax-M3.1-Flash` is removed from every route and from the
+  `minimax` provider's model list, and that provider gains a `modelMap` that
+  rewrites an explicit `MiniMax-M3.1-Flash` pin onto `MiniMax-M4`, because
+  dispatch matches provider names rather than model membership. The `zai`
+  `modelMap` no longer rewrites `glm-5.3-flash`, so that model is a real route
+  rather than an alias for `glm-5.4`; `glm-5.3` and `glm-5.3-flashx` are still
+  rewritten onto `glm-5.4`. The policy integrity pin is recomputed for the
+  latest five-route body (see the Strata removal above).
+  Verification: `uv run --no-project python -m unittest discover -s scripts
+  -p 'test_ccr_fallback_*.py'` passes 52 tests (OK, exit 0),
+  `uv run --no-project ruff check scripts/ccr_fallback_policy.py
+  scripts/test_ccr_fallback_policy.py` passes (exit 0), and
+  `uv run --no-project python scripts/ccr_fallback_policy.py preflight --json`
+  exits 0 with no failures. `sync --json` changed all four consumers,
+  `check --json` reported `changed: []`, and idle-gated restarts of the main,
+  worker, auth, and ocr listeners all reported health true. Live served-model
+  proof: port 3457 served `MiniMax-M4` for the worker route, port 3456 served
+  `glm-5.3-flash` for `zai,glm-5.3-flash`, and an explicit
+  `minimax,MiniMax-M3.1-Flash` pin served `MiniMax-M4`.
+  A dispatch-level M3-family guard in `canonical_model_name`
+  (`src/router/dispatch.rs`) closes the alias hole that the single
+  `MiniMax-M3.1-Flash` `modelMap` key cannot cover: an M3-family request
+  resolves to `MiniMax-M3.1-Flash` only when the provider lists that id in
+  `models`, otherwise to the provider's first configured model, or to the
+  requested name when the provider has no models. A provider-level `modelMap`
+  still resolves first and wins over the guard, so the governed provider's
+  explicit `MiniMax-M3.1-Flash` pin keeps its rewrite while `MiniMax-M3`,
+  `minimax-m3`, `MiniMax-M3.1`, and `MiniMax-M3.1-Flash-Preview` now resolve
+  to `MiniMax-M4` instead of serving the removed model.
+  The dispatch canonicalization tests moved to
+  `src/router/dispatch/tests.rs` to hold `src/router/dispatch.rs` at 1818
+  nonblank lines, and the Rust SLOC ratchet is re-pinned to a measured total
+  of 47288 with a dated 2026-12-04 comment naming the guard and the test
+  split. The default offline quality matrix passes all 12 checks on this
+  change. Live served-model proof on the new binary through port 3456: the
+  four M3-family aliases above plus `MiniMax-M4` all served `MiniMax-M4`, and
+  `zai,glm-5.3-flash` served `glm-5.3-flash`. The worker, main, and auth
+  listeners run that binary; the ocr listener never went idle for a restart
+  and still runs the previous one. Evidence:
+  `evidence/routing-per-use-redesign-20261204.md`; the superseded M4-first
+  qualification stays in `evidence/minimax-m4-qualification-20261204.md`.
+- Added `gemini-api,gemini-4-hydrogen` as a cloud fallback behind MiniMax in
+  the shared chain; the 2026-12-04 per-use redesign moved it to the front of
+  that chain. The provider uses the Gemini Developer API's
   OpenAI-compatible endpoint and leaves `reasoning_effort` dynamic per request;
   it sets no transformer and no static `force_reasoning_effort`. Verification:
   `uv run --no-project python -m unittest discover -s scripts -p
@@ -29,9 +94,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed `deepseek,deepseek-flash` and `meta,muse-spark-1.3` from the shared
   chain for now to reduce fallback noise. Their provider definitions and
   credentials remain registered but unrouted, so a dated re-approval restores
-  them without rewiring keys. The chain is now Z.AI, MiniMax, Gemini, Strata,
-  and local27 across all four consumers; preflight reports `ok: true` with
-  DeepSeek and Meta in `registered_not_routed`.
+  them without rewiring keys. The chain was Z.AI, MiniMax, Gemini, Strata,
+  and local27 across all four consumers, reordered as described above by the
+  2026-12-04 per-use redesign; preflight reports `ok: true` with DeepSeek and
+  Meta in `registered_not_routed`.
 - Added strict exact-model routing so a caller can require the model it named
   and fail instead of falling back. A request opts in with the
   `x-ccr-strict-model: true` header or a `strict:provider,model` model string;

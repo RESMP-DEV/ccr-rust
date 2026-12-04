@@ -40,14 +40,16 @@ ccr-local validate
 
 The main listener is `http://127.0.0.1:3456`; the governed worker, OCR, and
 authenticated listeners are on 3457, 3458, and 3459/3461 respectively.
-Main/auth sessions start at GLM-5.4 and then follow the shared chain: MiniMax
-M3.1 Flash, GLM-5.4 again as the shared Z.AI tier, DeepSeek Flash, the keyed
-B550 Strata Coder tunnel, and the resident local27 model. Worker
+Main/auth sessions start at GLM-5.4 and then follow the shared chain:
+Gemini 4 Hydrogen, MiniMax M4, GLM-5.3-Flash, GLM-5.4 again as the shared
+Z.AI tier, and the resident local27 model. The keyed B550 Strata Coder left
+the automatic chain on 2026-12-04 to uplift the sub-agent floor; it stays
+registered for explicit pins. Worker
 sessions lead with the launcher-level Qoder lane for every eligible task —
 fresh read-only briefs, offline read-only resumes, or scoped writes with declared
 `--owned-path` entries in an isolated worktree — then the MiniMax-first CCR
-chain; OCR retains its distinct OpenRouter primary. FlashX
-remains absent after its coding-plan trial expired. Inspect the active config,
+chain; OCR keeps GLM-5.4 as its primary and an OpenRouter direct-only seat.
+FlashX remains absent after its coding-plan trial expired. Inspect the active config,
 worker receipt, and live route counters before claiming which backend served a
 request.
 
