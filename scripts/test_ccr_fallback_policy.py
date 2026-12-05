@@ -457,6 +457,7 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.4",
+                "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ),
@@ -582,6 +583,7 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.4",
+                "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ),
@@ -601,11 +603,12 @@ class PolicyTests(unittest.TestCase):
         # local35. Dynamic reasoning is left to the caller, so the provider
         # must not carry a static force_reasoning_effort.
         self.assertEqual(
-            policy.MACHINE_ROUTE_CHAIN[:4],
+            policy.MACHINE_ROUTE_CHAIN[:5],
             (
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.4",
+                "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
             ),
         )
@@ -640,6 +643,7 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
+                "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
@@ -667,6 +671,7 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
+                "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
@@ -675,6 +680,7 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
+                "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
@@ -682,6 +688,7 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.4",
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
+                "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
@@ -689,6 +696,7 @@ class PolicyTests(unittest.TestCase):
                 "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.3-flash",
                 "zai,glm-5.4",
+                "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
@@ -939,6 +947,70 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("glm-5.4", zai["models"])
         self.assertIn("glm-5.3", zai["models"])
         self.assertIn("glm-5.3-flash", zai["models"])
+
+    def test_zai_alt_is_a_second_named_key_option(self) -> None:
+        # 2026-12-04 user direction: a second named Z.AI key option so a
+        # different key source can serve the same GLM models. It is
+        # registered immediately after the primary coding-plan key, carries
+        # its own credential reference, and keeps the same model surface and
+        # protocol as the primary key.
+        zai = policy.MACHINE_SHARED_PROVIDERS["zai"]
+        alt = policy.MACHINE_SHARED_PROVIDERS["zai-alt"]
+        names = list(policy.MACHINE_SHARED_PROVIDERS)
+        self.assertEqual(names[names.index("zai") + 1], "zai-alt")
+        self.assertEqual(alt["name"], "zai-alt")
+        self.assertEqual(alt["api_base_url"], zai["api_base_url"])
+        self.assertEqual(alt["protocol"], "responses")
+        self.assertEqual(alt["auth_header"], "authorization")
+        self.assertEqual(alt["modelMap"], zai["modelMap"])
+        self.assertEqual(alt["models"], zai["models"])
+        self.assertEqual(alt["honor_ratelimit_headers"], False)
+        # A credential reference, never a literal key, and a different one
+        # from the primary coding-plan key.
+        self.assertEqual(alt["api_key"], "${CCR_ZAI_ALT_API_KEY}")
+        self.assertNotEqual(alt["api_key"], zai["api_key"])
+        self.assertRegex(alt["api_key"], r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+
+    def test_zai_alt_route_is_a_lower_priority_option_behind_zai(self) -> None:
+        # The alt key is a fallback seat, not a parallel primary: it sits
+        # immediately behind the primary coding-plan route and is never a
+        # consumer primary, an additional route, or a direct-only seat.
+        chain = policy.MACHINE_ROUTE_CHAIN
+        self.assertIn("zai,glm-5.4", chain)
+        self.assertIn("zai-alt,glm-5.4", chain)
+        self.assertEqual(chain[chain.index("zai,glm-5.4") + 1], "zai-alt,glm-5.4")
+        self.assertNotIn("zai-alt,glm-5.4", policy.MACHINE_CONSUMERS.values())
+        for extras in policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.values():
+            self.assertNotIn("zai-alt,glm-5.4", extras)
+        for directs in policy.MACHINE_CONSUMER_DIRECT_ROUTES.values():
+            self.assertNotIn("zai-alt,glm-5.4", directs)
+
+    def test_zai_alt_tier_keeps_the_primary_key_on_the_bare_glm54_alias(self) -> None:
+        # A second provider advertising the same model must not take the
+        # canonical bare id away from the primary coding-plan key: the bare
+        # "glm-5.4" alias still names zai,glm-5.4 in every consumer, while
+        # the alt key is reached only through its own qualified route.
+        machine_policy = policy.default_policy()
+        config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+            },
+        }
+        for consumer in policy.MACHINE_CONSUMERS:
+            with self.subTest(consumer=consumer):
+                derived = policy.derive(copy.deepcopy(config), machine_policy, consumer)
+                aliases = derived["Router"]["modelAliases"]
+                self.assertEqual(aliases["glm-5.4"], "zai,glm-5.4")
+                self.assertIn("zai-alt,glm-5.4", derived["Router"]["tiers"])
+                alt = next(
+                    provider
+                    for provider in derived["Providers"]
+                    if provider["name"] == "zai-alt"
+                )
+                self.assertEqual(alt["models"], ["glm-5.4"])
+                self.assertEqual(alt["api_key"], "${CCR_ZAI_ALT_API_KEY}")
 
     def test_glm54_supersedes_glm53_as_primary_and_vision_head(self) -> None:
         # 2026-11-23 user direction: GLM-5.4 is the canonical coding-plan

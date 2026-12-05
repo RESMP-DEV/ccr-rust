@@ -56,6 +56,13 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # answered that it could not see any image content. Evidence:
     # evidence/glm54-vision-qualification-20261123.md.
     "zai,glm-5.4",
+    # 2026-12-04 user direction: a second named Z.AI key option for GLM.
+    # zai-alt is a separate key and account, not another seat of the same
+    # plan, and it is a lower-priority option rather than an equal lever: it
+    # sits behind the primary coding-plan key so the chain only reaches it
+    # after the zai tier fails, and it stays ahead of the paid-per-query
+    # cloud fallback.
+    "zai-alt,glm-5.4",
     # 2026-12-02 user direction: Gemini 4 Hydrogen is the cheap, high-context
     # cloud fallback. 2026-12-04 user direction: because Hydrogen is paid per
     # query, it sits below all flat-rate cloud tiers as the last cloud fallback
@@ -188,6 +195,28 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
         # so a stale client pin is served the successor instead of the
         # retired model. 2026-12-04 user direction: glm-5.3-flash leaves the
         # map because it is a real cheap route in the shared chain.
+        "modelMap": {
+            "glm-5.3": "glm-5.4",
+            "glm-5.3-flashx": "glm-5.4",
+        },
+        "models": ["glm-5.4", "glm-5.3", "glm-5.3-flashx", "glm-5.3-flash"],
+        "honor_ratelimit_headers": False,
+    },
+    # 2026-12-04 user direction: a second named Z.AI key option so a
+    # different key source can serve the same GLM models. This is a separate
+    # key and account, registered immediately after the primary coding-plan
+    # key so the shared provider list reads primary-first. It is a
+    # lower-priority option, not an equal lever: the chain reaches it only
+    # after the zai tier fails, and the canonical bare "glm-5.4" alias stays
+    # on the primary key.
+    "zai-alt": {
+        "name": "zai-alt",
+        "api_base_url": "https://api.z.ai/api/v1",
+        "api_key": "${CCR_ZAI_ALT_API_KEY}",
+        "protocol": "responses",
+        "auth_header": "authorization",
+        # Same model surface as the primary Z.AI key: the retired glm-5.3
+        # ids still resolve to glm-5.4 at dispatch time.
         "modelMap": {
             "glm-5.3": "glm-5.4",
             "glm-5.3-flashx": "glm-5.4",
@@ -438,7 +467,10 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # MiniMax bar while reserving headroom for M3.1-Flash workers) in the
     # shared policy while keeping glm-workers.json and ocr-reviewers.json
     # ungated.
-    "e620d19b0f4d8a5dfd84a1b82da80cbbc8fbd733cb7db016d6f657ce53b2f1f0"
+    # 2026-12-04: register a second named Z.AI key option ("zai-alt",
+    # ${CCR_ZAI_ALT_API_KEY}) and route it behind the primary coding-plan
+    # key as a lower-priority fallback seat for the same GLM models.
+    "efe602e1f49c97faac7762359487a16c2913eec97bbb6001ce66fe37c4e0ab5f"
 )
 
 
@@ -712,20 +744,36 @@ def derive(
     # id). Derive one alias per unambiguous tier model so advertised ids stay
     # routable without hand-editing every consumer; an operator entry is never
     # overridden, and a name two providers share stays unaliased rather than
-    # silently choosing a winner.
+    # silently choosing a winner, unless both providers are the same upstream
+    # service under different credentials, in which case the earlier tier
+    # keeps the bare id.
     derived_aliases = result["Router"].get("modelAliases")
     if not isinstance(derived_aliases, dict):
         derived_aliases = {}
         result["Router"]["modelAliases"] = derived_aliases
-    claims: dict[str, int] = {}
+    claims: dict[str, list[str]] = {}
     for route in tiers:
         model = route.partition(",")[2]
         if model:
-            claims[model] = claims.get(model, 0) + 1
-    for route in tiers:
-        model = route.partition(",")[2]
-        if model and claims[model] == 1 and model not in derived_aliases:
-            derived_aliases[model] = route
+            claims.setdefault(model, []).append(route)
+    for model, claimants in claims.items():
+        # One model id can be claimed by two tiers when the same upstream is
+        # registered twice under different credentials: zai and zai-alt are
+        # one upstream service under two credentials. Those name one product,
+        # so the bare id keeps the earlier tier and the primary account keeps
+        # the canonical identity; the lower-priority duplicate-key option never
+        # takes the bare id over. Two different providers stay ambiguous.
+        if model in derived_aliases:
+            continue
+        if len(claimants) == 1:
+            derived_aliases[model] = claimants[0]
+            continue
+        bases = {
+            providers.get(route.partition(",")[0], {}).get("api_base_url")
+            for route in claimants
+        }
+        if len(bases) == 1 and None not in bases:
+            derived_aliases[model] = claimants[0]
     # Stable client handle: a pin like Codex's `ccr-primary` follows the
     # consumer's primary tier across cordons and restores without restarting
     # long-lived clients, which read their model pin only at process start.
