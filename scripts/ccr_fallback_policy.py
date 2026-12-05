@@ -26,26 +26,16 @@ ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 # JSON. Route changes require a source change, tests, and live qualification.
 MACHINE_ROOT = ROOT
 MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
-    # 2026-12-04 user direction: M4 does not lead the shared chain.
-    # GLM-5.4 stays the primary driver for the main, auth, and OCR lanes,
-    # Gemini 4 Hydrogen is the first shared fallback, MiniMax M4 follows as
-    # the sub-agent primary, and GLM-5.3-Flash is a real cheap route rather
-    # than a modelMap rewrite. M3.1-Flash is removed entirely.
-    # 2026-12-02 user direction: Gemini 4 Hydrogen is the cheap, high-context
-    # cloud fallback. It uses the Gemini Developer API through the
-    # OpenAI-compatible endpoint, so no transformer or Rust change is needed.
-    # Dynamic per-request reasoning_effort is left untouched; do not set
-    # force_reasoning_effort on this provider. The `gemini-4-neon` model is
-    # deliberately excluded for now because existing Neon utilization is
-    # already high. Evidence:
-    # evidence/google-gemini-fallback-baseline-20261202.md.
-    "gemini-api,gemini-4-hydrogen",
-    # 2026-12-04 user direction: MiniMax M4 is the sub-agent primary and the
-    # second shared tier. It burns fewer reasoning tokens than the GLM
-    # primary, so the worker lane starts here.
-    "minimax,MiniMax-M4",
-    # 2026-12-04 user direction: GLM-5.3-Flash is a real cheap route. It is
-    # no longer rewritten to glm-5.4 in the provider modelMap.
+    # 2026-12-04 user direction: MiniMax M4 is a direct-only first judgment
+    # seat (kept out of Router.tiers so parallel workers and long-context main
+    # loops do not burn the ~$3.20/5h Token Plan M4 budget). MiniMax-M3.1-Flash
+    # returns as the scoped-worker primary and flat-rate cloud tier (~15-17x
+    # more tokens per unit of MiniMax quota than M4), ahead of GLM-5.4;
+    # GLM-5.3-Flash sits ahead of M3.1-Flash for main/auth/OCR overflow and
+    # right behind M3.1-Flash on workers; paid-per-query Gemini 4 Hydrogen is
+    # the last cloud fallback ahead of resident local35.
+    # 2026-12-04 user direction: GLM-5.3-Flash is a real cheap route. It is no
+    # longer rewritten to glm-5.4 in the provider modelMap.
     # 2026-12-24 checkpoint: Z.AI publishes GLM-5.3-Flash at one quarter of
     # the GLM-5.4 credit rate until 2026-12-24 and one half of that rate after
     # that date, on one shared pool. Re-examine this entry on 2026-12-24 and
@@ -54,6 +44,11 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # and nothing is scheduled for removal. This comment records a review date
     # only and changes no route, pin, provider definition, or behavior.
     "zai,glm-5.3-flash",
+    # 2026-12-04 user direction: MiniMax-M3.1-Flash returns as the flat-rate
+    # task-worker primary and shared cloud fallback ahead of GLM-5.4, leaving
+    # ~80% of each MiniMax 5-hour window open for explicit MiniMax-M4 judgment
+    # calls while preserving Z.AI quota for main and hard-worker escalations.
+    "minimax,MiniMax-M3.1-Flash",
     # 2026-11-23 user direction: GLM-5.4 supersedes GLM-5.3 as the Z.AI
     # coding-plan model and is the Z.AI vision head: a live two-color PNG
     # probe through the exact Responses endpoint CCR uses returned
@@ -61,26 +56,41 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # answered that it could not see any image content. Evidence:
     # evidence/glm54-vision-qualification-20261123.md.
     "zai,glm-5.4",
+    # 2026-12-02 user direction: Gemini 4 Hydrogen is the cheap, high-context
+    # cloud fallback. 2026-12-04 user direction: because Hydrogen is paid per
+    # query, it sits below all flat-rate cloud tiers as the last cloud fallback
+    # ahead of local35. Dynamic per-request reasoning_effort is left untouched;
+    # do not set force_reasoning_effort on this provider. The `gemini-4-neon`
+    # model is deliberately excluded for now because existing Neon utilization
+    # is already high. Evidence:
+    # evidence/google-gemini-fallback-baseline-20261202.md.
+    "gemini-api,gemini-4-hydrogen",
     # 2026-12-04 user direction: `strata-b550,qwen3.8-flash-next-coder` left
     # the automatic shared chain to uplift the sub-agent floor. Strata is a
     # one-in-flight FIFO server with a 16384-token context and cannot hold the
-    # observed 77K-token worker shape; `local27` has 262144 context and stays
-    # the free crawl-back. The provider definition remains registered below so
+    # observed 77K-token worker shape; `local35` is the resident Qwen4-35B-A3B
+    # server and stays the free crawl-back. The provider definition remains
+    # registered below so
     # an explicit pin still resolves.
     # 2026-10-21 user direction: the resident local Qwen3.8-27B MXFP4 MLX
     # server is the very last crawl-back tier for every consumer (standard,
     # interactive/auth, workers), so a cloud-wide outage or exhausted windows
     # still leave a serving model. It costs nothing and cannot 429, but it is
     # the slowest and weakest tier, hence last.
-    "local27,qwen3.8-27b-mxfp4",
+    # 2026-12-04 user direction: the resident Qwen4-35B-A3B MXFP4 MLX server
+    # replaces the 27B as the final tier. The 27B provider stays registered
+    # below so an explicit pin still resolves.
+    "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
 )
 MACHINE_CONSUMERS: dict[str, str] = {
     # 2026-12-04 user direction: main, auth, and OCR keep GLM-5.4 as the
-    # primary driver. The sub-agent lane uses MiniMax M4 because it burns
-    # fewer reasoning tokens.
+    # primary driver. Parallelizable task workers start on MiniMax-M3.1-Flash
+    # (15-17x more tokens per MiniMax quota unit than M4) with GLM-5.3-Flash
+    # and GLM-5.4 behind it for overflow and difficulty escalation; MiniMax M4
+    # stays a direct-only first judgment seat below.
     "config.json": "zai,glm-5.4",
     "config-auth.json": "zai,glm-5.4",
-    "glm-workers.json": "minimax,MiniMax-M4",
+    "glm-workers.json": "minimax,MiniMax-M3.1-Flash",
     # OCR keeps its distinct code-review route, but that route is no longer the
     # default: the lane now defaults to GLM-5.4 and the OpenRouter pin moves
     # to a direct-only seat below. SenseNova is not inserted: that consumer is
@@ -88,23 +98,56 @@ MACHINE_CONSUMERS: dict[str, str] = {
     # SenseNova from review work.
     "ocr-reviewers.json": "zai,glm-5.4",
 }
-# Additional routes are private seats ahead of the shared chain. The
-# 2026-10-19 Qwen removal took the main/auth `qwen,qwen3.8-max` seat out with
-# it; the worker lane's dated GLM-5.3-Flash seat is the only one, and a new
-# private seat needs a dated approval here.
+# Additional routes are private seats ahead of the shared chain. Main and auth
+# place MiniMax M4 behind both flat-rate Z.AI tiers (glm-5.4 then glm-5.3-flash)
+# so M4 only activates for primary interactive sessions when Z.AI is out, while
+# workers and OCR never inherit M4 as an automatic fallback tier.
 MACHINE_CONSUMER_ADDITIONAL_ROUTES: dict[str, tuple[str, ...]] = {
-    # 2026-12-04 user direction: the sub-agent lane adds GLM-5.3-Flash as a
-    # real cheap route behind its MiniMax M4 primary.
-    # 2026-12-24 checkpoint: re-examine this seat together with the shared
-    # chain entry above when the GLM-5.3-Flash credit rate moves from one
-    # quarter to one half of the GLM-5.4 rate; keep it unless that
-    # re-examination says otherwise, with no hard stop.
-    "glm-workers.json": ("zai,glm-5.3-flash",),
+    "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+    "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+}
+MACHINE_QUOTA_SOURCES: dict[str, dict[str, Any]] = {
+    "minimax": {
+        "kind": "minimax_remains_percent",
+        "url": "https://platform.minimax.io/backend/account/token_plan/remains_percent",
+        "apiKey": "${CCR_MINIMAX_API_KEY}",
+        "pollIntervalMs": 60000,
+        "staleAfterMs": 300000,
+        "requestTimeoutMs": 5000,
+    },
+}
+# Measured basis: MiniMax legacy Token Plan Max is calibrated at ~$3.20/5h and
+# ~$32/wk on M4 (evidence/m4-judgment-direct-only-20261204.md), shared with
+# M3.1-Flash workers; a 100K prompt ceiling + 50% 5h / 20% weekly reserve floor
+# keeps M4 on short/fresh main turns without starving M3.1-Flash workers or
+# burning the bar on 280K loops, and promoteToFront lets friendly-alias main
+# traffic consume the idle MiniMax bar while the reserve floors hold. The
+# Dec 3-5 deeper-context CDF puts this at ~71% combined weekly utilization
+# (evidence/phase3-encoders-and-quota-audits-20261204.md). Explicit/strict M4
+# pins bypass the gate.
+_M4_MAIN_TIER_GATE: dict[str, Any] = {
+    "maxPromptTokens": 100000,
+    "quotaSource": "minimax",
+    "minIntervalRemainingPct": 50.0,
+    "minWeeklyRemainingPct": 20.0,
+    "bypassOnDirect": True,
+    "bypassOnStrict": True,
+    "promoteToFront": True,
+}
+MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
+    name: {"minimax,MiniMax-M4": dict(_M4_MAIN_TIER_GATE)}
+    for name in ("config.json", "config-auth.json")
 }
 # Direct-only seats are configured in consumer JSON but never inserted into
 # Router.tiers. CCR serves an explicit provider,model pin as a one-tier request
 # while normal failures continue through the shared chain.
 MACHINE_CONSUMER_DIRECT_ROUTES: dict[str, tuple[str, ...]] = {
+    # 2026-12-04 user direction: on glm-workers.json, MiniMax M4 stays a
+    # direct-only first judgment seat (never in worker Router.tiers) so
+    # parallelizable workers cannot drain the ~$3.20/5h Token Plan M4 budget.
+    # On config.json and config-auth.json, M4 sits in additional_routes behind
+    # both Z.AI tiers so it triggers automatically only when GLM-5.4 and
+    # GLM-5.3-Flash are both out (and explicit/strict M4 pins still work).
     # 2026-10-23 user direction: the local Holo4 vision model is a
     # computer-use specialist, not a general chat fallback. It is pinned per
     # consumer so an agent can request it explicitly and CCR serves it as a
@@ -112,6 +155,7 @@ MACHINE_CONSUMER_DIRECT_ROUTES: dict[str, tuple[str, ...]] = {
     "config.json": ("holo4,holo4-35b-a3b",),
     "config-auth.json": ("holo4,holo4-35b-a3b",),
     "glm-workers.json": (
+        "minimax,MiniMax-M4",
         "sensenova-vision,sensenova-6.8-flash-lite",
         "holo4,holo4-35b-a3b",
     ),
@@ -276,6 +320,21 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
             "use": [["maxtoken", {"max_tokens": 16384, "only_if_missing": True}]]
         },
     },
+    # Resident local MLX server (mlx_lm.server, Qwen4-35B-A3B MXFP4) on this
+    # Mac. It replaces the 27B as the free crawl-back tier. The server ignores
+    # the request model name and needs no auth; the credential reference exists
+    # only because shared providers require one.
+    "local35": {
+        "name": "local35",
+        "api_base_url": "http://127.0.0.1:8082/v1",
+        "api_key": "${CCR_LOCAL27_API_KEY}",
+        "protocol": "openai",
+        "models": ["/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4"],
+        "maxInflight": 2,
+        "transformer": {
+            "use": [["maxtoken", {"max_tokens": 16384, "only_if_missing": True}]]
+        },
+    },
     # Keyed LAN Strata service on B550. The localhost tunnel is ZeroTier-first
     # with authenticated router/LAN and Strix-jump fallbacks, so it never pins
     # a historical IPv4 address. The service enforces the referenced credential.
@@ -335,20 +394,15 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
         "api_key": "${CCR_MINIMAX_API_KEY}",
         "protocol": "anthropic",
         "auth_header": "authorization",
-        # 2026-12-04 user direction: MiniMax-M3.1-Flash must never be served.
-        # Provider.models is an advertisement, not an access control: dispatch
-        # matches the provider name rather than model membership, so an
-        # explicit "minimax,MiniMax-M3.1-Flash" pin still reached the upstream
-        # and was answered by the retired model. The model map below rewrites
-        # that explicit pin onto MiniMax-M4 at dispatch time, so a stale client
-        # pin is served the successor instead of the retired model.
-        "modelMap": {
-            "MiniMax-M3.1-Flash": "MiniMax-M4",
-        },
-        "models": ["MiniMax-M4"],
-        # Required for MiniMax M4 compatibility: adaptive thinking
-        # injection and malformed-output sanitization live in the transformer.
-        # Without this the registry builds an empty chain and neither runs.
+        # 2026-12-04 user direction: both MiniMax-M4 (direct-only first
+        # judgment seat) and MiniMax-M3.1-Flash (task-worker primary and
+        # flat-rate fallback tier) are active. Listing MiniMax-M3.1-Flash in
+        # models lets the dispatch guard serve M3-family requests as
+        # MiniMax-M3.1-Flash while MiniMax-M4 keeps its own ID.
+        "models": ["MiniMax-M4", "MiniMax-M3.1-Flash"],
+        # Required for MiniMax compatibility: adaptive thinking injection and
+        # malformed-output sanitization live in the transformer. Without this
+        # the registry builds an empty chain and neither runs.
         "transformer": {"use": ["minimax"]},
         # 2026-10-25 user direction: no static prefill-token budget. The
         # 250K budget added 2026-10-22 assumed deferred large prefills could
@@ -377,17 +431,14 @@ os.umask(UMASK)
 # editor could still change an unconstrained field. Any change to the approved
 # policy body must update this pin in the same reviewed source change.
 MACHINE_POLICY_INTEGRITY_SHA256 = (
-    # 2026-12-04 user direction: Strata B550 left the automatic shared chain
-    # to uplift the sub-agent floor; the provider stays registered but
-    # unrouted, and this pin covers the resulting five-route policy body.
-    # 2026-12-04 user direction: per-use redesign. Gemini 4 Hydrogen leads
-    # the shared chain, MiniMax M4 is the worker primary with GLM-5.3-Flash
-    # as its additional route, GLM-5.4 remains the main/auth/OCR primary
-    # driver, and M3.1-Flash is removed.
-    # 2026-12-04 user direction: the minimax provider gains a modelMap that
-    # rewrites an explicit MiniMax-M3.1-Flash pin onto MiniMax-M4, because
-    # dispatch matches provider names rather than model membership.
-    "69ba4874956bfe4b68f83acfcac8d04d0505fb583b4466a68437d244d3bf55ef"
+    # 2026-12-05: govern Router.quotaSources ("minimax") and Router.tierGates
+    # ("minimax,MiniMax-M4" on config.json and config-auth.json only, with a
+    # 100K prompt ceiling, 50% 5h / 20% weekly reserve floor, and
+    # promoteToFront enabled so friendly-alias main traffic consumes the idle
+    # MiniMax bar while reserving headroom for M3.1-Flash workers) in the
+    # shared policy while keeping glm-workers.json and ocr-reviewers.json
+    # ungated.
+    "e620d19b0f4d8a5dfd84a1b82da80cbbc8fbd733cb7db016d6f657ce53b2f1f0"
 )
 
 
@@ -425,6 +476,28 @@ def read_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def default_policy() -> dict[str, Any]:
+    """Return the canonical machine fallback policy."""
+    consumers: dict[str, dict[str, Any]] = {}
+    for name, primary in MACHINE_CONSUMERS.items():
+        settings: dict[str, Any] = {
+            "primary": primary,
+            "additional_routes": list(MACHINE_CONSUMER_ADDITIONAL_ROUTES.get(name, ())),
+            "direct_routes": list(MACHINE_CONSUMER_DIRECT_ROUTES.get(name, ())),
+        }
+        tier_gates = MACHINE_CONSUMER_TIER_GATES.get(name)
+        if tier_gates:
+            settings["tier_gates"] = copy.deepcopy(tier_gates)
+        consumers[name] = settings
+    return {
+        "version": 1,
+        "routes": list(MACHINE_ROUTE_CHAIN),
+        "providers": copy.deepcopy(list(MACHINE_SHARED_PROVIDERS.values())),
+        "quota_sources": copy.deepcopy(MACHINE_QUOTA_SOURCES),
+        "consumers": consumers,
+    }
+
+
 def load_policy(root: Path = ROOT) -> dict[str, Any]:
     policy = read_json(root / "fallback-policy.json")
     if policy.get("version") != 1:
@@ -437,6 +510,14 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
         or len(set(routes)) != len(routes)
     ):
         raise ValueError("Policy routes must be a nonempty unique provider,model list")
+    quota_sources = policy.get("quota_sources", {})
+    if not isinstance(quota_sources, dict) or any(
+        not isinstance(source_name, str)
+        or not source_name
+        or not isinstance(source_spec, dict)
+        for source_name, source_spec in quota_sources.items()
+    ):
+        raise ValueError("Policy quota_sources must map source names to objects")
     consumers = policy.get("consumers")
     if not isinstance(consumers, dict) or not consumers:
         raise ValueError("Policy requires registered consumers")
@@ -467,6 +548,14 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
             not isinstance(r, str) or r.count(",") != 1 for r in direct
         ):
             raise ValueError(f"Invalid direct routes for {name}")
+        tier_gates = settings.get("tier_gates", {})
+        if not isinstance(tier_gates, dict) or any(
+            not isinstance(route, str)
+            or route.count(",") != 1
+            or not isinstance(gate, dict)
+            for route, gate in tier_gates.items()
+        ):
+            raise ValueError(f"Invalid tier gates for {name}")
     if root.resolve() == MACHINE_ROOT.resolve():
         if tuple(routes) != MACHINE_ROUTE_CHAIN:
             raise ValueError(
@@ -495,6 +584,14 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
                 raise ValueError(
                     f"Consumer {name} direct routes must remain {expected_direct}"
                 )
+            expected_tier_gates = MACHINE_CONSUMER_TIER_GATES.get(name)
+            if expected_tier_gates is None:
+                if "tier_gates" in consumers[name]:
+                    raise ValueError(f"Consumer {name} must not configure tier gates")
+            elif consumers[name].get("tier_gates") != expected_tier_gates:
+                raise ValueError(
+                    f"Consumer {name} tier gates must remain {expected_tier_gates}"
+                )
         shared = {
             provider["name"]: provider
             for provider in policy.get("providers", [])
@@ -504,6 +601,11 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
             raise ValueError(
                 "Machine shared provider definitions do not match the approved"
                 f" source policy: expected {sorted(MACHINE_SHARED_PROVIDERS)}"
+            )
+        if quota_sources != MACHINE_QUOTA_SOURCES:
+            raise ValueError(
+                "Machine quota sources do not match the approved source policy:"
+                f" expected {sorted(MACHINE_QUOTA_SOURCES)}"
             )
         policy_body = json.dumps(policy, sort_keys=True)
         observed = hashlib.sha256(policy_body.encode()).hexdigest()
@@ -627,7 +729,7 @@ def derive(
     # Stable client handle: a pin like Codex's `ccr-primary` follows the
     # consumer's primary tier across cordons and restores without restarting
     # long-lived clients, which read their model pin only at process start.
-    derived_aliases.setdefault("ccr-primary", primary)
+    derived_aliases["ccr-primary"] = primary
     if router.get("topK") is not None:
         raise ValueError(
             f"Consumer {consumer} must remove topK before using strict fallback"
@@ -635,6 +737,38 @@ def derive(
     router.update(
         default=primary, tiers=tiers, strictTierOrder=True, ignoreDirect=False
     )
+    tier_gates = settings.get("tier_gates")
+    if tier_gates:
+        router["tierGates"] = copy.deepcopy(tier_gates)
+        policy_quota_sources = policy.get("quota_sources", {})
+        referenced_sources: dict[str, Any] = {}
+        for route, gate in tier_gates.items():
+            if not isinstance(gate, dict):
+                raise TypeError(
+                    f"Consumer {consumer} has invalid tier gate for {route}"
+                )
+            source_name = gate.get("quotaSource")
+            if source_name is None:
+                continue
+            if not isinstance(source_name, str) or not source_name:
+                raise ValueError(
+                    f"Consumer {consumer} tier gate {route} has invalid quotaSource"
+                )
+            if source_name not in policy_quota_sources:
+                raise ValueError(
+                    f"Consumer {consumer} tier gate {route} references unknown quota"
+                    f" source: {source_name}"
+                )
+            referenced_sources[source_name] = copy.deepcopy(
+                policy_quota_sources[source_name]
+            )
+        if referenced_sources:
+            router["quotaSources"] = referenced_sources
+        else:
+            router.pop("quotaSources", None)
+    else:
+        router.pop("tierGates", None)
+        router.pop("quotaSources", None)
     sweeps = router.get("retrySweeps")
     if not isinstance(sweeps, dict) or sweeps.get("enabled") is not True:
         raise ValueError(f"Consumer {consumer} must enable native retry sweeps")

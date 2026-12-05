@@ -100,27 +100,38 @@ ids that the router otherwise silently dispatches to `Router.default` (a
 requested `MiniMax-M3.1-Flash-Preview` was measured serving `zai,glm-5.3`
 before the alias existed). An operator alias entry is never overridden, and a
 model name offered by two providers stays unaliased rather than guessing.
-The approved main-machine shared chain is `gemini-api,gemini-4-hydrogen`
-(added 2026-12-02 as the cloud fallback; dynamic per-request
-`reasoning_effort`, with no static `force_reasoning_effort`), MiniMax
-`minimax,MiniMax-M4`, `zai,glm-5.3-flash`, GLM-5.4 (`zai,glm-5.4`), and
-resident `local27,qwen3.8-27b-mxfp4`. On 2026-12-04 the keyed B550 Strata
+The approved main-machine shared chain is five routes: `zai,glm-5.3-flash`,
+`minimax,MiniMax-M3.1-Flash`, GLM-5.4 (`zai,glm-5.4`),
+`gemini-api,gemini-4-hydrogen` (added 2026-12-02 as the cloud fallback; dynamic
+per-request `reasoning_effort`, with no static `force_reasoning_effort`, placed
+below all flat-rate cloud tiers as the last cloud fallback because it is paid
+per query), and the resident `local35` 35B-A3B server on `127.0.0.1:8082`. Later on 2026-12-04, `minimax,MiniMax-M4` left the automatic shared chain and
+the worker primary after live calibration measured the legacy Token Plan Max M4
+budget at ~$3.20/5h (~$32/week), which parallel worker bursts exhausted in ~40
+minutes: on `config.json` and `config-auth.json` it sits in `additional_routes`
+behind both Z.AI tiers (`zai,glm-5.4` → `zai,glm-5.3-flash` →
+`minimax,MiniMax-M4`), with a tier gate (`maxPromptTokens: 100000`, 50% 5h /
+20% weekly MiniMax reserve floors, `promoteToFront: true`) that moves it to the
+front for friendly-alias main requests while that headroom holds, so short/fresh
+primary turns consume the idle MiniMax bar without starving the workers;
+explicit `provider,model` pins and `strict:` requests stay pinned. On
+`glm-workers.json` it remains a direct-only first judgment seat and
+`minimax,MiniMax-M3.1-Flash` returned as the scoped-worker primary ahead of
+`zai,glm-5.3-flash` and `zai,glm-5.4` (~15-17x more tokens per unit of MiniMax
+quota than M4). Earlier on 2026-12-04 the keyed B550 Strata
 Coder (`strata-b550,qwen3.8-flash-next-coder`) left the automatic chain to
 uplift the sub-agent floor: it is a one-in-flight FIFO server with a
 16384-token context and cannot hold the observed 77K-token worker shape,
-while `local27` has 262144 context and remains the free crawl-back. The
+while `local35` is the resident 35B-A3B server and remains the free crawl-back. The
 Strata provider stays registered but unrouted, so an explicit pin still
-resolves. The 2026-12-04 per-use redesign reordered that chain and removed
-MiniMax `MiniMax-M3.1-Flash` from every route and from the `minimax`
-provider's model list. DeepSeek `deepseek-flash` and Meta Model API
+resolves. DeepSeek `deepseek-flash` and Meta Model API
 `meta,muse-spark-1.3` are registered but unrouted since 2026-12-02 for noise
 reduction. Consumer primaries are per use: `config.json`, `config-auth.json`,
 and `ocr-reviewers.json` keep `zai,glm-5.4`, while the scoped-worker consumer
-`glm-workers.json` uses `minimax,MiniMax-M4` as its primary and carries
-`zai,glm-5.3-flash` as its only `additional_routes` seat, which puts the cheap
-Z.AI flash route directly behind MiniMax M4 for worker traffic. GLM-5.4 is
-still the main, auth, and OCR primary and the Z.AI vision head: it reads
-images, while the superseded GLM-5.3 is text-only.
+`glm-workers.json` uses `minimax,MiniMax-M3.1-Flash` as its primary (with
+`zai,glm-5.3-flash` and `zai,glm-5.4` behind it for overflow and difficulty
+escalation). GLM-5.4 is still the main, auth, and OCR primary and the Z.AI
+vision head: it reads images, while the superseded GLM-5.3 is text-only.
 On 2026-11-23 every consumer primary moved back to `zai,glm-5.4`: the
 scoped-worker primary moved off MiniMax and the OCR lane moved off its
 OpenRouter code-review primary, by user direction that GLM-5.3 must never be
@@ -192,7 +203,7 @@ restores them without rewiring credentials; GLM-5.3-Flash left that group on
 returned to the chain on 2026-10-21 after its
 balance was topped up and a live request passed. The B550 Strata service is
 single-flight with a 16384-token context; it left the automatic chain on
-2026-12-04 (registered but unrouted), and local27, with 262144 context, is
+2026-12-04 (registered but unrouted), and local35, the resident 35B-A3B server, is
 the final free tier. MiniMax
 resolves M3-family and legacy preview requests through a dispatch-level guard:
 `MiniMax-M3.1-Flash` is sent only when the provider lists that id in `models`,

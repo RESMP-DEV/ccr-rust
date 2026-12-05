@@ -268,6 +268,14 @@ class PolicyTests(unittest.TestCase):
         derived = policy.derive(ambiguous, self.policy, "worker.json")
         self.assertNotIn("y", derived["Router"]["modelAliases"])
         self.assertEqual(derived["Router"]["modelAliases"]["x"], "fast,x")
+        # Rotating a consumer primary to another active tier must update
+        # ccr-primary rather than preserving the previous primary target.
+        rotated = copy.deepcopy(derived)
+        self.policy["consumers"]["worker.json"]["primary"] = "fast,y"
+        derived_rotated = policy.derive(rotated, self.policy, "worker.json")
+        self.assertEqual(
+            derived_rotated["Router"]["modelAliases"]["ccr-primary"], "fast,y"
+        )
 
     def test_direct_route_is_kept_out_of_the_fallback_tiers(self) -> None:
         self.policy["consumers"]["worker.json"]["direct_routes"] = ["full,direct"]
@@ -282,23 +290,7 @@ class PolicyTests(unittest.TestCase):
             policy.derive(config, self.policy, "worker.json")
 
     def test_machine_policy_is_pinned_to_source(self) -> None:
-        machine_policy: dict[str, Any] = {
-            "version": 1,
-            "routes": list(policy.MACHINE_ROUTE_CHAIN),
-            "providers": copy.deepcopy(list(policy.MACHINE_SHARED_PROVIDERS.values())),
-            "consumers": {
-                name: {
-                    "primary": primary,
-                    "additional_routes": list(
-                        policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.get(name, ())
-                    ),
-                    "direct_routes": list(
-                        policy.MACHINE_CONSUMER_DIRECT_ROUTES.get(name, ())
-                    ),
-                }
-                for name, primary in policy.MACHINE_CONSUMERS.items()
-            },
-        }
+        machine_policy = policy.default_policy()
         expected_pin = hashlib.sha256(
             json.dumps(machine_policy, sort_keys=True).encode()
         ).hexdigest()
@@ -335,29 +327,39 @@ class PolicyTests(unittest.TestCase):
                 original_extras
             )
 
+            original_gates = copy.deepcopy(
+                self.policy["consumers"]["config.json"]["tier_gates"]
+            )
+            self.policy["consumers"]["config.json"]["tier_gates"]["minimax,MiniMax-M4"][
+                "maxPromptTokens"
+            ] = 280000
+            self.write_policy()
+            with self.assertRaisesRegex(ValueError, "tier gates must remain"):
+                policy.load_policy(self.root)
+            self.policy["consumers"]["config.json"]["tier_gates"] = original_gates
+
+            self.policy["consumers"]["glm-workers.json"]["tier_gates"] = {
+                "minimax,MiniMax-M4": original_gates["minimax,MiniMax-M4"]
+            }
+            self.write_policy()
+            with self.assertRaisesRegex(ValueError, "must not configure tier gates"):
+                policy.load_policy(self.root)
+            self.policy["consumers"]["glm-workers.json"].pop("tier_gates")
+
+            original_quota_sources = copy.deepcopy(self.policy["quota_sources"])
+            self.policy["quota_sources"]["minimax"]["pollIntervalMs"] = 1000
+            self.write_policy()
+            with self.assertRaisesRegex(ValueError, "Machine quota sources"):
+                policy.load_policy(self.root)
+            self.policy["quota_sources"] = original_quota_sources
+
             self.policy["providers"][0]["api_base_url"] = "https://tampered.invalid/v1"
             self.write_policy()
             with self.assertRaisesRegex(ValueError, "shared provider definitions"):
                 policy.load_policy(self.root)
 
     def test_machine_policy_rejects_unconstrained_whole_body_edits(self) -> None:
-        self.policy = {
-            "version": 1,
-            "routes": list(policy.MACHINE_ROUTE_CHAIN),
-            "providers": copy.deepcopy(list(policy.MACHINE_SHARED_PROVIDERS.values())),
-            "consumers": {
-                name: {
-                    "primary": primary,
-                    "additional_routes": list(
-                        policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.get(name, ())
-                    ),
-                    "direct_routes": list(
-                        policy.MACHINE_CONSUMER_DIRECT_ROUTES.get(name, ())
-                    ),
-                }
-                for name, primary in policy.MACHINE_CONSUMERS.items()
-            },
-        }
+        self.policy = policy.default_policy()
         self.write_policy()
         with unittest.mock.patch.object(policy, "MACHINE_ROOT", self.root):
             policy.load_policy(self.root)
@@ -366,36 +368,42 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "approved integrity pin"):
                 policy.load_policy(self.root)
 
-    def test_minimax_worker_primary_uses_the_official_non_preview_model(
+    def test_minimax_m4_is_direct_only_judgment_seat_and_m31_flash_is_worker_primary(
         self,
     ) -> None:
-        # 2026-12-04: MiniMax M4 is the sub-agent primary because it burns
-        # fewer reasoning tokens, and it is the second shared tier behind
-        # Gemini 4 Hydrogen. M3.1-Flash is removed.
+        # 2026-12-04: MiniMax M4 is a direct-only first judgment seat (never in
+        # Router.tiers), while MiniMax-M3.1-Flash is the task-worker primary
+        # and shared flat-rate tier ahead of GLM-5.4.
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M4",
+            "minimax,MiniMax-M3.1-Flash",
         )
         self.assertEqual(
-            policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES["glm-workers.json"],
-            ("zai,glm-5.3-flash",),
+            policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES,
+            {
+                "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+                "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+            },
         )
         self.assertEqual(
-            policy.MACHINE_ROUTE_CHAIN[0],
+            policy.MACHINE_ROUTE_CHAIN[-2],
             "gemini-api,gemini-4-hydrogen",
         )
-        self.assertEqual(policy.MACHINE_ROUTE_CHAIN[1], "minimax,MiniMax-M4")
+        self.assertNotIn("minimax,MiniMax-M4", policy.MACHINE_ROUTE_CHAIN)
+        self.assertIn("minimax,MiniMax-M3.1-Flash", policy.MACHINE_ROUTE_CHAIN)
+        self.assertIn(
+            "minimax,MiniMax-M4",
+            policy.MACHINE_CONSUMER_DIRECT_ROUTES["glm-workers.json"],
+        )
+        for consumer in ("config.json", "config-auth.json", "ocr-reviewers.json"):
+            self.assertNotIn(
+                "minimax,MiniMax-M4",
+                policy.MACHINE_CONSUMER_DIRECT_ROUTES[consumer],
+            )
         minimax = policy.MACHINE_SHARED_PROVIDERS["minimax"]
         self.assertEqual(minimax["auth_header"], "authorization")
-        # 2026-12-04 user direction: MiniMax-M3.1-Flash must never be served.
-        # Provider.models is an advertisement, not an access control: dispatch
-        # matches the provider name rather than model membership, so the
-        # provider model map rewrites an explicit M3.1-Flash pin onto M4.
-        self.assertEqual(
-            minimax["modelMap"],
-            {"MiniMax-M3.1-Flash": "MiniMax-M4"},
-        )
-        self.assertEqual(minimax["models"], ["MiniMax-M4"])
+        self.assertNotIn("modelMap", minimax)
+        self.assertEqual(minimax["models"], ["MiniMax-M4", "MiniMax-M3.1-Flash"])
         self.assertEqual(minimax["transformer"], {"use": ["minimax"]})
         # The 2026-10-22 token-collision budget was removed 2026-10-25 by
         # user direction: during Z.AI window walls, deferral became
@@ -441,21 +449,22 @@ class PolicyTests(unittest.TestCase):
         # but stay registered so a dated re-approval restores them.
         # 2026-12-04: Strata B550 joined that group when its single-flight
         # FIFO (16384-token context) could not hold the observed 77K-token
-        # worker shape; the provider stays registered but unrouted.
+        # worker shape; MiniMax M4 also left the automatic chain to become a
+        # direct-only first judgment seat on main, auth, and worker consumers.
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN,
             (
-                "gemini-api,gemini-4-hydrogen",
-                "minimax,MiniMax-M4",
                 "zai,glm-5.3-flash",
+                "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.4",
-                "local27,qwen3.8-27b-mxfp4",
+                "gemini-api,gemini-4-hydrogen",
+                "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ),
         )
+        self.assertNotIn("minimax,MiniMax-M4", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn(
             "strata-b550,qwen3.8-flash-next-coder", policy.MACHINE_ROUTE_CHAIN
         )
-        self.assertNotIn("minimax,MiniMax-M3.1-Flash", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn("gmi,Qwen/Qwen3.8-Max-0902", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn("deepseek,deepseek-flash", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn("meta,muse-spark-1.3", policy.MACHINE_ROUTE_CHAIN)
@@ -542,61 +551,62 @@ class PolicyTests(unittest.TestCase):
     ) -> None:
         # 2026-12-04: GLM-5.4 stays the main/auth primary and the fourth
         # shared tier; GLM-5.3-Flash is a real cheap route ahead of it. Strata
-        # B550 left the chain that day, so local27 is the sole local tier and
+        # B550 left the chain that day, so local35 is the sole local tier and
         # remains final after the 2026-11-23 Tetra cordon.
         self.assertNotIn("zai,glm-5.3-flashx", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN[-2],
-            "zai,glm-5.4",
+            "gemini-api,gemini-4-hydrogen",
         )
         self.assertNotIn("tetra-vllm,", str(policy.MACHINE_ROUTE_CHAIN))
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN[-1],
-            "local27,qwen3.8-27b-mxfp4",
+            "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
         )
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M4",
+            "minimax,MiniMax-M3.1-Flash",
         )
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
 
-    def test_worker_chain_uses_m4_primary_and_keeps_glm54_fallback(
+    def test_worker_chain_uses_m31_flash_primary_ahead_of_glm54(
         self,
     ) -> None:
-        # 2026-12-04: Gemini 4 Hydrogen leads the shared chain, MiniMax M4 is
-        # the sub-agent primary because it burns fewer reasoning tokens, and
-        # GLM-5.3-Flash is a real cheap route ahead of GLM-5.4; the free
-        # local27 tier follows the cloud lane after Strata B550 left the
-        # automatic chain the same day.
+        # 2026-12-04: MiniMax-M3.1-Flash leads the task-worker lane ahead of
+        # GLM-5.3-Flash and GLM-5.4; paid-per-query Gemini 4 Hydrogen is the
+        # last cloud fallback ahead of local35, and MiniMax M4 is a direct-only
+        # judgment seat.
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN,
             (
-                "gemini-api,gemini-4-hydrogen",
-                "minimax,MiniMax-M4",
                 "zai,glm-5.3-flash",
+                "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.4",
-                "local27,qwen3.8-27b-mxfp4",
+                "gemini-api,gemini-4-hydrogen",
+                "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ),
         )
         self.assertNotIn("zai,glm-5.3", policy.MACHINE_ROUTE_CHAIN)
+        self.assertNotIn("minimax,MiniMax-M4", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M4",
+            "minimax,MiniMax-M3.1-Flash",
         )
 
-    def test_gemini_hydrogen_is_the_first_cloud_fallback(self) -> None:
+    def test_gemini_hydrogen_is_the_last_cloud_fallback(self) -> None:
         # 2026-12-02: Gemini 4 Hydrogen is the cheap, high-context cloud
-        # fallback. 2026-12-04: it now leads the shared chain, ahead of
-        # MiniMax M4 and the real GLM-5.3-Flash route. Dynamic reasoning is
-        # left to the caller, so the provider must not carry a static
-        # force_reasoning_effort.
+        # fallback. 2026-12-04: because Hydrogen is paid per query, it sits
+        # below all flat-rate cloud tiers as the last cloud fallback ahead of
+        # local35. Dynamic reasoning is left to the caller, so the provider
+        # must not carry a static force_reasoning_effort.
         self.assertEqual(
-            policy.MACHINE_ROUTE_CHAIN[:3],
+            policy.MACHINE_ROUTE_CHAIN[:4],
             (
-                "gemini-api,gemini-4-hydrogen",
-                "minimax,MiniMax-M4",
                 "zai,glm-5.3-flash",
+                "minimax,MiniMax-M3.1-Flash",
+                "zai,glm-5.4",
+                "gemini-api,gemini-4-hydrogen",
             ),
         )
         gemini = policy.MACHINE_SHARED_PROVIDERS["gemini-api"]
@@ -610,22 +620,7 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn("force_reasoning_effort", gemini)
 
     def test_main_and_auth_share_the_chain_after_the_qwen_removal(self) -> None:
-        machine_policy = {
-            "version": 1,
-            "routes": list(policy.MACHINE_ROUTE_CHAIN),
-            "providers": copy.deepcopy(list(policy.MACHINE_SHARED_PROVIDERS.values())),
-            "consumers": {
-                name: {
-                    "primary": primary,
-                    "additional_routes": list(extras),
-                    "direct_routes": list(
-                        policy.MACHINE_CONSUMER_DIRECT_ROUTES.get(name, ())
-                    ),
-                }
-                for name, primary in policy.MACHINE_CONSUMERS.items()
-                for extras in (policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.get(name, ()),)
-            },
-        }
+        machine_policy = policy.default_policy()
         config: dict[str, Any] = {
             "Providers": [],
             "Router": {
@@ -642,35 +637,23 @@ class PolicyTests(unittest.TestCase):
             derived["Router"]["tiers"],
             [
                 "zai,glm-5.4",
-                "gemini-api,gemini-4-hydrogen",
-                "minimax,MiniMax-M4",
                 "zai,glm-5.3-flash",
-                "local27,qwen3.8-27b-mxfp4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash",
+                "gemini-api,gemini-4-hydrogen",
+                "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
         )
         self.assertEqual(
             policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES,
-            {"glm-workers.json": ("zai,glm-5.3-flash",)},
+            {
+                "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+                "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+            },
         )
 
     def test_derived_tiers_match_the_per_use_design(self) -> None:
-        machine_policy = {
-            "version": 1,
-            "routes": list(policy.MACHINE_ROUTE_CHAIN),
-            "providers": copy.deepcopy(list(policy.MACHINE_SHARED_PROVIDERS.values())),
-            "consumers": {
-                name: {
-                    "primary": primary,
-                    "additional_routes": list(
-                        policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.get(name, ())
-                    ),
-                    "direct_routes": list(
-                        policy.MACHINE_CONSUMER_DIRECT_ROUTES.get(name, ())
-                    ),
-                }
-                for name, primary in policy.MACHINE_CONSUMERS.items()
-            },
-        }
+        machine_policy = policy.default_policy()
         config: dict[str, Any] = {
             "Providers": [],
             "Router": {
@@ -681,37 +664,144 @@ class PolicyTests(unittest.TestCase):
         expected = {
             "config.json": [
                 "zai,glm-5.4",
-                "gemini-api,gemini-4-hydrogen",
-                "minimax,MiniMax-M4",
                 "zai,glm-5.3-flash",
-                "local27,qwen3.8-27b-mxfp4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash",
+                "gemini-api,gemini-4-hydrogen",
+                "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
             "config-auth.json": [
                 "zai,glm-5.4",
-                "gemini-api,gemini-4-hydrogen",
-                "minimax,MiniMax-M4",
                 "zai,glm-5.3-flash",
-                "local27,qwen3.8-27b-mxfp4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash",
+                "gemini-api,gemini-4-hydrogen",
+                "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
             "ocr-reviewers.json": [
                 "zai,glm-5.4",
-                "gemini-api,gemini-4-hydrogen",
-                "minimax,MiniMax-M4",
                 "zai,glm-5.3-flash",
-                "local27,qwen3.8-27b-mxfp4",
+                "minimax,MiniMax-M3.1-Flash",
+                "gemini-api,gemini-4-hydrogen",
+                "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
             "glm-workers.json": [
-                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.3-flash",
-                "gemini-api,gemini-4-hydrogen",
                 "zai,glm-5.4",
-                "local27,qwen3.8-27b-mxfp4",
+                "gemini-api,gemini-4-hydrogen",
+                "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
         }
         for consumer, tiers in expected.items():
             with self.subTest(consumer=consumer):
                 derived = policy.derive(copy.deepcopy(config), machine_policy, consumer)
                 self.assertEqual(derived["Router"]["tiers"], tiers)
+                minimax = next(
+                    p for p in derived["Providers"] if p["name"] == "minimax"
+                )
+                if consumer == "ocr-reviewers.json":
+                    self.assertEqual(minimax["models"], ["MiniMax-M3.1-Flash"])
+                else:
+                    self.assertEqual(
+                        minimax["models"], ["MiniMax-M4", "MiniMax-M3.1-Flash"]
+                    )
+
+    def test_m4_tier_gates_and_quota_sources_apply_only_to_main_and_auth(self) -> None:
+        machine_policy = policy.default_policy()
+        expected_pin = hashlib.sha256(
+            json.dumps(machine_policy, sort_keys=True).encode()
+        ).hexdigest()
+        self.assertEqual(expected_pin, policy.MACHINE_POLICY_INTEGRITY_SHA256)
+
+        base_config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+            },
+        }
+        expected_gate = {
+            "maxPromptTokens": 100000,
+            "quotaSource": "minimax",
+            "minIntervalRemainingPct": 50.0,
+            "minWeeklyRemainingPct": 20.0,
+            "bypassOnDirect": True,
+            "bypassOnStrict": True,
+            "promoteToFront": True,
+        }
+        expected_source = {
+            "kind": "minimax_remains_percent",
+            "url": "https://platform.minimax.io/backend/account/token_plan/remains_percent",
+            "apiKey": "${CCR_MINIMAX_API_KEY}",
+            "pollIntervalMs": 60000,
+            "staleAfterMs": 300000,
+            "requestTimeoutMs": 5000,
+        }
+        for consumer in ("config.json", "config-auth.json"):
+            with self.subTest(consumer=consumer):
+                derived = policy.derive(
+                    copy.deepcopy(base_config), machine_policy, consumer
+                )
+                self.assertEqual(
+                    derived["Router"]["tierGates"],
+                    {"minimax,MiniMax-M4": expected_gate},
+                )
+                self.assertEqual(
+                    derived["Router"]["quotaSources"],
+                    {"minimax": expected_source},
+                )
+
+        for consumer in ("glm-workers.json", "ocr-reviewers.json"):
+            with self.subTest(consumer=consumer):
+                stale_config = copy.deepcopy(base_config)
+                stale_config["Router"]["tierGates"] = {
+                    "minimax,MiniMax-M4": copy.deepcopy(expected_gate)
+                }
+                stale_config["Router"]["quotaSources"] = {
+                    "minimax": copy.deepcopy(expected_source)
+                }
+                derived = policy.derive(stale_config, machine_policy, consumer)
+                self.assertNotIn("tierGates", derived["Router"])
+                self.assertNotIn("quotaSources", derived["Router"])
+
+    def test_derive_filters_unreferenced_quota_sources_and_rejects_unknown(
+        self,
+    ) -> None:
+        custom_policy = copy.deepcopy(self.policy)
+        custom_policy["quota_sources"] = {
+            "used": {
+                "kind": "minimax_remains_percent",
+                "url": "https://example.invalid",
+            },
+            "unused": {
+                "kind": "minimax_remains_percent",
+                "url": "https://unused.invalid",
+            },
+        }
+        custom_policy["consumers"]["worker.json"]["tier_gates"] = {
+            "fast,x": {"maxPromptTokens": 50000, "quotaSource": "used"}
+        }
+        derived = policy.derive(
+            copy.deepcopy(self.config), custom_policy, "worker.json"
+        )
+        self.assertEqual(list(derived["Router"]["quotaSources"]), ["used"])
+
+        # A tier gate without quotaSource strips any stale Router.quotaSources.
+        custom_policy["consumers"]["worker.json"]["tier_gates"] = {
+            "fast,x": {"maxPromptTokens": 50000}
+        }
+        stale = copy.deepcopy(self.config)
+        stale["Router"]["quotaSources"] = {"used": {"kind": "minimax_remains_percent"}}
+        derived_no_source = policy.derive(stale, custom_policy, "worker.json")
+        self.assertIn("tierGates", derived_no_source["Router"])
+        self.assertNotIn("quotaSources", derived_no_source["Router"])
+
+        custom_policy["consumers"]["worker.json"]["tier_gates"] = {
+            "fast,x": {"quotaSource": "missing"}
+        }
+        with self.assertRaisesRegex(ValueError, "unknown quota source"):
+            policy.derive(copy.deepcopy(self.config), custom_policy, "worker.json")
 
     def test_local27_is_streaming_backend_bounded_like_its_proxy(self) -> None:
         local = policy.MACHINE_SHARED_PROVIDERS["local27"]
@@ -720,10 +810,23 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(local["protocol"], "openai")
         self.assertEqual(local["maxInflight"], 4)
 
+    def test_local35_is_the_final_streaming_backend(self) -> None:
+        local = policy.MACHINE_SHARED_PROVIDERS["local35"]
+        self.assertEqual(local["api_base_url"], "http://127.0.0.1:8082/v1")
+        self.assertEqual(local["protocol"], "openai")
+        self.assertEqual(
+            local["models"], ["/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4"]
+        )
+        self.assertEqual(local["maxInflight"], 2)
+        self.assertEqual(
+            policy.MACHINE_ROUTE_CHAIN[-1],
+            "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
+        )
+
     def test_strata_b550_is_keyed_single_flight_and_nonthinking(self) -> None:
         # Registered but unrouted since 2026-12-04; an explicit pin still
         # resolves while the automatic shared chain stays cloud-first with
-        # local27 as the free crawl-back.
+        # local35 as the free crawl-back.
         strata = policy.MACHINE_SHARED_PROVIDERS["strata-b550"]
         self.assertEqual(strata["api_base_url"], "http://127.0.0.1:18081/v1")
         self.assertEqual(strata["api_key"], "${CCR_STRATA_B550_API_KEY}")
@@ -820,10 +923,9 @@ class PolicyTests(unittest.TestCase):
             ],
             [],
         )
-        self.assertEqual(
-            policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES,
-            {"glm-workers.json": ("zai,glm-5.3-flash",)},
-        )
+        for extras in policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.values():
+            for route in extras:
+                self.assertFalse(route.startswith("qwen,"))
 
     def test_zai_provider_registered_for_restored_routes(self) -> None:
         zai = policy.MACHINE_SHARED_PROVIDERS["zai"]
@@ -843,8 +945,9 @@ class PolicyTests(unittest.TestCase):
         # primary and the Z.AI vision head, superseding GLM-5.3. The live
         # qualification is the two-color PNG probe recorded in
         # evidence/glm54-vision-qualification-20261123.md.
-        # 2026-12-04 user direction: GLM-5.3-Flash is a real cheap route, not
-        # a superseded id, and the worker lane moves to MiniMax M4.
+        # 2026-12-04 user direction: GLM-5.3-Flash is a real cheap route,
+        # MiniMax-M3.1-Flash is the task-worker primary ahead of GLM-5.4, and
+        # MiniMax M4 is a direct-only first judgment seat.
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(policy.MACHINE_CONSUMERS["config-auth.json"], "zai,glm-5.4")
         self.assertEqual(policy.MACHINE_CONSUMERS["ocr-reviewers.json"], "zai,glm-5.4")
@@ -853,7 +956,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("zai,glm-5.3-flash", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M4",
+            "minimax,MiniMax-M3.1-Flash",
         )
 
     def test_glm53_is_aliased_onto_glm54_but_glm53_flash_is_real(self) -> None:
@@ -882,7 +985,8 @@ class PolicyTests(unittest.TestCase):
         for consumer in ("config.json", "config-auth.json", "ocr-reviewers.json"):
             self.assertEqual(policy.MACHINE_CONSUMERS[consumer], "zai,glm-5.4")
         self.assertEqual(
-            policy.MACHINE_CONSUMERS["glm-workers.json"], "minimax,MiniMax-M4"
+            policy.MACHINE_CONSUMERS["glm-workers.json"],
+            "minimax,MiniMax-M3.1-Flash",
         )
 
     def test_glm54_aliases_replace_the_glm53_aliases(self) -> None:
@@ -890,23 +994,7 @@ class PolicyTests(unittest.TestCase):
         # the stable client handle now point at the GLM-5.4 route, the real
         # GLM-5.3-Flash route gets its own bare-id alias, and the superseded
         # ids are no longer advertised.
-        machine_policy = {
-            "version": 1,
-            "routes": list(policy.MACHINE_ROUTE_CHAIN),
-            "providers": copy.deepcopy(list(policy.MACHINE_SHARED_PROVIDERS.values())),
-            "consumers": {
-                name: {
-                    "primary": primary,
-                    "additional_routes": list(
-                        policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.get(name, ())
-                    ),
-                    "direct_routes": list(
-                        policy.MACHINE_CONSUMER_DIRECT_ROUTES.get(name, ())
-                    ),
-                }
-                for name, primary in policy.MACHINE_CONSUMERS.items()
-            },
-        }
+        machine_policy = policy.default_policy()
         config: dict[str, Any] = {
             "Providers": [],
             "Router": {

@@ -63,18 +63,23 @@ The governed main-workstation policy
 | Route | Role | Notes |
 | --- | --- | --- |
 | `zai,glm-5.4` | Primary for the main, auth, and OCR consumers, and a shared-chain tier | Reads images as well as text |
-| `zai,glm-5.3-flash` | Real cheap route in the shared chain, and the worker consumer's additional route behind its `minimax,MiniMax-M4` primary | No longer rewritten onto `glm-5.4` |
+| `zai,glm-5.3-flash` | Bulk worker primary (`glm-workers.json`) and shared-chain cheap route | No longer rewritten onto `glm-5.4` |
 
 `zai,glm-5.3-flash` is a real route, not an alias: the `zai` provider's
 `modelMap` no longer rewrites it onto `glm-5.4`. The same map still rewrites an
 explicit `zai,glm-5.3` or `zai,glm-5.3-flashx` pin onto `glm-5.4`, so a stale
 client pin is served the successor instead of a retired model.
 
-The governed shared chain is five routes: `gemini-api,gemini-4-hydrogen`,
-`minimax,MiniMax-M4`, `zai,glm-5.3-flash`, `zai,glm-5.4`, and
-`local27,qwen3.8-27b-mxfp4`. On 2026-12-04 the keyed B550 Strata Coder left
-the automatic chain to uplift the sub-agent floor; it stays a registered
-provider for explicit pins.
+The governed shared chain is five routes: `zai,glm-5.3-flash`,
+`minimax,MiniMax-M3.1-Flash`, `zai,glm-5.4`, `gemini-api,gemini-4-hydrogen`
+(last cloud fallback ahead of local because it is paid per query), and
+the resident `local35` Qwen4-35B-A3B server on `127.0.0.1:8082`.
+On 2026-12-04 `minimax,MiniMax-M4` moved out of the automatic chain and worker
+primary into a direct-only first judgment seat (`config.json`,
+`config-auth.json`, and `glm-workers.json`), `minimax,MiniMax-M3.1-Flash`
+returned as the task-worker primary ahead of `zai,glm-5.3-flash` and
+`zai,glm-5.4`, and the keyed B550 Strata Coder left the automatic chain to
+uplift the sub-agent floor (staying registered for explicit pins).
 
 FlashX (`glm-5.3-flashx`) is not on the plan. Its coding-plan trial expired
 2026-10-09, no chain entry routes it, and derived consumer configs filter it

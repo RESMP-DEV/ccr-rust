@@ -13,6 +13,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Promoted `minimax,MiniMax-M4` to the front of the main and auth candidate
+  order for friendly-alias requests (`promoteToFront: true`) with a 100K prompt
+  ceiling, keeping the 50% 5h / 20% weekly MiniMax reserve floors so the
+  M3.1-Flash workers keep headroom. Explicit `provider,model` pins and
+  `strict:` requests stay pinned. Live-verified on :3456 and :3461: a `glm-5.4`
+  alias request was served by `MiniMax-M4`.
+- Fixed Codex `/v1/responses` fallback onto OpenAI Chat Completions and Gemini
+  `/v1beta/openai/chat/completions` (`src/router/dispatch/provider_overrides.rs`):
+  - wraps flat Responses-style `{"type": "function", "name": ...}` tools and
+    `tool_choice` into standard Chat Completions `{"type": "function", "function": ...}`,
+    flattens `namespace` tool arrays, and drops non-function Responses-only tools
+    (`custom`, `web_search`, etc.);
+  - strips Responses-only `previous_response_id` on `ProviderProtocol::Openai`
+    dispatches;
+  - on Gemini OpenAI-compatible endpoints (`generativelanguage.googleapis.com`),
+    maps unsupported `reasoning_effort: "max"` to `"xhigh"`, injects Google's
+    documented `extra_content.google.thought_signature = "skip_thought_signature_validator"`
+    on cross-provider assistant `tool_calls` lacking a signature, and wraps
+    non-JSON-object `function.arguments` strings (e.g. Codex `apply_patch`) in
+    `{"input": ...}`.
+  - SLOC total re-pinned to `47621` in `scripts/check_sloc.py` with no hotspot
+    changes.
+
+- Removed `minimax,MiniMax-M4` from the shared fallback chain and off the
+  `glm-workers.json` primary, seated it on `config.json` and `config-auth.json`
+  strictly behind both Z.AI tiers (`zai,glm-5.4` -> `zai,glm-5.3-flash` ->
+  `minimax,MiniMax-M4`) so primary sessions fall over to M4 only when Z.AI is
+  out (keeping it direct-only on `glm-workers.json` and absent from
+  `ocr-reviewers.json`), and restored `minimax,MiniMax-M3.1-Flash` as the
+  flat-rate task-worker primary and shared cloud tier ahead of `zai,glm-5.4`
+  (~15-17x more tokens per MiniMax quota unit than M4). Live calibration on the
+  legacy MiniMax Token Plan Max measured the M4 budget at ~$3.20/5h (~$32/week)
+  versus ~$10.90/5h (~$109/week) on M3.1-Flash. Also fixed `derive()` in
+  `scripts/ccr_fallback_policy.py` to overwrite `ccr-primary` on primary
+  rotation instead of preserving a stale alias via `setdefault`. The governed
+  five-route shared chain is now `zai,glm-5.3-flash`,
+  `minimax,MiniMax-M3.1-Flash`, `zai,glm-5.4`, `gemini-api,gemini-4-hydrogen`
+  (last cloud fallback ahead of local because it is paid per query), and the
+  resident `local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4` server on
+  `127.0.0.1:8082` (it replaced `local27,qwen3.8-27b-mxfp4` as the final
+  crawl-back on 2026-12-04; the 27B provider stays registered for explicit
+  pins); `glm-workers.json` defaults to `minimax,MiniMax-M3.1-Flash`,
+  `config.json`/`config-auth.json`/`ocr-reviewers.json` keep `zai,glm-5.4`,
+  and the policy integrity pin is
+  `e620d19b0f4d8a5dfd84a1b82da80cbbc8fbd733cb7db016d6f657ce53b2f1f0`
+  (current after the M4 promotion above).
+  Evidence: `evidence/m4-judgment-direct-only-20261204.md`.
+
 - Removed `strata-b550,qwen3.8-flash-next-coder` from the automatic shared
   chain to uplift the sub-agent floor. Strata is a one-in-flight FIFO server
   with a 16384-token context and cannot hold the observed 77K-token worker

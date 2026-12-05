@@ -110,11 +110,13 @@ context limits across generations.
 `MiniMax-M4` is the official M4 model ID. It uses the same Anthropic-compatible
 provider shape as M3.1: `api_base_url` `https://api.minimax.io/anthropic/v1`,
 `protocol: "anthropic"`, `auth_header: "authorization"`, and the explicit
-`minimax` transformer. Since the 2026-12-04 per-use redesign the governed
-shared provider lists only `MiniMax-M4` and the shared chain routes
-`minimax,MiniMax-M4`; `MiniMax-M3.1-Flash` is removed from both, and an
-explicit `minimax,MiniMax-M3.1-Flash` pin is rewritten onto `MiniMax-M4` by
-the provider `modelMap`.
+`minimax` transformer. Since 2026-12-04 the governed shared provider lists both
+`MiniMax-M4` (seated on `config.json` and `config-auth.json` strictly behind
+both Z.AI tiers `zai,glm-5.4` and `zai,glm-5.3-flash` so primary sessions use
+it only when Z.AI is out, and kept direct-only on `glm-workers.json` so
+parallel worker bursts cannot drain the legacy Token Plan M4 window) and
+`MiniMax-M3.1-Flash` (the scoped-worker primary and shared flat-rate tier ahead
+of `zai,glm-5.4`, with ~15-17x more tokens per MiniMax quota unit than M4).
 
 M4 requires adaptive thinking, and it cannot be disabled: the transformer
 injects `thinking: {type: "adaptive"}` on every M4 request. A disabled-thinking
