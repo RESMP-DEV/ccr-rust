@@ -26,8 +26,8 @@ use crate::transform::anthropic_to_openai::AnthropicToOpenAiResponseTransformer;
 use crate::transformer::Transformer;
 
 use super::{
-    handle_messages_with_frontend, AnthropicContentBlock, AnthropicRequest, AnthropicResponse,
-    AppState, Message,
+    handle_messages_with_context, AnthropicContentBlock, AnthropicRequest, AnthropicResponse,
+    AppState, InboundPassthrough, Message,
 };
 
 /// Rewrite OpenAI-style `image_url` content blocks into Anthropic `image`
@@ -51,11 +51,93 @@ fn anthropicize_openai_image_blocks(content: &mut serde_json::Value) {
     }
 }
 
+fn strip_responses_passthrough_keys(value: &mut serde_json::Value) {
+    if let Some(object) = value.as_object_mut() {
+        object.remove(super::RESPONSES_REQUEST_PASSTHROUGH_KEY);
+        object.remove(super::RESPONSES_RESPONSE_PASSTHROUGH_KEY);
+    }
+}
+
+pub(super) fn build_inbound_passthrough(
+    request_body: &serde_json::Value,
+    native_responses_request: Option<serde_json::Value>,
+) -> InboundPassthrough {
+    let mut openai_chat = request_body.clone();
+    strip_responses_passthrough_keys(&mut openai_chat);
+    let native_responses = native_responses_request.map(|mut req| {
+        strip_responses_passthrough_keys(&mut req);
+        req
+    });
+    InboundPassthrough {
+        openai_chat: Some(openai_chat),
+        native_responses,
+    }
+}
+
+fn openai_tool_choice_to_anthropic(choice: &serde_json::Value) -> Option<serde_json::Value> {
+    match choice {
+        serde_json::Value::String(s) => match s.as_str() {
+            "auto" => Some(serde_json::json!({"type": "auto"})),
+            "required" => Some(serde_json::json!({"type": "any"})),
+            "none" => None,
+            _ => None,
+        },
+        serde_json::Value::Object(map) => match map.get("type").and_then(serde_json::Value::as_str)
+        {
+            Some("auto") => Some(serde_json::json!({"type": "auto"})),
+            Some("any") => Some(serde_json::json!({"type": "any"})),
+            Some("tool") => map
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(|name| serde_json::json!({"type": "tool", "name": name})),
+            Some("function") => map
+                .get("function")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|func| func.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| map.get("name").and_then(serde_json::Value::as_str))
+                .filter(|name| !name.is_empty())
+                .map(|name| serde_json::json!({"type": "tool", "name": name})),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(super) fn internal_request_to_anthropic_request(
     req: crate::frontend::InternalRequest,
 ) -> AnthropicRequest {
     let (thinking, output_config) =
         super::reasoning_controls::from_extra_params(req.extra_params.as_ref());
+    let mut extra = serde_json::Map::new();
+    if let Some(tool_choice) = req
+        .tool_choice
+        .as_ref()
+        .and_then(openai_tool_choice_to_anthropic)
+    {
+        extra.insert("tool_choice".to_string(), tool_choice);
+    }
+    if let Some(stop_sequences) = req.stop_sequences.filter(|seqs| !seqs.is_empty()) {
+        extra.insert(
+            "stop_sequences".to_string(),
+            serde_json::Value::Array(
+                stop_sequences
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(top_p) = req
+        .extra_params
+        .as_ref()
+        .and_then(|params| params.get("top_p"))
+        .filter(|value| value.as_f64().is_some_and(f64::is_finite))
+    {
+        extra.insert("top_p".to_string(), top_p.clone());
+    }
+
     AnthropicRequest {
         model: req.model,
         messages: req
@@ -86,7 +168,7 @@ pub(super) fn internal_request_to_anthropic_request(
                 })
                 .collect()
         }),
-        openai_passthrough_body: None,
+        extra,
         thinking,
         output_config,
     }
@@ -544,21 +626,8 @@ async fn handle_chat_completions_inner(
     native_responses_request: Option<serde_json::Value>,
 ) -> Response {
     let frontend_type = detect_frontend(&headers, &request_body);
-    if let Some(object) = request_body.as_object_mut() {
-        object.remove(super::RESPONSES_REQUEST_PASSTHROUGH_KEY);
-        object.remove(super::RESPONSES_RESPONSE_PASSTHROUGH_KEY);
-    }
-
-    // Preserve the original OpenAI-formatted body for potential passthrough
-    // to OpenAI-compatible backends (avoids OpenAI→Anthropic→OpenAI round-trip).
-    let mut passthrough_body = request_body.clone();
-    if let Some(mut native_responses_request) = native_responses_request {
-        if let Some(object) = native_responses_request.as_object_mut() {
-            object.remove(super::RESPONSES_REQUEST_PASSTHROUGH_KEY);
-            object.remove(super::RESPONSES_RESPONSE_PASSTHROUGH_KEY);
-        }
-        passthrough_body[super::RESPONSES_REQUEST_PASSTHROUGH_KEY] = native_responses_request;
-    }
+    let passthrough = build_inbound_passthrough(&request_body, native_responses_request);
+    strip_responses_passthrough_keys(&mut request_body);
 
     let codex_frontend = CodexFrontend::new();
     let internal_request = match codex_frontend.parse_request(request_body) {
@@ -573,10 +642,15 @@ async fn handle_chat_completions_inner(
         }
     };
     let stream_requested = internal_request.stream.unwrap_or(false);
-    let mut anthropic_request = internal_request_to_anthropic_request(internal_request);
-    anthropic_request.openai_passthrough_body = Some(passthrough_body);
-    let response =
-        handle_messages_with_frontend(state, headers, anthropic_request, frontend_type).await;
+    let anthropic_request = internal_request_to_anthropic_request(internal_request);
+    let response = handle_messages_with_context(
+        state,
+        headers,
+        anthropic_request,
+        passthrough,
+        frontend_type,
+    )
+    .await;
 
     if stream_requested {
         convert_anthropic_stream_response_to_openai(response).await
@@ -1063,5 +1137,120 @@ mod image_block_tests {
             let anthropic = internal_request_to_anthropic_request(internal);
             assert_eq!(anthropic.messages[0].content, content);
         }
+    }
+
+    #[test]
+    fn build_inbound_passthrough_strips_spoofed_sentinel_keys() {
+        let chat = json!({
+            "model": "gpt-5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "__ccr_responses_request": {"spoof": true},
+            "__ccr_responses_response": {"spoof": true}
+        });
+        let responses = json!({
+            "model": "gpt-5",
+            "input": "hi",
+            "__ccr_responses_request": {"nested_spoof": true},
+            "__ccr_responses_response": {"nested_spoof": true}
+        });
+
+        let passthrough = build_inbound_passthrough(&chat, Some(responses));
+        let openai_chat = passthrough.openai_chat.expect("openai_chat present");
+        assert_eq!(openai_chat["model"], "gpt-5");
+        assert!(openai_chat.get("__ccr_responses_request").is_none());
+        assert!(openai_chat.get("__ccr_responses_response").is_none());
+
+        let native = passthrough
+            .native_responses
+            .expect("native_responses present");
+        assert_eq!(native["input"], "hi");
+        assert!(native.get("__ccr_responses_request").is_none());
+        assert!(native.get("__ccr_responses_response").is_none());
+
+        let chat_only = build_inbound_passthrough(&chat, None);
+        assert!(chat_only.native_responses.is_none());
+    }
+
+    #[test]
+    fn internal_request_to_anthropic_request_maps_safe_controls_and_excludes_openai_fields() {
+        let cases = [
+            (json!("auto"), Some(json!({"type": "auto"}))),
+            (json!("required"), Some(json!({"type": "any"}))),
+            (
+                json!({"type": "function", "function": {"name": "get_weather"}}),
+                Some(json!({"type": "tool", "name": "get_weather"})),
+            ),
+            (
+                json!({"type": "function", "name": "get_time"}),
+                Some(json!({"type": "tool", "name": "get_time"})),
+            ),
+            (json!("none"), None),
+            (json!({"type": "web_search"}), None),
+        ];
+
+        for (input_choice, expected_choice) in cases {
+            let mut internal = internal_with_content(json!("hi"));
+            internal.tool_choice = Some(input_choice.clone());
+            internal.stop_sequences = Some(vec!["STOP".to_string(), "END".to_string()]);
+            internal.extra_params = Some(json!({
+                "top_p": 0.9,
+                "reasoning_effort": "high",
+                "reasoning": {"effort": "high"},
+                "response_format": {"type": "json_object"},
+                "seed": 42,
+                "n": 2,
+                "logit_bias": {"1": 5},
+                "presence_penalty": 0.1,
+                "frequency_penalty": 0.2,
+                "user": "user-1",
+                "parallel_tool_calls": true,
+                "stream_options": {"include_usage": true},
+                "__ccr_responses_request": {"spoof": true},
+                "__ccr_responses_response": {"spoof": true}
+            }));
+
+            let anthropic = internal_request_to_anthropic_request(internal);
+            assert_eq!(
+                anthropic.extra.get("tool_choice").cloned(),
+                expected_choice,
+                "choice: {input_choice}"
+            );
+            assert_eq!(
+                anthropic.extra.get("stop_sequences"),
+                Some(&json!(["STOP", "END"]))
+            );
+            assert_eq!(anthropic.extra.get("top_p"), Some(&json!(0.9)));
+            assert_eq!(anthropic.output_config, Some(json!({"effort": "high"})));
+
+            let serialized = serde_json::to_value(&anthropic).unwrap();
+            for forbidden in [
+                "reasoning_effort",
+                "reasoning",
+                "response_format",
+                "seed",
+                "n",
+                "logit_bias",
+                "presence_penalty",
+                "frequency_penalty",
+                "user",
+                "parallel_tool_calls",
+                "stream_options",
+                "__ccr_responses_request",
+                "__ccr_responses_response",
+            ] {
+                assert!(
+                    serialized.get(forbidden).is_none(),
+                    "Anthropic wire JSON leaked forbidden field {forbidden}: {serialized}"
+                );
+            }
+        }
+
+        // Empty stop_sequences and non-numeric top_p are omitted.
+        let mut empty_controls = internal_with_content(json!("hi"));
+        empty_controls.stop_sequences = Some(vec![]);
+        empty_controls.extra_params = Some(json!({"top_p": "not-a-number"}));
+        let anthropic = internal_request_to_anthropic_request(empty_controls);
+        assert!(anthropic.extra.get("stop_sequences").is_none());
+        assert!(anthropic.extra.get("top_p").is_none());
     }
 }

@@ -307,10 +307,7 @@ impl Frontend for CodexFrontend {
                     .map(|v| v as u32)
             });
 
-        let temperature = body
-            .get("temperature")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32);
+        let temperature = body.get("temperature").and_then(|v| v.as_f64());
 
         let stream = body.get("stream").and_then(|v| v.as_bool());
 
@@ -320,11 +317,15 @@ impl Frontend for CodexFrontend {
         // Parse tool_choice if present
         let tool_choice = body.get("tool_choice").cloned();
 
-        // Parse stop sequences if present
-        let stop_sequences = body.get("stop").and_then(|v| v.as_array()).map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect::<Vec<_>>()
+        // Parse stop sequences if present (OpenAI accepts a string or an array of strings)
+        let stop_sequences = body.get("stop").and_then(|v| match v {
+            Value::String(s) => Some(vec![s.clone()]),
+            Value::Array(arr) => Some(
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
         });
 
         // Collect extra params that are not standard
@@ -338,14 +339,6 @@ impl Frontend for CodexFrontend {
             "tools",
             "tool_choice",
             "stop",
-            "top_p",
-            "n",
-            "presence_penalty",
-            "frequency_penalty",
-            "logit_bias",
-            "user",
-            "response_format",
-            "seed",
         ];
         let mut extra = serde_json::Map::new();
         if let Some(obj) = body.as_object() {
@@ -1141,5 +1134,54 @@ mod tests {
 
         let content = json["choices"][0]["message"]["content"].as_str().unwrap();
         assert_eq!(content, "Here you go:\n[image: image/png]");
+    }
+
+    #[test]
+    fn test_parse_request_preserves_extra_openai_params_and_string_stop() {
+        let frontend = create_frontend();
+        let body = json!({
+            "model": "gpt-4",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": "END",
+            "top_p": 0.9,
+            "n": 2,
+            "presence_penalty": 0.1,
+            "frequency_penalty": 0.2,
+            "logit_bias": {"123": 1},
+            "user": "user-42",
+            "response_format": {"type": "json_object"},
+            "seed": 1337
+        });
+
+        let request = frontend.parse_request(body).unwrap();
+        assert_eq!(request.stop_sequences, Some(vec!["END".to_string()]));
+
+        let extra = request
+            .extra_params
+            .expect("extra_params should preserve OpenAI sampling/format fields");
+        assert_eq!(extra["top_p"], json!(0.9));
+        assert_eq!(extra["n"], json!(2));
+        assert_eq!(extra["presence_penalty"], json!(0.1));
+        assert_eq!(extra["frequency_penalty"], json!(0.2));
+        assert_eq!(extra["logit_bias"], json!({"123": 1}));
+        assert_eq!(extra["user"], "user-42");
+        assert_eq!(extra["response_format"], json!({"type": "json_object"}));
+        assert_eq!(extra["seed"], json!(1337));
+    }
+
+    #[test]
+    fn test_parse_request_preserves_array_stop() {
+        let frontend = create_frontend();
+        let body = json!({
+            "model": "gpt-4",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": ["END", "STOP"]
+        });
+
+        let request = frontend.parse_request(body).unwrap();
+        assert_eq!(
+            request.stop_sequences,
+            Some(vec!["END".to_string(), "STOP".to_string()])
+        );
     }
 }

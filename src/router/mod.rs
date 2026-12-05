@@ -15,6 +15,7 @@ use dispatch::*;
 pub(crate) use dispatch::{
     build_anthropic_headers, build_openai_headers, canonical_model_name, provider_endpoint_url,
 };
+mod encoders;
 
 mod streaming;
 pub use streaming::{
@@ -24,6 +25,7 @@ pub use streaming::{
 mod strict_model;
 
 mod selection;
+pub mod thought_signatures;
 
 mod openai_compat;
 pub use openai_compat::handle_chat_completions;
@@ -34,12 +36,6 @@ mod responses_api;
 pub use responses_api::handle_responses;
 
 mod responses_protocol;
-
-const RESPONSES_REQUEST_PASSTHROUGH_KEY: &str = "__ccr_responses_request";
-const RESPONSES_RESPONSE_PASSTHROUGH_KEY: &str = "__ccr_responses_response";
-
-#[derive(Clone, Debug)]
-struct TrustedResponsesResponse(serde_json::Value);
 
 /// Content-free liveness by default; opt in to routing details for doctor.
 pub async fn health(
@@ -122,24 +118,12 @@ fn forced_non_streaming(config: &crate::config::Config, tier: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn request_for_tier(
-    request: &AnthropicRequest,
-    tier: &str,
-    client_wants_stream: bool,
-    config: &crate::config::Config,
-) -> AnthropicRequest {
-    let mut value = serde_json::to_value(request).expect("request should serialize");
-    value["model"] = serde_json::Value::String(tier.to_string());
-    value["stream"] =
-        serde_json::Value::Bool(client_wants_stream && !forced_non_streaming(config, tier));
-    serde_json::from_value(value).expect("tier request should deserialize")
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn execute_attempt<'a>(
     state: &'a AppState,
     config: &'a crate::config::Config,
     request: &AnthropicRequest,
+    passthrough: &InboundPassthrough,
     tier: &str,
     tier_name: &str,
     hedge_tier: Option<(&str, &str)>,
@@ -149,7 +133,8 @@ async fn execute_attempt<'a>(
     local_estimate: u64,
     client_wants_stream: bool,
 ) -> Option<SelectedAttempt<'a>> {
-    let primary_request = request_for_tier(request, tier, client_wants_stream, config);
+    let primary_forced_non_streaming = forced_non_streaming(config, tier);
+    let primary_effective_stream = client_wants_stream && !primary_forced_non_streaming;
     let retry_config = config.get_tier_retry(tier_name);
     let provider = config.resolve_provider(tier);
     let provider_limit = provider.and_then(|p| p.max_inflight);
@@ -164,16 +149,18 @@ async fn execute_attempt<'a>(
     let primary_future = try_request(TryRequestArgs {
         config,
         registry: &state.transformer_registry,
-        request: &primary_request,
+        request,
+        passthrough,
+        effective_stream: primary_effective_stream,
         tier,
         tier_name,
         local_estimate,
         stream_first_event_timeout: retry_config.stream_first_event_timeout(),
         stream_idle_timeout: retry_config.stream_idle_timeout(),
         ratelimit_tracker: state.ratelimit_tracker.clone(),
+        thought_signatures: state.thought_signatures.clone(),
         admission_permit,
         debug_capture: state.debug_capture.clone(),
-        openai_passthrough_body: request.openai_passthrough_body.as_ref(),
         render_refusal_as_anthropic_text: frontend == FrontendType::ClaudeCode,
     });
     tokio::pin!(primary_future);
@@ -186,7 +173,7 @@ async fn execute_attempt<'a>(
             result,
             tier: tier.to_string(),
             tier_name: tier_name.to_string(),
-            forced_non_streaming: forced_non_streaming(config, tier),
+            forced_non_streaming: primary_forced_non_streaming,
             timer,
             hedge_launched: false,
         });
@@ -204,7 +191,7 @@ async fn execute_attempt<'a>(
             result,
             tier: tier.to_string(),
             tier_name: tier_name.to_string(),
-            forced_non_streaming: forced_non_streaming(config, tier),
+            forced_non_streaming: primary_forced_non_streaming,
             timer,
             hedge_launched: false,
         }),
@@ -218,7 +205,7 @@ async fn execute_attempt<'a>(
                     result,
                     tier: tier.to_string(),
                     tier_name: tier_name.to_string(),
-                    forced_non_streaming: forced_non_streaming(config, tier),
+                    forced_non_streaming: primary_forced_non_streaming,
                     timer,
                     hedge_launched: false,
                 });
@@ -242,28 +229,30 @@ async fn execute_attempt<'a>(
                     result,
                     tier: tier.to_string(),
                     tier_name: tier_name.to_string(),
-                    forced_non_streaming: forced_non_streaming(config, tier),
+                    forced_non_streaming: primary_forced_non_streaming,
                     timer,
                     hedge_launched: false,
                 });
             };
-            let hedge_request =
-                request_for_tier(request, hedge_tier, client_wants_stream, config);
+            let hedge_forced_non_streaming = forced_non_streaming(config, hedge_tier);
+            let hedge_effective_stream = client_wants_stream && !hedge_forced_non_streaming;
             let hedge_retry_config = config.get_tier_retry(hedge_tier_name);
             let hedge_timer = AttemptTimer::start(&state.ewma_tracker, hedge_tier_name);
             let hedge_future = try_request(TryRequestArgs {
                 config,
                 registry: &state.transformer_registry,
-                request: &hedge_request,
+                request,
+                passthrough,
+                effective_stream: hedge_effective_stream,
                 tier: hedge_tier,
                 tier_name: hedge_tier_name,
                 local_estimate,
                 stream_first_event_timeout: hedge_retry_config.stream_first_event_timeout(),
                 stream_idle_timeout: hedge_retry_config.stream_idle_timeout(),
                 ratelimit_tracker: state.ratelimit_tracker.clone(),
+                thought_signatures: state.thought_signatures.clone(),
                 admission_permit: hedge_admission_permit,
                 debug_capture: state.debug_capture.clone(),
-                openai_passthrough_body: request.openai_passthrough_body.as_ref(),
                 render_refusal_as_anthropic_text: frontend == FrontendType::ClaudeCode,
             });
             tokio::pin!(hedge_future);
@@ -278,7 +267,7 @@ async fn execute_attempt<'a>(
                             result: Ok(response),
                             tier: tier.to_string(),
                             tier_name: tier_name.to_string(),
-                            forced_non_streaming: forced_non_streaming(config, tier),
+                            forced_non_streaming: primary_forced_non_streaming,
                             timer,
                             hedge_launched: true,
                         })
@@ -294,7 +283,7 @@ async fn execute_attempt<'a>(
                                 result: hedge_result,
                                 tier: hedge_tier.to_string(),
                                 tier_name: hedge_tier_name.to_string(),
-                                forced_non_streaming: forced_non_streaming(config, hedge_tier),
+                                forced_non_streaming: hedge_forced_non_streaming,
                                 timer: hedge_timer,
                                 hedge_launched: true,
                             })
@@ -497,22 +486,24 @@ pub async fn handle_messages(
     headers: HeaderMap,
     Json(request): Json<AnthropicRequest>,
 ) -> Response {
-    handle_messages_inner(state, headers, request, None).await
+    handle_messages_inner(state, headers, request, InboundPassthrough::default(), None).await
 }
 
-pub(super) async fn handle_messages_with_frontend(
+async fn handle_messages_with_context(
     state: AppState,
     headers: HeaderMap,
     request: AnthropicRequest,
+    passthrough: InboundPassthrough,
     frontend: FrontendType,
 ) -> Response {
-    handle_messages_inner(state, headers, request, Some(frontend)).await
+    handle_messages_inner(state, headers, request, passthrough, Some(frontend)).await
 }
 
 async fn handle_messages_inner(
     state: AppState,
     headers: HeaderMap,
     request: AnthropicRequest,
+    passthrough: InboundPassthrough,
     frontend_override: Option<FrontendType>,
 ) -> Response {
     let _guard = ActiveRequestGuard::new(&state.retry_budget);
@@ -535,8 +526,25 @@ async fn handle_messages_inner(
     // Remember original stream flag; per-provider override is applied inside the tier loop
     let client_wants_stream = request.stream.unwrap_or(false);
 
-    let (mut ordered, mut pinned_prefix_len) =
-        selection::candidate_order(config, &state.ewma_tracker, &tiers, &resolved_model);
+    // Serialize messages to JSON values once for pre-request token audit and
+    // context-gated candidate selection.
+    let msg_values: Vec<serde_json::Value> = request
+        .messages
+        .iter()
+        .filter_map(|m| serde_json::to_value(m).ok())
+        .collect();
+    let tool_values: Option<Vec<serde_json::Value>> = request.tools.clone();
+    let admission_token_estimate =
+        estimate_request_tokens(&msg_values, request.system.as_ref(), tool_values.as_deref());
+
+    let (mut ordered, mut pinned_prefix_len) = selection::candidate_order(
+        config,
+        &state.ewma_tracker,
+        &state.quota_tracker,
+        &tiers,
+        &resolved_model,
+        admission_token_estimate,
+    );
 
     // Check for web search
     if state.config.router().web_search.enabled && needs_web_search(&request) {
@@ -563,9 +571,10 @@ async fn handle_messages_inner(
     } else {
         state.gp_router.as_ref().map(|gp_router| {
             let active_streams = state.active_streams.load(Ordering::Relaxed);
-            gp_router.plan_rerank(
+            let features = selection::gp_request_features(&request);
+            gp_router.plan_rerank_features(
                 &ordered,
-                &request,
+                &features,
                 config,
                 active_streams,
                 state.max_streams,
@@ -587,7 +596,7 @@ async fn handle_messages_inner(
     let sticky_key = if strict_model || !config.router().sticky_sessions.enabled {
         None
     } else {
-        crate::stickiness::StickySessionTracker::conversation_key(&request)
+        selection::sticky_conversation_key(&request)
     };
     if let Some(key) = sticky_key.as_deref() {
         state
@@ -631,22 +640,6 @@ async fn handle_messages_inner(
     // client-visible failure explains which candidates were exhausted and
     // why, instead of a bare "all candidates rate limited".
     let mut rate_limited_tiers: Vec<RateLimitedRoute> = Vec::new();
-
-    // Serialize messages to JSON values once for pre-request token audit
-    let msg_values: Vec<serde_json::Value> = request
-        .messages
-        .iter()
-        .filter_map(|m| serde_json::to_value(m).ok())
-        .collect();
-    let tool_values: Option<Vec<serde_json::Value>> = request.tools.clone();
-
-    // Request-level token estimate for admission. The per-tier pre-request
-    // audit below runs when a tier is attempted, but the admission pass
-    // orders the tiers before any attempt, so both read the same estimate:
-    // a token budget has to be checked against the same number the attempt
-    // was admitted on.
-    let admission_token_estimate =
-        estimate_request_tokens(&msg_values, request.system.as_ref(), tool_values.as_deref());
 
     // One sweep = one full pass over the ordered tier list. With retrySweeps
     // enabled, a sweep that exhausts without success sleeps for a cooldown
@@ -761,8 +754,6 @@ async fn handle_messages_inner(
                 tool_values.as_deref(),
             );
 
-            request.stream = Some(client_wants_stream);
-
             let retry_config = config.get_tier_retry(tier_name);
             let max_retries = retry_config.max_retries;
             let hedge_tier = if config.router().hedging.enabled {
@@ -822,6 +813,7 @@ async fn handle_messages_inner(
                     &state,
                     config,
                     &request,
+                    &passthrough,
                     tier,
                     tier_name,
                     hedge_tier
@@ -1430,7 +1422,7 @@ mod tests {
             temperature: Some(0.7),
             stream: Some(false),
             tools: None,
-            openai_passthrough_body: None,
+            extra: serde_json::Map::new(),
             thinking: None,
             output_config: None,
         };
@@ -1464,7 +1456,7 @@ mod tests {
             temperature: None,
             stream: Some(true),
             tools: None,
-            openai_passthrough_body: None,
+            extra: serde_json::Map::new(),
             thinking: None,
             output_config: None,
         };
@@ -1735,7 +1727,7 @@ mod tests {
             temperature: None,
             stream: None,
             tools: None,
-            openai_passthrough_body: None,
+            extra: serde_json::Map::new(),
             thinking: None,
             output_config: None,
         };
@@ -1793,7 +1785,7 @@ mod tests {
             temperature: None,
             stream: Some(false),
             tools: None,
-            openai_passthrough_body: None,
+            extra: serde_json::Map::new(),
             thinking: None,
             output_config: None,
         };
@@ -1836,7 +1828,7 @@ mod tests {
             temperature: None,
             stream: Some(false),
             tools: None,
-            openai_passthrough_body: None,
+            extra: serde_json::Map::new(),
             thinking: None,
             output_config: None,
         };
@@ -1927,80 +1919,6 @@ mod tests {
         let openai = responses_request_to_openai_chat_request(&request).unwrap();
         assert_eq!(openai["max_completion_tokens"], 128);
         assert!(openai.get("max_tokens").is_none());
-    }
-
-    /// Verify that the OpenAI passthrough path is taken for Codex→OpenAI routes:
-    /// when `openai_passthrough_body` is populated on `AnthropicRequest`, the
-    /// `handle_chat_completions` flow preserves it and threads it through to
-    /// `try_request`.
-    #[test]
-    fn test_openai_passthrough_body_attached_for_codex_route() {
-        use crate::frontend::codex::CodexFrontend;
-        use crate::frontend::Frontend;
-
-        let original_body = serde_json::json!({
-            "model": "glm,glm-5.1",
-            "messages": [
-                {"role": "system", "content": "You are helpful"},
-                {"role": "user", "content": "Hello"}
-            ],
-            "max_tokens": 100,
-            "temperature": 0.7,
-            "stream": false
-        });
-
-        // Step 1: parse through CodexFrontend (same as handle_chat_completions)
-        let frontend = CodexFrontend::new();
-        let internal = frontend
-            .parse_request(original_body.clone())
-            .expect("parse should succeed");
-
-        // Step 2: convert to AnthropicRequest and attach passthrough
-        let mut anthropic = internal_request_to_anthropic_request(internal);
-        anthropic.openai_passthrough_body = Some(original_body.clone());
-
-        // Verify the passthrough body is preserved
-        assert!(
-            anthropic.openai_passthrough_body.is_some(),
-            "passthrough body must be attached"
-        );
-        let pt = anthropic.openai_passthrough_body.as_ref().unwrap();
-        assert_eq!(pt["model"], "glm,glm-5.1");
-        assert_eq!(pt["messages"][1]["content"], "Hello");
-
-        // Verify the passthrough body is NOT included in serialization
-        // (it has #[serde(skip)])
-        let serialized = serde_json::to_value(&anthropic).unwrap();
-        assert!(
-            serialized.get("openai_passthrough_body").is_none(),
-            "passthrough body must not appear in serialized JSON"
-        );
-    }
-
-    /// Verify that the passthrough body model name would be swapped correctly
-    /// when used in the fast path of try_request_via_openai_protocol.
-    #[test]
-    fn test_openai_passthrough_model_swap() {
-        let mut body = serde_json::json!({
-            "model": "original-model",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "stream": false
-        });
-
-        // Simulate the model swap that happens in the passthrough path
-        let model_name = "glm-5.1";
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert(
-                "model".to_string(),
-                serde_json::Value::String(model_name.to_string()),
-            );
-        }
-
-        assert_eq!(body["model"], "glm-5.1");
-        // Original messages and params are preserved
-        assert_eq!(body["messages"][0]["role"], "user");
-        assert_eq!(body["messages"][0]["content"], "Hi");
-        assert_eq!(body["stream"], false);
     }
 }
 

@@ -99,7 +99,7 @@ pub struct PresetConfig {
 
     /// Optional temperature override
     #[serde(default)]
-    pub temperature: Option<f32>,
+    pub temperature: Option<f64>,
 }
 
 /// Default maximum accepted request body size (64 MiB), applied to wire

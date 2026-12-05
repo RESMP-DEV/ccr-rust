@@ -712,6 +712,158 @@ pub struct RouterConfig {
     #[serde(default)]
     #[serde(rename = "gpRouting")]
     pub gp_routing: GpRoutingRuntimeConfig,
+
+    /// Named external quota headroom sources polled in the background.
+    #[serde(default, rename = "quotaSources")]
+    pub quota_sources: HashMap<String, QuotaSourceConfig>,
+
+    /// Per-tier context and quota-reserve gates applied during candidate selection.
+    #[serde(default, rename = "tierGates")]
+    pub tier_gates: HashMap<String, TierGateConfig>,
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            default: String::new(),
+            background: None,
+            think: None,
+            model_aliases: HashMap::new(),
+            force_non_streaming: false,
+            ignore_direct: false,
+            strict_direct: false,
+            tiers: None,
+            strict_tier_order: false,
+            web_search: WebSearchConfig::default(),
+            tier_retries: HashMap::new(),
+            retry_sweeps: RetrySweepConfig::default(),
+            retry_budget_percent: default_retry_budget_percent(),
+            sticky_sessions: StickySessionsConfig::default(),
+            hedging: HedgingConfig::default(),
+            presets: HashMap::new(),
+            batching: None,
+            top_k: None,
+            routing_temperature: None,
+            gp_routing: GpRoutingRuntimeConfig::default(),
+            quota_sources: HashMap::new(),
+            tier_gates: HashMap::new(),
+        }
+    }
+}
+
+/// Kind of external quota headroom source.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaSourceKind {
+    MinimaxRemainsPercent,
+    FileSnapshot,
+}
+
+/// Configuration for a single external quota headroom source.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaSourceConfig {
+    pub kind: QuotaSourceKind,
+
+    #[serde(default)]
+    pub url: Option<String>,
+
+    #[serde(default, rename = "apiKey", alias = "api_key")]
+    pub api_key: Option<String>,
+
+    #[serde(
+        default = "default_quota_poll_interval_ms",
+        rename = "pollIntervalMs",
+        alias = "poll_interval_ms"
+    )]
+    pub poll_interval_ms: u64,
+
+    #[serde(
+        default = "default_quota_stale_after_ms",
+        rename = "staleAfterMs",
+        alias = "stale_after_ms"
+    )]
+    pub stale_after_ms: u64,
+
+    #[serde(
+        default = "default_quota_request_timeout_ms",
+        rename = "requestTimeoutMs",
+        alias = "request_timeout_ms"
+    )]
+    pub request_timeout_ms: u64,
+
+    #[serde(default, rename = "snapshotFile", alias = "snapshot_file")]
+    pub snapshot_file: Option<String>,
+}
+
+/// Per-tier context and quota-reserve gate evaluated during candidate selection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TierGateConfig {
+    #[serde(default, rename = "maxPromptTokens", alias = "max_prompt_tokens")]
+    pub max_prompt_tokens: Option<u64>,
+
+    #[serde(default, rename = "quotaSource", alias = "quota_source")]
+    pub quota_source: Option<String>,
+
+    #[serde(
+        default,
+        rename = "minIntervalRemainingPct",
+        alias = "min_interval_remaining_pct"
+    )]
+    pub min_interval_remaining_pct: Option<f64>,
+
+    #[serde(
+        default,
+        rename = "minWeeklyRemainingPct",
+        alias = "min_weekly_remaining_pct"
+    )]
+    pub min_weekly_remaining_pct: Option<f64>,
+
+    #[serde(
+        default = "default_true",
+        rename = "bypassOnDirect",
+        alias = "bypass_on_direct"
+    )]
+    pub bypass_on_direct: bool,
+
+    #[serde(
+        default = "default_true",
+        rename = "bypassOnStrict",
+        alias = "bypass_on_strict"
+    )]
+    pub bypass_on_strict: bool,
+
+    #[serde(default, rename = "promoteToFront", alias = "promote_to_front")]
+    pub promote_to_front: bool,
+}
+
+impl Default for TierGateConfig {
+    fn default() -> Self {
+        Self {
+            max_prompt_tokens: None,
+            quota_source: None,
+            min_interval_remaining_pct: None,
+            min_weekly_remaining_pct: None,
+            bypass_on_direct: default_true(),
+            bypass_on_strict: default_true(),
+            promote_to_front: false,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_quota_poll_interval_ms() -> u64 {
+    60_000
+}
+
+fn default_quota_stale_after_ms() -> u64 {
+    300_000
+}
+
+fn default_quota_request_timeout_ms() -> u64 {
+    5_000
 }
 
 /// Per-tier retry limits and backoff configuration.

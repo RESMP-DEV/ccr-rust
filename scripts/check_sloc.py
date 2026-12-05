@@ -54,7 +54,21 @@ SOURCE_ROOT = ROOT / "src"
 # Re-pinned 2026-12-04 for the MiniMax M3-family canonicalization guard: the
 # canonicalization tests moved to router/dispatch/tests.rs to keep dispatch.rs
 # below its hotspot ceiling. Measured total 47288.
-TOTAL_CEILING = 47_288
+# Re-pinned 2026-12-04 for OpenAI Chat Completions / Gemini Codex tool-schema,
+# tool_choice, reasoning_effort, thought_signature, and non-JSON argument
+# normalization in router/dispatch/provider_overrides.rs (plus unit tests).
+# Measured total 47621; no hotspot ceilings changed.
+# Re-pinned 2026-12-04 for Phase 1 authentic Gemini thought_signature capture &
+# replay (router/thought_signatures.rs, dispatch, provider_overrides) and Phase 2
+# quota-source polling + context/reserve-floor tier gates (quota.rs,
+# config/{types,validate}.rs, router/selection.rs, main.rs).
+# Measured total 49401; no hotspot ceilings changed.
+# Re-pinned 2026-12-04 for Phase 3 canonical per-protocol upstream encoders
+# (router/encoders/{mod,anthropic,openai,responses,tests}.rs), typed
+# InboundPassthrough, AnthropicRequest.extra, f64 temperature fidelity, and
+# gp_router/stickiness decoupling. Lowered router/mod.rs (1942 -> 1869) and
+# router/dispatch.rs (1940 -> 1648) hotspot ceilings; measured total 51074.
+TOTAL_CEILING = 51_074
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
@@ -65,8 +79,8 @@ FILE_CEILING = 2_500
 # must be offset elsewhere in the file or follow the ratchet's re-pin policy.
 HOTSPOT_CEILINGS: dict[str, int] = {
     "router/responses_api.rs": 2_419,
-    "router/mod.rs": 1_942,
-    "router/dispatch.rs": 1_940,
+    "router/mod.rs": 1_869,
+    "router/dispatch.rs": 1_648,
     "config/mod.rs": 1_172,
     "router/streaming/anthropic.rs": 536,
     "router/streaming/openai_translated.rs": 449,

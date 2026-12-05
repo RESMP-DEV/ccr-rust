@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, GpAcquisitionStrategy, GpRoutingRuntimeConfig};
-use crate::router::AnthropicRequest;
 
 #[derive(Debug)]
 pub struct GpRequestRouter {
@@ -35,6 +34,17 @@ struct TierCostEstimate {
     relative: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct GpRequestFeaturesInput<'a> {
+    pub max_tokens: Option<u32>,
+    pub system: Option<&'a serde_json::Value>,
+    pub message_count: usize,
+    pub prompt_chars: usize,
+    pub tool_count: usize,
+    pub has_tool_role: bool,
+    pub stream: bool,
+}
+
 #[derive(Clone, Debug)]
 struct RequestFeatureContext {
     prompt_chars: usize,
@@ -50,16 +60,19 @@ struct RequestFeatureContext {
 }
 
 impl RequestFeatureContext {
-    fn from_request(request: &AnthropicRequest, active_streams: usize, max_streams: usize) -> Self {
-        let prompt_chars = prompt_chars(request);
+    fn from_input(
+        input: &GpRequestFeaturesInput<'_>,
+        active_streams: usize,
+        max_streams: usize,
+    ) -> Self {
         Self {
-            prompt_chars,
-            estimated_input_tokens: estimate_input_tokens(prompt_chars),
-            max_output_tokens: request.max_tokens.map_or(0, u64::from),
-            request_class: classify_request(request),
-            has_system_prompt: request.system.is_some(),
-            message_count: request.messages.len(),
-            tool_count: request.tools.as_ref().map_or(0, Vec::len),
+            prompt_chars: input.prompt_chars,
+            estimated_input_tokens: estimate_input_tokens(input.prompt_chars),
+            max_output_tokens: input.max_tokens.map_or(0, u64::from),
+            request_class: classify_input(input),
+            has_system_prompt: input.system.is_some(),
+            message_count: input.message_count,
+            tool_count: input.tool_count,
             active_streams,
             max_streams,
             hour_of_day: chrono::Local::now().hour(),
@@ -116,17 +129,17 @@ impl GpRequestRouter {
         }
     }
 
-    pub fn plan_rerank(
+    pub fn plan_rerank_features(
         &self,
         ordered: &[(String, String)],
-        request: &AnthropicRequest,
+        input: &GpRequestFeaturesInput<'_>,
         config: &Config,
         active_streams: usize,
         max_streams: usize,
         pinned_prefix_len: usize,
     ) -> GpRoutingPlan {
         let request_features =
-            RequestFeatureContext::from_request(request, active_streams, max_streams);
+            RequestFeatureContext::from_input(input, active_streams, max_streams);
         let tier_costs = estimate_tier_costs(ordered, &request_features, config);
         if !self.surrogate.is_fitted() {
             return GpRoutingPlan {
@@ -328,29 +341,9 @@ impl GpRequestRouter {
     }
 }
 
-fn prompt_chars(request: &AnthropicRequest) -> usize {
-    let message_bytes = request
-        .messages
-        .iter()
-        .map(|message| message.content.to_string().len())
-        .sum::<usize>();
-    let system_bytes = request
-        .system
-        .as_ref()
-        .map_or(0, |system| system.to_string().len());
-    message_bytes + system_bytes
-}
-
-fn classify_request(request: &AnthropicRequest) -> u8 {
-    let streaming = request.stream.unwrap_or(false);
-    let tool_heavy = request
-        .tools
-        .as_ref()
-        .is_some_and(|tools| !tools.is_empty())
-        || request
-            .messages
-            .iter()
-            .any(|message| message.role == "tool");
+fn classify_input(input: &GpRequestFeaturesInput<'_>) -> u8 {
+    let streaming = input.stream;
+    let tool_heavy = input.tool_count > 0 || input.has_tool_role;
 
     match (streaming, tool_heavy) {
         (false, false) => 0,
@@ -529,22 +522,15 @@ mod tests {
             .expect("load Config from file")
     }
 
-    fn sample_request() -> AnthropicRequest {
-        AnthropicRequest {
-            model: "mock,m".to_string(),
-            messages: vec![crate::router::Message {
-                role: "user".to_string(),
-                content: serde_json::Value::String("hello world".to_string()),
-                tool_call_id: None,
-            }],
-            system: None,
+    fn sample_input() -> GpRequestFeaturesInput<'static> {
+        GpRequestFeaturesInput {
             max_tokens: Some(64),
-            temperature: Some(0.2),
-            stream: Some(false),
-            tools: None,
-            openai_passthrough_body: None,
-            thinking: None,
-            output_config: None,
+            system: None,
+            message_count: 1,
+            prompt_chars: 13,
+            tool_count: 0,
+            has_tool_role: false,
+            stream: false,
         }
     }
 
@@ -559,8 +545,52 @@ mod tests {
         );
         let config = minimal_config();
         let ordered = vec![("mock,m".to_string(), "mock".to_string())];
-        let plan = router.plan_rerank(&ordered, &sample_request(), &config, 0, 16, 0);
+        let plan = router.plan_rerank_features(&ordered, &sample_input(), &config, 0, 16, 0);
         assert_eq!(plan.ordered, ordered);
+    }
+
+    #[test]
+    fn feature_extraction_from_input_sets_request_classes_and_tokens() {
+        let system = json!("system prompt");
+        let plain = RequestFeatureContext::from_input(&sample_input(), 2, 16);
+        assert_eq!(plain.prompt_chars, 13);
+        assert_eq!(plain.estimated_input_tokens, 4);
+        assert_eq!(plain.max_output_tokens, 64);
+        assert_eq!(plain.request_class, 0);
+        assert!(!plain.has_system_prompt);
+
+        let streaming = RequestFeatureContext::from_input(
+            &GpRequestFeaturesInput {
+                stream: true,
+                system: Some(&system),
+                ..sample_input()
+            },
+            2,
+            16,
+        );
+        assert_eq!(streaming.request_class, 1);
+        assert!(streaming.has_system_prompt);
+
+        let tool_heavy = RequestFeatureContext::from_input(
+            &GpRequestFeaturesInput {
+                tool_count: 2,
+                ..sample_input()
+            },
+            2,
+            16,
+        );
+        assert_eq!(tool_heavy.request_class, 2);
+
+        let mixed = RequestFeatureContext::from_input(
+            &GpRequestFeaturesInput {
+                has_tool_role: true,
+                stream: true,
+                ..sample_input()
+            },
+            2,
+            16,
+        );
+        assert_eq!(mixed.request_class, 3);
     }
 
     #[test]
@@ -594,7 +624,7 @@ mod tests {
 
         assert_eq!(router.backend_indices.len(), 32);
         assert_eq!(router.model_config.n_backends, 32);
-        let request_features = RequestFeatureContext::from_request(&sample_request(), 0, 16);
+        let request_features = RequestFeatureContext::from_input(&sample_input(), 0, 16);
         let features = router
             .build_features(&request_features, "mock,m31", 0, Some(0.5))
             .expect("last bounded backend has a feature slot");
@@ -641,7 +671,7 @@ mod tests {
             ("mock,cheap".to_string(), "cheap".to_string()),
             ("mock,expensive".to_string(), "expensive".to_string()),
         ];
-        let request = RequestFeatureContext::from_request(&sample_request(), 0, 16);
+        let request = RequestFeatureContext::from_input(&sample_input(), 0, 16);
         let costs = estimate_tier_costs(&ordered, &request, &config);
 
         assert!((costs["mock,cheap"].relative.expect("priced") - 0.1).abs() < 1e-6);

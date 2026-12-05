@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Headroom snapshot tracker and background poller for quota-gated tier
+//! selection (e.g. MiniMax Token Plan reserve floor).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::RwLock;
+use tokio::time::MissedTickBehavior;
+
+use crate::config::{Config, QuotaSourceConfig, QuotaSourceKind};
+
+/// Point-in-time headroom percentages captured from a quota source.
+#[derive(Debug, Clone)]
+pub struct QuotaSnapshot {
+    pub interval_remaining_pct: Option<f64>,
+    pub weekly_remaining_pct: Option<f64>,
+    pub captured_at: Instant,
+}
+
+/// Thread-safe cache of latest quota snapshots per named source.
+#[derive(Debug, Default)]
+pub struct QuotaTracker {
+    snapshots: RwLock<HashMap<String, QuotaSnapshot>>,
+}
+
+impl QuotaTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&self, source: &str, snapshot: QuotaSnapshot) {
+        self.snapshots.write().insert(source.to_string(), snapshot);
+    }
+
+    /// Return the snapshot for `source` only if present and fresher than
+    /// `stale_after`. Absent or expired snapshots return `None` so callers
+    /// fail open rather than blocking traffic on stale telemetry.
+    pub fn snapshot_if_fresh(&self, source: &str, stale_after: Duration) -> Option<QuotaSnapshot> {
+        let guard = self.snapshots.read();
+        guard
+            .get(source)
+            .filter(|snap| snap.captured_at.elapsed() <= stale_after)
+            .cloned()
+    }
+
+    /// Parse a MiniMax `remains_percent` JSON payload or a `file_snapshot` JSON
+    /// payload into a [`QuotaSnapshot`].
+    pub fn parse_minimax_remains_percent(body: &serde_json::Value) -> Option<QuotaSnapshot> {
+        if let Some(status_code) = body
+            .get("base_resp")
+            .and_then(|resp| resp.get("status_code"))
+            .and_then(serde_json::Value::as_i64)
+        {
+            if status_code != 0 {
+                return None;
+            }
+        }
+
+        let model_remains = body
+            .get("model_remains")
+            .or_else(|| body.get("data").and_then(|data| data.get("model_remains")));
+
+        let (interval_remaining_pct, weekly_remaining_pct) =
+            if let Some(entries) = model_remains.and_then(serde_json::Value::as_array) {
+                // Live MiniMax `remains_percent` returns separate `general`
+                // (shared LLM token-plan bar) and `video` (3/day video quota)
+                // entries. Prefer `general` when present, otherwise skip
+                // `video` so video exhaustion never falsely gates LLM routing.
+                let general_entries: Vec<&serde_json::Value> = entries
+                    .iter()
+                    .filter(|e| {
+                        e.get("model_name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|n| n.eq_ignore_ascii_case("general"))
+                    })
+                    .collect();
+                let selected: Vec<&serde_json::Value> = if !general_entries.is_empty() {
+                    general_entries
+                } else {
+                    let non_video: Vec<&serde_json::Value> = entries
+                        .iter()
+                        .filter(|e| {
+                            !e.get("model_name")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|n| n.eq_ignore_ascii_case("video"))
+                        })
+                        .collect();
+                    if !non_video.is_empty() {
+                        non_video
+                    } else {
+                        entries.iter().collect()
+                    }
+                };
+                let mut min_interval: Option<f64> = None;
+                let mut min_weekly: Option<f64> = None;
+                for entry in selected {
+                    let (interval, weekly) = extract_entry_percentages(entry);
+                    min_interval = fold_min(min_interval, interval);
+                    min_weekly = fold_min(min_weekly, weekly);
+                }
+                (min_interval, min_weekly)
+            } else {
+                let target = body
+                    .get("data")
+                    .filter(|data| data.is_object())
+                    .unwrap_or(body);
+                let (mut interval, mut weekly) = extract_entry_percentages(target);
+                if interval.is_none() || weekly.is_none() {
+                    let (top_interval, top_weekly) = extract_entry_percentages(body);
+                    interval = interval.or(top_interval);
+                    weekly = weekly.or(top_weekly);
+                }
+                (interval, weekly)
+            };
+
+        if interval_remaining_pct.is_none() && weekly_remaining_pct.is_none() {
+            return None;
+        }
+
+        Some(QuotaSnapshot {
+            interval_remaining_pct,
+            weekly_remaining_pct,
+            captured_at: Instant::now(),
+        })
+    }
+}
+
+fn finite_f64(value: Option<&serde_json::Value>) -> Option<f64> {
+    let val = value?;
+    if let Some(num) = val.as_f64() {
+        return num.is_finite().then_some(num);
+    }
+    if let Some(raw) = val.as_str() {
+        let trimmed = raw.trim().trim_end_matches('%').trim();
+        return trimmed.parse::<f64>().ok().filter(|v| v.is_finite());
+    }
+    None
+}
+
+fn fold_min(acc: Option<f64>, next: Option<f64>) -> Option<f64> {
+    match (acc, next) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn extract_entry_percentages(entry: &serde_json::Value) -> (Option<f64>, Option<f64>) {
+    let interval_exhausted = entry
+        .get("current_interval_status")
+        .and_then(serde_json::Value::as_i64)
+        == Some(2);
+
+    let interval = if interval_exhausted {
+        Some(0.0)
+    } else if let Some(rem) = finite_f64(entry.get("current_interval_remaining_percent")) {
+        Some(rem.clamp(0.0, 100.0))
+    } else if let Some(used) = finite_f64(entry.get("current_interval_used_percent")) {
+        Some((100.0 - used).clamp(0.0, 100.0))
+    } else {
+        finite_f64(entry.get("interval_remaining_pct")).map(|rem| rem.clamp(0.0, 100.0))
+    };
+
+    let weekly_exhausted = entry
+        .get("current_weekly_status")
+        .and_then(serde_json::Value::as_i64)
+        == Some(2);
+
+    let weekly = if weekly_exhausted {
+        Some(0.0)
+    } else if let Some(rem) = finite_f64(entry.get("current_weekly_remaining_percent")) {
+        Some(rem.clamp(0.0, 100.0))
+    } else if let Some(used) = finite_f64(entry.get("current_weekly_used_percent")) {
+        Some((100.0 - used).clamp(0.0, 100.0))
+    } else {
+        finite_f64(entry.get("weekly_remaining_pct")).map(|rem| rem.clamp(0.0, 100.0))
+    };
+
+    (interval, weekly)
+}
+
+fn expand_home_prefix(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    } else if path == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    PathBuf::from(path)
+}
+
+async fn poll_once(
+    client: &reqwest::Client,
+    name: &str,
+    src: &QuotaSourceConfig,
+) -> Option<QuotaSnapshot> {
+    match src.kind {
+        QuotaSourceKind::MinimaxRemainsPercent => {
+            let Some(url) = src.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+                tracing::warn!(source = %name, "Quota source missing url");
+                return None;
+            };
+            let mut req = client
+                .get(url)
+                .timeout(Duration::from_millis(src.request_timeout_ms.max(1)));
+            if let Some(api_key) = src
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
+                req = req.bearer_auth(api_key);
+            }
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    tracing::warn!(source = %name, error = %err, "Quota poll HTTP request failed");
+                    return None;
+                }
+            };
+            if resp.status() != reqwest::StatusCode::OK {
+                tracing::warn!(
+                    source = %name,
+                    status = %resp.status(),
+                    "Quota poll returned non-200 status; leaving prior snapshot untouched"
+                );
+                return None;
+            }
+            let body: serde_json::Value = match resp.json().await {
+                Ok(body) => body,
+                Err(err) => {
+                    tracing::warn!(source = %name, error = %err, "Quota poll JSON decode failed");
+                    return None;
+                }
+            };
+            let parsed = QuotaTracker::parse_minimax_remains_percent(&body);
+            if parsed.is_none() {
+                tracing::warn!(source = %name, "Quota poll returned unusable payload");
+            }
+            parsed
+        }
+        QuotaSourceKind::FileSnapshot => {
+            let Some(raw_path) = src
+                .snapshot_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            else {
+                tracing::warn!(source = %name, "Quota source missing snapshotFile");
+                return None;
+            };
+            let path = expand_home_prefix(raw_path);
+            let contents = match tokio::fs::read_to_string(&path).await {
+                Ok(contents) => contents,
+                Err(err) => {
+                    tracing::warn!(
+                        source = %name,
+                        path = %path.display(),
+                        error = %err,
+                        "Quota file snapshot read failed"
+                    );
+                    return None;
+                }
+            };
+            let body: serde_json::Value = match serde_json::from_str(&contents) {
+                Ok(body) => body,
+                Err(err) => {
+                    tracing::warn!(
+                        source = %name,
+                        path = %path.display(),
+                        error = %err,
+                        "Quota file snapshot JSON decode failed"
+                    );
+                    return None;
+                }
+            };
+            let parsed = QuotaTracker::parse_minimax_remains_percent(&body);
+            if parsed.is_none() {
+                tracing::warn!(
+                    source = %name,
+                    path = %path.display(),
+                    "Quota file snapshot contained unusable payload"
+                );
+            }
+            parsed
+        }
+    }
+}
+
+/// Spawn one background polling task per configured `Router.quotaSources` entry.
+///
+/// Each task polls immediately on startup and then repeats every
+/// `poll_interval_ms`. Failed or invalid polls leave any existing snapshot
+/// untouched so it expires naturally after `stale_after_ms` and fails open.
+pub fn spawn_quota_pollers(config: &Config, tracker: Arc<QuotaTracker>) {
+    for (name, src) in &config.router().quota_sources {
+        let name = name.clone();
+        let src = src.clone();
+        let tracker = tracker.clone();
+        let client = config.http_client().clone();
+        tokio::spawn(async move {
+            let mut ticker =
+                tokio::time::interval(Duration::from_millis(src.poll_interval_ms.max(1)));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut last_logged: Option<(Option<f64>, Option<f64>)> = None;
+            loop {
+                ticker.tick().await;
+                if let Some(snapshot) = poll_once(&client, &name, &src).await {
+                    let current = (
+                        snapshot.interval_remaining_pct,
+                        snapshot.weekly_remaining_pct,
+                    );
+                    if last_logged != Some(current) {
+                        tracing::info!(
+                            source = %name,
+                            interval_remaining_pct = ?snapshot.interval_remaining_pct,
+                            weekly_remaining_pct = ?snapshot.weekly_remaining_pct,
+                            "Quota snapshot updated"
+                        );
+                        last_logged = Some(current);
+                    }
+                    tracker.update(&name, snapshot);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_minimax_used_percent_computes_remaining() {
+        let payload = json!({
+            "base_resp": {"status_code": 0, "status_msg": "success"},
+            "model_remains": [
+                {
+                    "model_name": "MiniMax-M4",
+                    "current_interval_used_percent": 20.0,
+                    "current_weekly_used_percent": 35.5
+                }
+            ]
+        });
+        let snap = QuotaTracker::parse_minimax_remains_percent(&payload).expect("valid payload");
+        assert!((snap.interval_remaining_pct.unwrap() - 80.0).abs() < 1e-9);
+        assert!((snap.weekly_remaining_pct.unwrap() - 64.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_minimax_remaining_percent_takes_minimum_across_entries() {
+        let payload = json!({
+            "base_resp": {"status_code": 0},
+            "model_remains": [
+                {
+                    "model_name": "MiniMax-M4",
+                    "current_interval_remaining_percent": 85.0,
+                    "current_weekly_remaining_percent": 90.0
+                },
+                {
+                    "model_name": "MiniMax-M3.1-Flash",
+                    "current_interval_remaining_percent": 42.0,
+                    "current_weekly_used_percent": 25.0
+                }
+            ]
+        });
+        let snap = QuotaTracker::parse_minimax_remains_percent(&payload).expect("valid payload");
+        assert!((snap.interval_remaining_pct.unwrap() - 42.0).abs() < 1e-9);
+        assert!((snap.weekly_remaining_pct.unwrap() - 75.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_minimax_interval_status_2_forces_zero_remaining() {
+        let payload = json!({
+            "base_resp": {"status_code": 0},
+            "model_remains": [
+                {
+                    "model_name": "MiniMax-M4",
+                    "current_interval_status": 2,
+                    "current_interval_remaining_percent": 60.0,
+                    "current_weekly_remaining_percent": 50.0
+                }
+            ]
+        });
+        let snap = QuotaTracker::parse_minimax_remains_percent(&payload).expect("valid payload");
+        assert_eq!(snap.interval_remaining_pct, Some(0.0));
+        assert_eq!(snap.weekly_remaining_pct, Some(50.0));
+    }
+
+    #[test]
+    fn parse_minimax_nonzero_base_resp_returns_none() {
+        let payload = json!({
+            "base_resp": {"status_code": 1004, "status_msg": "auth failed"},
+            "model_remains": [
+                {"current_interval_remaining_percent": 90.0}
+            ]
+        });
+        assert!(QuotaTracker::parse_minimax_remains_percent(&payload).is_none());
+    }
+
+    #[test]
+    fn parse_minimax_empty_or_unparseable_returns_none() {
+        assert!(QuotaTracker::parse_minimax_remains_percent(&json!({})).is_none());
+        assert!(
+            QuotaTracker::parse_minimax_remains_percent(&json!({"model_remains": []})).is_none()
+        );
+        assert!(QuotaTracker::parse_minimax_remains_percent(
+            &json!({"model_remains": [{"foo": "bar"}]})
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn parse_file_snapshot_top_level_fields() {
+        let payload = json!({
+            "interval_remaining_pct": 72.5,
+            "weekly_remaining_pct": 88.0
+        });
+        let snap = QuotaTracker::parse_minimax_remains_percent(&payload).expect("file snapshot");
+        assert_eq!(snap.interval_remaining_pct, Some(72.5));
+        assert_eq!(snap.weekly_remaining_pct, Some(88.0));
+    }
+
+    #[test]
+    fn tracker_stale_snapshot_returns_none_fail_open() {
+        let tracker = QuotaTracker::new();
+        assert!(tracker
+            .snapshot_if_fresh("missing", Duration::from_secs(60))
+            .is_none());
+
+        let old_instant = Instant::now() - Duration::from_secs(120);
+        tracker.update(
+            "minimax",
+            QuotaSnapshot {
+                interval_remaining_pct: Some(15.0),
+                weekly_remaining_pct: Some(20.0),
+                captured_at: old_instant,
+            },
+        );
+        assert!(tracker
+            .snapshot_if_fresh("minimax", Duration::from_secs(60))
+            .is_none());
+
+        tracker.update(
+            "minimax",
+            QuotaSnapshot {
+                interval_remaining_pct: Some(75.0),
+                weekly_remaining_pct: Some(80.0),
+                captured_at: Instant::now(),
+            },
+        );
+        let fresh = tracker
+            .snapshot_if_fresh("minimax", Duration::from_secs(60))
+            .expect("fresh snapshot");
+        assert_eq!(fresh.interval_remaining_pct, Some(75.0));
+    }
+
+    #[tokio::test]
+    async fn file_snapshot_poller_reads_and_updates_tracker() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("quota.json");
+        std::fs::write(
+            &file_path,
+            serde_json::to_vec(&json!({
+                "interval_remaining_pct": 63.0,
+                "weekly_remaining_pct": 91.0
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let src = QuotaSourceConfig {
+            kind: QuotaSourceKind::FileSnapshot,
+            url: None,
+            api_key: None,
+            poll_interval_ms: 5000,
+            stale_after_ms: 60000,
+            request_timeout_ms: 1000,
+            snapshot_file: Some(file_path.to_str().unwrap().to_string()),
+        };
+        let client = reqwest::Client::new();
+        let snap = poll_once(&client, "local_file", &src)
+            .await
+            .expect("file snapshot should parse");
+        assert_eq!(snap.interval_remaining_pct, Some(63.0));
+        assert_eq!(snap.weekly_remaining_pct, Some(91.0));
+    }
+
+    #[test]
+    fn parse_live_minimax_percent_strings_prefers_general_over_video() {
+        let payload = json!({
+            "model_remains": [
+                {
+                    "model_name": "general",
+                    "current_interval_used_percent": "10%",
+                    "current_interval_status": 1,
+                    "current_weekly_used_percent": "21%",
+                    "current_weekly_status": 1
+                },
+                {
+                    "model_name": "video",
+                    "current_interval_used_percent": "100%",
+                    "current_interval_status": 2,
+                    "current_weekly_used_percent": "100%",
+                    "current_weekly_status": 2
+                }
+            ],
+            "base_resp": {"status_code": 0, "status_msg": "success"}
+        });
+        let snap = QuotaTracker::parse_minimax_remains_percent(&payload)
+            .expect("live string-percent payload should parse");
+        assert!((snap.interval_remaining_pct.unwrap() - 90.0).abs() < 1e-9);
+        assert!((snap.weekly_remaining_pct.unwrap() - 79.0).abs() < 1e-9);
+    }
+}

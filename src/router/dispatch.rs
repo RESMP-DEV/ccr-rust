@@ -6,13 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{trace, warn};
 
-use super::responses_protocol::{
-    openai_chat_request_to_responses, responses_response_to_openai_chat,
-};
+use super::responses_protocol::responses_response_to_openai_chat;
 use super::streaming::{
     stream_anthropic_response_with_tracking, stream_response_translated, BoxByteStream,
 };
-use super::translate_request::translate_request_anthropic_to_openai;
 use super::translate_response::{build_transformer_chain, translate_response_openai_to_anthropic};
 use super::types::*;
 use crate::config::{Config, ProviderProtocol};
@@ -23,8 +20,7 @@ use crate::metrics::{
 use crate::ratelimit::RateLimitTracker;
 use crate::sse::{SseFrameDecoder, StreamVerifyCtx};
 use crate::transform::minimax::{is_m3_model, is_minimax_provider_name, MINIMAX_M3_1_FLASH};
-use crate::transform::openai_to_anthropic::OpenAiToAnthropicTransformer;
-use crate::transformer::{Transformer, TransformerChain, TransformerRegistry};
+use crate::transformer::{TransformerChain, TransformerRegistry};
 use futures::StreamExt;
 
 fn sanitized_capture_headers(headers: &reqwest::header::HeaderMap) -> serde_json::Value {
@@ -302,16 +298,17 @@ pub(super) struct TryRequestArgs<'a> {
     pub(super) config: &'a Config,
     pub(super) registry: &'a TransformerRegistry,
     pub(super) request: &'a AnthropicRequest,
+    pub(super) passthrough: &'a super::InboundPassthrough,
+    pub(super) effective_stream: bool,
     pub(super) tier: &'a str,
     pub(super) tier_name: &'a str,
     pub(super) local_estimate: u64,
     pub(super) stream_first_event_timeout: Duration,
     pub(super) stream_idle_timeout: Duration,
     pub(super) ratelimit_tracker: Arc<RateLimitTracker>,
+    pub(super) thought_signatures: Arc<super::ThoughtSignatureCache>,
     pub(super) admission_permit: crate::admission::AdmissionPermit,
     pub(super) debug_capture: Option<Arc<DebugCapture>>,
-    /// Original OpenAI request body for passthrough to OpenAI-compatible backends.
-    pub(super) openai_passthrough_body: Option<&'a serde_json::Value>,
     /// Render refusal-only Responses results as text for native Anthropic clients.
     pub(super) render_refusal_as_anthropic_text: bool,
 }
@@ -377,22 +374,6 @@ pub(crate) fn map_transform_error(error: anyhow::Error) -> TryRequestError {
     }
 }
 
-/// Run a request transformer stage off the async runtime workers.
-///
-/// A plugin stage blocks for its full timeout, so running it inline parks a
-/// Tokio worker and can starve unrelated requests, health, and metrics.
-pub(crate) async fn apply_request_offloaded(
-    chain: TransformerChain,
-    request: serde_json::Value,
-) -> Result<serde_json::Value, TryRequestError> {
-    tokio::task::spawn_blocking(move || chain.apply_request(request))
-        .await
-        .map_err(|error| {
-            TryRequestError::Other(anyhow::anyhow!("transformer stage join error: {error}"))
-        })?
-        .map_err(map_transform_error)
-}
-
 /// Run a response transformer stage off the async runtime workers.
 pub(crate) async fn apply_response_offloaded(
     chain: TransformerChain,
@@ -411,15 +392,17 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
         config,
         registry,
         request,
+        passthrough,
+        effective_stream,
         tier,
         tier_name,
         local_estimate,
         stream_first_event_timeout,
         stream_idle_timeout,
         ratelimit_tracker,
+        thought_signatures,
         admission_permit,
         debug_capture,
-        openai_passthrough_body,
         render_refusal_as_anthropic_text,
     } = args;
     let provider = config.resolve_provider(tier).ok_or_else(|| {
@@ -438,92 +421,46 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
     // canonical name is only what goes on the wire.
     let chain = build_transformer_chain(registry, provider, requested_model_name);
 
-    // Native Responses payloads intentionally retain fields that have no
-    // lossless Anthropic or Chat Completions representation. Existing request
-    // transformers operate on the Anthropic-shaped request, so combining the
-    // two would silently drop inputs such as files, hosted tools, text.format,
-    // and metadata. Reject this incompatible route instead of forwarding a
-    // lossy reconstruction; ordinary Chat clients may still use a transformed
-    // Responses provider through the conversion path below.
-    if provider.protocol == ProviderProtocol::Responses
-        && !chain.is_empty()
-        && openai_passthrough_body
-            .and_then(|body| body.get(super::RESPONSES_REQUEST_PASSTHROUGH_KEY))
-            .is_some()
-    {
-        return Err(TryRequestError::Other(anyhow::anyhow!(
-            "Responses provider '{}' cannot apply request transformers to a native Responses payload",
-            provider.name
-        )));
-    }
+    let encoded = super::encoders::encode_for_provider(
+        provider,
+        request,
+        passthrough,
+        tier,
+        model_name.as_ref(),
+        effective_stream,
+        &chain,
+        &thought_signatures,
+    )
+    .await?;
 
-    // Apply request transformers if chain is not empty
-    let transformed_request = if chain.is_empty() {
-        serde_json::to_value(request).map_err(|e| TryRequestError::Other(e.into()))?
-    } else {
-        let req_value =
-            serde_json::to_value(request).map_err(|e| TryRequestError::Other(e.into()))?;
-        apply_request_offloaded(chain.clone(), req_value).await?
-    };
-
-    // Only use passthrough when the chain has no transformers (transformers may
-    // modify the Anthropic-shaped payload in ways we need to honour).
-    let effective_passthrough = if chain.is_empty() {
-        openai_passthrough_body.cloned()
-    } else {
-        None
+    let protocol_args = TryRequestProtocolArgs {
+        encoded,
+        model_name: model_name.as_ref(),
+        tier_name,
+        ratelimit_key: tier,
+        local_estimate,
+        stream_first_event_timeout,
+        stream_idle_timeout,
+        ratelimit_tracker,
+        thought_signatures,
+        admission_permit,
+        chain,
+        debug_capture,
+        render_refusal_as_anthropic_text,
     };
 
     match provider.protocol {
         ProviderProtocol::Openai | ProviderProtocol::Responses => {
-            try_request_via_openai_protocol(
-                config,
-                provider,
-                TryRequestProtocolArgs {
-                    transformed_request,
-                    model_name: model_name.as_ref(),
-                    tier_name,
-                    ratelimit_key: tier,
-                    local_estimate,
-                    stream_first_event_timeout,
-                    stream_idle_timeout,
-                    ratelimit_tracker,
-                    admission_permit,
-                    chain,
-                    debug_capture,
-                    openai_passthrough_body: effective_passthrough,
-                    render_refusal_as_anthropic_text,
-                },
-            )
-            .await
+            try_request_via_openai_protocol(config, provider, protocol_args).await
         }
         ProviderProtocol::Anthropic => {
-            try_request_via_anthropic_protocol(
-                config,
-                provider,
-                TryRequestProtocolArgs {
-                    transformed_request,
-                    model_name: model_name.as_ref(),
-                    tier_name,
-                    ratelimit_key: tier,
-                    local_estimate,
-                    stream_first_event_timeout,
-                    stream_idle_timeout,
-                    ratelimit_tracker,
-                    admission_permit,
-                    chain,
-                    debug_capture,
-                    openai_passthrough_body: None,
-                    render_refusal_as_anthropic_text,
-                },
-            )
-            .await
+            try_request_via_anthropic_protocol(config, provider, protocol_args).await
         }
     }
 }
 
 pub(super) struct TryRequestProtocolArgs<'a> {
-    pub(super) transformed_request: serde_json::Value,
+    pub(super) encoded: super::encoders::EncodedUpstreamRequest,
     pub(super) model_name: &'a str,
     pub(super) tier_name: &'a str,
     /// Rate-limit state key for this attempt. This is the full
@@ -535,18 +472,17 @@ pub(super) struct TryRequestProtocolArgs<'a> {
     pub(super) stream_first_event_timeout: Duration,
     pub(super) stream_idle_timeout: Duration,
     pub(super) ratelimit_tracker: Arc<RateLimitTracker>,
+    pub(super) thought_signatures: Arc<super::ThoughtSignatureCache>,
     pub(super) admission_permit: crate::admission::AdmissionPermit,
     pub(super) chain: TransformerChain,
     pub(super) debug_capture: Option<Arc<DebugCapture>>,
-    /// Original OpenAI body for direct passthrough (skips Anthropic round-trip).
-    pub(super) openai_passthrough_body: Option<serde_json::Value>,
     pub(super) render_refusal_as_anthropic_text: bool,
 }
 
 pub(crate) const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 
 mod provider_overrides;
-use provider_overrides::apply_provider_request_overrides;
+pub(super) use provider_overrides::apply_provider_request_overrides;
 
 pub(crate) fn provider_endpoint_url(provider: &crate::config::Provider, endpoint: &str) -> String {
     let base = provider.api_base_url.trim_end_matches('/');
@@ -714,16 +650,6 @@ pub(crate) fn build_anthropic_headers(
     Ok(headers)
 }
 
-fn should_preserve_responses_response(
-    protocol: ProviderProtocol,
-    openai_passthrough_body: Option<&serde_json::Value>,
-) -> bool {
-    protocol == ProviderProtocol::Responses
-        && openai_passthrough_body
-            .and_then(|body| body.get(super::RESPONSES_REQUEST_PASSTHROUGH_KEY))
-            .is_some()
-}
-
 /// Build the upstream failure error, appending the credential-placeholder
 /// hint on 401s. Shared by both protocol paths so their messages stay in
 /// lockstep.
@@ -790,7 +716,7 @@ pub(super) async fn try_request_via_openai_protocol(
     args: TryRequestProtocolArgs<'_>,
 ) -> Result<Response, TryRequestError> {
     let TryRequestProtocolArgs {
-        transformed_request,
+        encoded,
         model_name,
         tier_name,
         ratelimit_key,
@@ -798,10 +724,10 @@ pub(super) async fn try_request_via_openai_protocol(
         stream_first_event_timeout,
         stream_idle_timeout,
         ratelimit_tracker,
+        thought_signatures,
         admission_permit,
         chain,
         debug_capture,
-        openai_passthrough_body,
         render_refusal_as_anthropic_text,
     } = args;
 
@@ -815,70 +741,12 @@ pub(super) async fn try_request_via_openai_protocol(
         provider_openai_chat_completions_url(provider)
     };
     let headers = build_openai_headers(provider)?;
-
-    // Fast path: when the inbound request was already OpenAI-formatted (Codex
-    // frontend) and no transformers need to modify it, reuse the original body
-    // directly with only a model-name swap.  This eliminates the wasteful
-    // OpenAI → Anthropic → deserialize → translate → OpenAI round-trip.
-    let preserve_responses_response =
-        should_preserve_responses_response(provider.protocol, openai_passthrough_body.as_ref());
-    let (mut openai_request_value, stream_flag) = if let Some(mut body) = openai_passthrough_body {
-        // Swap model name to the backend's expected value.
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert(
-                "model".to_string(),
-                serde_json::Value::String(model_name.to_string()),
-            );
-        }
-        let stream = body
-            .get("stream")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        trace!(tier = tier_name, model = model_name, url = %url, "OpenAI passthrough: sending original body directly");
-        (body, stream)
-    } else {
-        // Legacy path: translate through Anthropic intermediate format.
-        trace!(tier = tier_name, model = model_name, url = %url, "dispatching OpenAI-compatible upstream request");
-
-        // Deserialize back to AnthropicRequest for translation.
-        let request: AnthropicRequest = serde_json::from_value(transformed_request.clone())
-            .map_err(|e| TryRequestError::Other(e.into()))?;
-
-        // Translate Anthropic request to OpenAI format.
-        let openai_request = translate_request_anthropic_to_openai(&request, model_name);
-        let stream = request.stream.unwrap_or(false);
-        let value =
-            serde_json::to_value(&openai_request).map_err(|e| TryRequestError::Other(e.into()))?;
-        (value, stream)
-    };
-    if let Some(messages) = openai_request_value
-        .get_mut("messages")
-        .and_then(|messages| messages.as_array_mut())
-    {
-        for message in messages {
-            if let Some(message_obj) = message.as_object_mut() {
-                // `reasoning_blocks` is an internal round-trip carrier. OpenAI
-                // and Responses providers receive their native reasoning items
-                // or fields, not CCR's Anthropic-signature compatibility shape.
-                message_obj.remove("reasoning_blocks");
-            }
-        }
-    }
-    if provider.protocol != ProviderProtocol::Responses {
-        if let Some(object) = openai_request_value.as_object_mut() {
-            object.remove(super::RESPONSES_REQUEST_PASSTHROUGH_KEY);
-        }
-    }
-    let (mut request_value, stream_flag) = if provider.protocol == ProviderProtocol::Responses {
-        (
-            openai_chat_request_to_responses(&openai_request_value, model_name)
-                .map_err(TryRequestError::Other)?,
-            false,
-        )
-    } else {
-        (openai_request_value, stream_flag)
-    };
-    apply_provider_request_overrides(provider, &mut request_value)?;
+    let super::encoders::EncodedUpstreamRequest {
+        body: request_value,
+        stream: stream_flag,
+        preserve_responses_response,
+    } = encoded;
+    trace!(tier = tier_name, model = model_name, url = %url, "dispatching OpenAI/Responses upstream request");
 
     // Set up capture if enabled for this provider
     let capture_builder = if let Some(ref capture) = debug_capture {
@@ -1013,6 +881,12 @@ pub(super) async fn try_request_via_openai_protocol(
             }
         };
 
+        let byte_stream = if provider_overrides::is_gemini_openai_endpoint(provider) {
+            super::thought_signatures::tap_gemini_sse_stream(byte_stream, thought_signatures)
+        } else {
+            byte_stream
+        };
+
         let ctx = StreamVerifyCtx {
             tier_name: tier_name.to_string(),
             served_model: model_name.to_string(),
@@ -1129,6 +1003,9 @@ pub(super) async fn try_request_via_openai_protocol(
 
         // Try to parse as OpenAI response and translate.
         if let Ok(openai_resp) = serde_json::from_slice::<OpenAIResponse>(&body) {
+            if provider_overrides::is_gemini_openai_endpoint(provider) {
+                thought_signatures.record_from_openai_response(&openai_resp);
+            }
             // Record usage from the response.
             if let Some(ref usage) = openai_resp.usage {
                 let cache_read_tokens = usage
@@ -1242,7 +1119,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
     args: TryRequestProtocolArgs<'_>,
 ) -> Result<Response, TryRequestError> {
     let TryRequestProtocolArgs {
-        transformed_request,
+        encoded,
         model_name,
         tier_name,
         ratelimit_key,
@@ -1250,10 +1127,10 @@ pub(super) async fn try_request_via_anthropic_protocol(
         stream_first_event_timeout,
         stream_idle_timeout,
         ratelimit_tracker,
+        thought_signatures: _,
         admission_permit,
         chain,
         debug_capture,
-        openai_passthrough_body: _, // not used for Anthropic protocol
         render_refusal_as_anthropic_text: _,
     } = args;
 
@@ -1263,53 +1140,13 @@ pub(super) async fn try_request_via_anthropic_protocol(
 
     let url = provider_anthropic_messages_url(provider);
     let headers = build_anthropic_headers(provider)?;
+    let super::encoders::EncodedUpstreamRequest {
+        body: request_value,
+        stream: stream_flag,
+        preserve_responses_response: _,
+    } = encoded;
 
     trace!(tier = tier_name, model = model_name, url = %url, "dispatching Anthropic-compatible upstream request");
-
-    let request: AnthropicRequest = serde_json::from_value(transformed_request.clone())
-        .map_err(|e| TryRequestError::Other(e.into()))?;
-
-    let needs_normalization = request
-        .messages
-        .iter()
-        .any(|message| message.role == "tool");
-
-    // Only canonicalize when OpenAI-style tool result messages are present.
-    // Native Anthropic payloads should skip this round-trip to preserve
-    // provider-specific content blocks (e.g., cache_control, thinking blocks).
-    let mut normalized_request_value = if needs_normalization {
-        let openai_request = translate_request_anthropic_to_openai(&request, model_name);
-        let openai_request_value =
-            serde_json::to_value(openai_request).map_err(|e| TryRequestError::Other(e.into()))?;
-        OpenAiToAnthropicTransformer
-            .transform_request(openai_request_value)
-            .map_err(TryRequestError::Other)?
-    } else {
-        transformed_request
-    };
-
-    if let Some(obj) = normalized_request_value.as_object_mut() {
-        // The tool-message round trip normalizes messages, not request controls.
-        // Its OpenAI intermediate cannot represent native budgets/output format.
-        // Discard synthetic model defaults and translated controls before
-        // restoring only those supplied on the original Anthropic request.
-        obj.remove("reasoning_effort");
-        obj.remove("thinking");
-        obj.remove("output_config");
-        if let Some(thinking) = request.thinking {
-            obj.insert("thinking".to_string(), thinking);
-        }
-        if let Some(output_config) = request.output_config {
-            obj.insert("output_config".to_string(), output_config);
-        }
-        obj.insert(
-            "model".to_string(),
-            serde_json::Value::String(model_name.to_string()),
-        );
-    }
-
-    let request: AnthropicRequest = serde_json::from_value(normalized_request_value.clone())
-        .map_err(|e| TryRequestError::Other(e.into()))?;
 
     // Set up capture if enabled for this provider
     let capture_builder = if let Some(ref capture) = debug_capture {
@@ -1318,8 +1155,8 @@ pub(super) async fn try_request_via_anthropic_protocol(
                 .builder(&provider.name, tier_name)
                 .model(model_name)
                 .url(&url)
-                .request_body(normalized_request_value)
-                .streaming(request.stream.unwrap_or(false));
+                .request_body(request_value.clone())
+                .streaming(stream_flag);
             if capture.headers_enabled() {
                 builder = builder.request_headers(sanitized_capture_headers(&headers));
             }
@@ -1335,7 +1172,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
         .http_client()
         .post(&url)
         .headers(headers)
-        .json(&request)
+        .json(&request_value)
         .send()
         .await;
 
@@ -1412,7 +1249,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
         return Err(provider_upstream_error(status, &url, &body, provider));
     }
 
-    if request.stream.unwrap_or(false) {
+    if stream_flag {
         // Use streaming token tracking for Anthropic protocol
         let rate_limit_info = extract_rate_limit_headers(&resp);
         let resp_status = resp.status().as_u16();
@@ -1662,6 +1499,7 @@ mod canonicalization_tests;
 mod tests {
     use super::*;
     use crate::config::Provider;
+    use crate::transformer::Transformer;
 
     mod endpoint_tests;
 
@@ -1754,7 +1592,7 @@ mod tests {
             release: std::sync::Mutex::new(Some(release_rx)),
         }));
 
-        let task = tokio::spawn(apply_request_offloaded(
+        let task = tokio::spawn(super::super::encoders::apply_request_chain(
             chain,
             serde_json::json!({"model": "test"}),
         ));
@@ -1782,7 +1620,7 @@ mod tests {
         .unwrap();
         let mut request = serde_json::json!({"reasoning_effort": "low"});
 
-        apply_provider_request_overrides(&provider, &mut request).unwrap();
+        apply_provider_request_overrides(&provider, &mut request, None).unwrap();
 
         assert_eq!(request["reasoning_effort"], "max");
     }
@@ -1800,7 +1638,7 @@ mod tests {
         .unwrap();
         let mut request = serde_json::json!({});
 
-        let error = apply_provider_request_overrides(&provider, &mut request).unwrap_err();
+        let error = apply_provider_request_overrides(&provider, &mut request, None).unwrap_err();
         assert!(error.to_string().contains("requires protocol 'openai'"));
     }
 
@@ -1928,26 +1766,6 @@ mod tests {
         let null_error = br#"{"error":null,"output":[]}"#;
         assert!(check_body_for_embedded_error(null_error, "test-tier").is_ok());
         assert!(embedded_stream_error(std::str::from_utf8(null_error).unwrap()).is_none());
-    }
-
-    #[test]
-    fn native_response_preservation_requires_responses_provider() {
-        let mut body = serde_json::json!({});
-        body[super::super::RESPONSES_REQUEST_PASSTHROUGH_KEY] =
-            serde_json::json!({"input": "test"});
-
-        assert!(should_preserve_responses_response(
-            ProviderProtocol::Responses,
-            Some(&body)
-        ));
-        assert!(!should_preserve_responses_response(
-            ProviderProtocol::Openai,
-            Some(&body)
-        ));
-        assert!(!should_preserve_responses_response(
-            ProviderProtocol::Anthropic,
-            Some(&body)
-        ));
     }
 
     #[test]

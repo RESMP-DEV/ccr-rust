@@ -3,11 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
+pub use super::thought_signatures::ThoughtSignatureCache;
 use crate::admission::AdmissionTracker;
 use crate::config::Config;
 use crate::debug_capture::DebugCapture;
 #[cfg(feature = "gp")]
 use crate::gp_router::GpRequestRouter;
+use crate::quota::QuotaTracker;
 use crate::ratelimit::RateLimitTracker;
 use crate::retry_budget::RetryBudget;
 use crate::routing::EwmaTracker;
@@ -82,10 +84,29 @@ pub struct AppState {
     pub admission_tracker: Arc<AdmissionTracker>,
     pub retry_budget: Arc<RetryBudget>,
     pub sticky_sessions: Arc<StickySessionTracker>,
+    pub thought_signatures: Arc<ThoughtSignatureCache>,
+    pub quota_tracker: Arc<QuotaTracker>,
     #[allow(dead_code)]
     pub shutdown_timeout: u64,
     /// Debug capture manager for recording raw API interactions.
     pub debug_capture: Option<Arc<DebugCapture>>,
+}
+
+/// Internal Responses sentinel keys that inbound clients must never spoof.
+pub(super) const RESPONSES_REQUEST_PASSTHROUGH_KEY: &str = "__ccr_responses_request";
+pub(super) const RESPONSES_RESPONSE_PASSTHROUGH_KEY: &str = "__ccr_responses_response";
+
+/// Trusted native Responses API response attached via response extensions.
+#[derive(Clone, Debug)]
+pub(super) struct TrustedResponsesResponse(pub(super) serde_json::Value);
+
+/// Typed inbound protocol context carried alongside an `AnthropicRequest` so
+/// upstream encoders preserve native OpenAI Chat / Responses payloads without
+/// stuffing magic sentinel keys into JSON bodies.
+#[derive(Clone, Debug, Default)]
+pub(super) struct InboundPassthrough {
+    pub(super) openai_chat: Option<serde_json::Value>,
+    pub(super) native_responses: Option<serde_json::Value>,
 }
 
 // ============================================================================
@@ -104,7 +125,7 @@ pub struct AnthropicRequest {
     pub max_tokens: Option<u32>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f32>,
+    pub temperature: Option<f64>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
@@ -120,13 +141,11 @@ pub struct AnthropicRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_config: Option<serde_json::Value>,
 
-    /// When the original inbound request was already OpenAI-formatted (e.g. from
-    /// a Codex frontend), we stash the raw JSON here so that
-    /// `try_request_via_openai_protocol` can send it directly to an
-    /// OpenAI-compatible backend without the wasteful
-    /// `OpenAI → Anthropic → OpenAI` round-trip translation.
-    #[serde(skip)]
-    pub openai_passthrough_body: Option<serde_json::Value>,
+    /// Additional top-level Anthropic fields (`tool_choice`, `stop_sequences`,
+    /// `metadata`, `top_p`, `top_k`, `service_tier`, etc.) preserved losslessly
+    /// across tier dispatch.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -151,7 +170,7 @@ pub struct OpenAIRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f32>,
+    pub temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +248,8 @@ pub struct OpenAIToolCall {
     pub tool_type: Option<String>,
     #[serde(default)]
     pub function: Option<OpenAIToolFunction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
