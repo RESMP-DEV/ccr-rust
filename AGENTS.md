@@ -197,26 +197,34 @@ or the shared fallback policy.
 
 ### Judgment-tier sub-agents
 
-Gemini 4 through the Antigravity CLI (`agy`), pinned to `gemini-4-neon-high`
-per call, is the opt-in judgment tier for delegated sub-agents; it is a
+Antigravity CLI (`agy`) judgment models, pinned per call to `gemini-4-neon-high`
+(`Gemini Models` quota) or `claude-opus-5-5-high` (`Claude and GPT models`
+quota), form the opt-in judgment tier for delegated sub-agents; it is a
 judgment tier, not a bulk work tier.
 Use it for bounded review, architecture and tradeoff analysis, adjudicating
-ambiguous or conflicting evidence, and independent verification. Keep
+ambiguous or conflicting evidence, wording or taste review while Opus is
+unavailable through Claude Code, and independent verification. Keep
 implementation volume, mechanical edits, and broad searches on the bulk
-worker lane. It is a delegation tier, not a CCR route: it never enters
-`Router.tiers` or the shared fallback policy, so it cannot silently become a
-fallback or consume worker capacity. Pin the model and effort per call
-(`gemini-4-neon-high` for every judgment call; Argon is not a routing
-target), set an explicit print timeout, and treat the structured report as
-evidence; the parent keeps the decision and final integration.
+worker lane. The two judgment models draw from separate weekly and 5-hour
+quota buckets, so select between `gemini-4-neon-high` and `claude-opus-5-5-high`
+by task fit and live `agy usage` headroom (or run one bounded call on each
+when an independent two-model check is warranted). It is a delegation tier,
+not a CCR route: it never enters `Router.tiers` or the shared fallback policy,
+so it cannot silently become a fallback or consume worker capacity. Pin the
+model per call without a conflicting `--effort` flag (`gemini-4-neon-high` or
+`claude-opus-5-5-high`; Argon is not a routing target), pass
+`--disable-slash-commands`, set an explicit print timeout with a unit, and
+treat the structured report as evidence; the parent keeps the decision and
+final integration.
 
 The code-review bot's Gemini 3.8 Flash (`gemini-3-8-flash`) profile is being
-retired; Gemini 4 is not a substitute for that bulk review volume.
+retired; neither Gemini 4 nor Opus 5.5 is a substitute for that bulk review
+volume.
 
 On the maintainer's Mac, `agy` is at `~/.local/bin/agy`. Check
-`command -v agy` and `agy models` before relying on it; the interactive model
-default is not a policy. Use a disposable worktree when the judgment call must
-not write, and see
+`command -v agy`, `agy models`, and `agy usage` before relying on it; the
+interactive model default is not a policy. Use a disposable worktree when the
+judgment call must not write, and see
 [docs/worker-inspection.md](docs/worker-inspection.md#judgment-tier-sub-agents)
 for the canonical invocation and control surface.
 

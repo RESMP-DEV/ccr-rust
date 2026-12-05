@@ -105,17 +105,19 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
         self.assertNotIn("worker decides the split", guide)
 
     def test_both_guides_define_the_judgment_tier(self) -> None:
-        prefix = "Gemini 4 through the Antigravity CLI"
+        prefix = "Antigravity CLI (`agy`) judgment models"
         for relative_path in ("AGENTS.md", "docs/worker-inspection.md"):
             with self.subTest(relative_path=relative_path):
                 guide = self.read(relative_path)
                 self.assertIn("Judgment-tier sub-agents", guide)
-                self.assertIn("Gemini 4 through the Antigravity CLI", guide)
+                self.assertIn("Antigravity CLI (`agy`) judgment models", guide)
                 self.assertIn("Antigravity CLI", guide)
                 self.assertIn("not a bulk work tier", guide)
                 self.assertIn("never enters `Router.tiers`", guide)
                 self.assertIn("shared fallback policy", guide)
                 self.assertIn("gemini-4-neon-high", guide)
+                self.assertIn("claude-opus-5-5-high", guide)
+                self.assertIn("separate weekly and 5-hour quota buckets", guide)
                 self.assertIn("Argon is not a routing target", guide)
                 self.assertNotIn("gemini-4-argon-high", guide)
                 self.assertIn("the parent keeps the decision", guide)

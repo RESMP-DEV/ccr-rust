@@ -94,42 +94,57 @@ or the shared fallback policy.
 
 ## Judgment-tier sub-agents
 
-Gemini 4 through the Antigravity CLI (`agy`), pinned to `gemini-4-neon-high`
-per call, is the opt-in judgment tier for delegated sub-agents; it is a
+Antigravity CLI (`agy`) judgment models, pinned per call to `gemini-4-neon-high`
+(`Gemini Models` quota) or `claude-opus-5-5-high` (`Claude and GPT models`
+quota), form the opt-in judgment tier for delegated sub-agents; it is a
 judgment tier, not a bulk work tier.
 Use it for bounded review, architecture and tradeoff analysis, adjudicating
-ambiguous or conflicting evidence, and independent verification. Keep
+ambiguous or conflicting evidence, wording or taste review while Opus is
+unavailable through Claude Code, and independent verification. Keep
 implementation volume, mechanical edits, and broad searches on the bulk
-worker lane. It is a delegation tier, not a CCR route: it never enters
-`Router.tiers` or the shared fallback policy, so it cannot silently become a
-fallback or consume worker capacity. Pin the model and effort per call
-(`gemini-4-neon-high` for every judgment call; Argon is not a routing
-target), set an explicit print timeout, and treat the structured report as
-evidence; the parent keeps the decision and final integration.
+worker lane. The two judgment models draw from separate weekly and 5-hour
+quota buckets, so select between `gemini-4-neon-high` and `claude-opus-5-5-high`
+by task fit and live `agy usage` headroom (or run one bounded call on each
+when an independent two-model check is warranted). It is a delegation tier,
+not a CCR route: it never enters `Router.tiers` or the shared fallback policy,
+so it cannot silently become a fallback or consume worker capacity. Pin the
+model per call without a conflicting `--effort` flag (`gemini-4-neon-high` or
+`claude-opus-5-5-high`; Argon is not a routing target), pass
+`--disable-slash-commands`, set an explicit print timeout with a unit, and
+treat the structured report as evidence; the parent keeps the decision and
+final integration.
 
 The code-review bot's Gemini 3.8 Flash (`gemini-3-8-flash`) profile is being
-retired; Gemini 4 is not a substitute for that bulk review volume.
+retired; neither Gemini 4 nor Opus 5.5 is a substitute for that bulk review
+volume.
 
 `agy` is a local Antigravity CLI, not a CCR helper. On the maintainer's Mac it
-is `~/.local/bin/agy`. Check availability and the current model catalog before
-use:
+is `~/.local/bin/agy`. Check availability, the current model catalog, and live
+headroom across both quota buckets before use:
 
 ```bash
 command -v agy
-agy models | grep '^gemini-4-neon'
+agy models | rg '^(gemini-4-neon|claude-opus-5-5)'
+agy usage
 ```
 
 Select the model explicitly; the interactive default is not a policy.
-`gemini-4-neon-high` is for every judgment call, and the model id already
-encodes the tier, so do not add a separate `--effort` flag (it exits 1 as a
-conflicting tier). `--print-timeout=0` waits indefinitely, so pass an explicit
-timeout. Do not use this tier as a parallel bulk fleet; keep judgment calls
-bounded and sequential unless the parent explicitly authorizes a small fan-out.
-A bounded judgment call uses the same brief contract and a schema for the
-report:
+`gemini-4-neon-high` (`Gemini Models` quota) and `claude-opus-5-5-high`
+(`Claude and GPT models` quota) are the two judgment-tier pins, and both ids
+already encode `-high`, so do not add a conflicting `--effort` flag (it exits 1
+as a conflicting tier). `--print-timeout=0` waits indefinitely, so pass an
+explicit timeout with a unit, and pass `--disable-slash-commands` so prompt
+tokens like `/goal` or `/btw` are not expanded by print mode. Do not use this
+tier as a parallel bulk fleet; keep judgment calls bounded and sequential
+unless the parent explicitly authorizes a small fan-out. A bounded judgment
+call uses the same brief contract and a schema for the report:
 
 ```bash
-agy --model gemini-4-neon-high \
+agy --model gemini-4-neon-high --disable-slash-commands \
+  --output-format json --json-schema /path/to/schema.json \
+  --print-timeout=600s --prompt "$brief"
+
+agy --model claude-opus-5-5-high --disable-slash-commands \
   --output-format json --json-schema /path/to/schema.json \
   --print-timeout=600s --prompt "$brief"
 ```
@@ -138,10 +153,10 @@ Run the call in a disposable worktree when the judgment must not write; do not
 add `--dangerously-skip-permissions` for parent-driven judgment calls. That
 flag belongs to the review bot's disposable automated worktrees. The
 schema-validated `structured_output` is the report; the CLI envelope's prose is
-not a decision. The `ah tool agy` manifest records `gemini-4-neon-high` as
-verified live on 2026-12-02 and records that `--effort` alongside that model id
-exits 1 as a conflicting tier. This qualifies availability and structured
-output, not judgment quality.
+not a decision. The `ah tool agy` manifest records both `gemini-4-neon-high`
+and `claude-opus-5-5-high` as verified live on 2026-12-02 and records that a
+conflicting `--effort` alongside either model id exits 1. This qualifies
+availability and structured output, not judgment quality.
 
 ## Brief contract
 
