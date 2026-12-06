@@ -373,25 +373,29 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "approved integrity pin"):
                 policy.load_policy(self.root)
 
-    def test_minimax_m4_is_direct_only_judgment_seat_and_m31_flash_is_worker_primary(
+    def test_minimax_m4_is_direct_only_judgment_seat_and_strata_is_worker_primary(
         self,
     ) -> None:
         # 2026-12-04: MiniMax M4 is a direct-only first judgment seat (never in
-        # Router.tiers), while MiniMax-M3.1-Flash is the task-worker primary
-        # and shared flat-rate tier ahead of GLM-5.4.
+        # Router.tiers). 2026-12-06: the task-worker lane is local-first on the
+        # two B550 lanes, with MiniMax-M3.1-Flash as the first cloud overflow.
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "strata-b550,qwen4-35b-a3b-strata",
         )
         self.assertEqual(
             policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES,
             {
                 "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
                 "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+                "glm-workers.json": (
+                    "strata-b550-b,qwen4-35b-a3b-strata",
+                    "minimax,MiniMax-M3.1-Flash",
+                ),
             },
         )
         self.assertEqual(
-            policy.MACHINE_ROUTE_CHAIN[-3],
+            policy.MACHINE_ROUTE_CHAIN[-4],
             "gemini-api,gemini-4-hydrogen",
         )
         self.assertNotIn("minimax,MiniMax-M4", policy.MACHINE_ROUTE_CHAIN)
@@ -465,6 +469,7 @@ class PolicyTests(unittest.TestCase):
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "strata-b550,qwen4-35b-a3b-strata",
+                "strata-b550-b,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ),
         )
@@ -562,7 +567,7 @@ class PolicyTests(unittest.TestCase):
         # remains final after the 2026-11-23 Tetra cordon.
         self.assertNotIn("zai,glm-5.3-flashx", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
-            policy.MACHINE_ROUTE_CHAIN[-3],
+            policy.MACHINE_ROUTE_CHAIN[-4],
             "gemini-api,gemini-4-hydrogen",
         )
         self.assertNotIn("tetra-vllm,", str(policy.MACHINE_ROUTE_CHAIN))
@@ -572,7 +577,7 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "strata-b550,qwen4-35b-a3b-strata",
         )
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
 
@@ -592,6 +597,7 @@ class PolicyTests(unittest.TestCase):
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "strata-b550,qwen4-35b-a3b-strata",
+                "strata-b550-b,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ),
         )
@@ -600,7 +606,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "strata-b550,qwen4-35b-a3b-strata",
         )
 
     def test_gemini_hydrogen_is_the_last_cloud_fallback(self) -> None:
@@ -653,6 +659,7 @@ class PolicyTests(unittest.TestCase):
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "strata-b550,qwen4-35b-a3b-strata",
+                "strata-b550-b,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
         )
@@ -661,6 +668,10 @@ class PolicyTests(unittest.TestCase):
             {
                 "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
                 "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+                "glm-workers.json": (
+                    "strata-b550-b,qwen4-35b-a3b-strata",
+                    "minimax,MiniMax-M3.1-Flash",
+                ),
             },
         )
 
@@ -682,6 +693,7 @@ class PolicyTests(unittest.TestCase):
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "strata-b550,qwen4-35b-a3b-strata",
+                "strata-b550-b,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
             "config-auth.json": [
@@ -692,6 +704,7 @@ class PolicyTests(unittest.TestCase):
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "strata-b550,qwen4-35b-a3b-strata",
+                "strata-b550-b,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
             "ocr-reviewers.json": [
@@ -701,15 +714,17 @@ class PolicyTests(unittest.TestCase):
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
                 "strata-b550,qwen4-35b-a3b-strata",
+                "strata-b550-b,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
             "glm-workers.json": [
+                "strata-b550,qwen4-35b-a3b-strata",
+                "strata-b550-b,qwen4-35b-a3b-strata",
                 "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.3-flash",
                 "zai,glm-5.4",
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
-                "strata-b550,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
         }
@@ -925,8 +940,10 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("hosts=(b550-zt B550 b550-jump)", script)
         # The Qwen4-35B Strata server listens on 18081 on the B550, so the
         # forward is 18081 to 18081; the old 18080 target was the FlashNext
-        # era lane and is gone.
+        # era lane and is gone. Lane B, one full model copy per GPU, listens
+        # on 18082.
         self.assertIn("127.0.0.1:18081:127.0.0.1:18081", script)
+        self.assertIn("127.0.0.1:18082:127.0.0.1:18082", script)
         for option in (
             "ExitOnForwardFailure=yes",
             "ControlMaster=no",
@@ -1070,9 +1087,9 @@ class PolicyTests(unittest.TestCase):
         # primary and the Z.AI vision head, superseding GLM-5.3. The live
         # qualification is the two-color PNG probe recorded in
         # evidence/glm54-vision-qualification-20261123.md.
-        # 2026-12-04 user direction: GLM-5.3-Flash is a real cheap route,
-        # MiniMax-M3.1-Flash is the task-worker primary ahead of GLM-5.4, and
-        # MiniMax M4 is a direct-only first judgment seat.
+        # 2026-12-04 user direction: GLM-5.3-Flash is a real cheap route and
+        # MiniMax M4 is a direct-only first judgment seat. 2026-12-06: the
+        # task-worker lane is local-first on the two B550 lanes.
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(policy.MACHINE_CONSUMERS["config-auth.json"], "zai,glm-5.4")
         self.assertEqual(policy.MACHINE_CONSUMERS["ocr-reviewers.json"], "zai,glm-5.4")
@@ -1081,7 +1098,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("zai,glm-5.3-flash", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "strata-b550,qwen4-35b-a3b-strata",
         )
 
     def test_glm53_is_aliased_onto_glm54_but_glm53_flash_is_real(self) -> None:
@@ -1111,7 +1128,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(policy.MACHINE_CONSUMERS[consumer], "zai,glm-5.4")
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "strata-b550,qwen4-35b-a3b-strata",
         )
 
     def test_glm54_aliases_replace_the_glm53_aliases(self) -> None:

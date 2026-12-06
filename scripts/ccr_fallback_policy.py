@@ -94,6 +94,7 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # 98.8 tok/s on one RTX 3090 Ti), so the gate is 1,048,576 - 4,096. It is
     # the long-context tool-orchestration seat, not the knowledge frontier.
     "strata-b550,qwen4-35b-a3b-strata",
+    "strata-b550-b,qwen4-35b-a3b-strata",
     "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
 )
 MACHINE_CONSUMERS: dict[str, str] = {
@@ -104,7 +105,10 @@ MACHINE_CONSUMERS: dict[str, str] = {
     # stays a direct-only first judgment seat below.
     "config.json": "zai,glm-5.4",
     "config-auth.json": "zai,glm-5.4",
-    "glm-workers.json": "minimax,MiniMax-M3.1-Flash",
+    # 2026-12-06 user direction: the task-worker lane is local-first. The two
+    # B550 lanes are free, hold 1M context each, and were measured serving
+    # concurrently, so the paid cloud tiers move behind them as overflow.
+    "glm-workers.json": "strata-b550,qwen4-35b-a3b-strata",
     # OCR keeps its distinct code-review route, but that route is no longer the
     # default: the lane now defaults to GLM-5.4 and the OpenRouter pin moves
     # to a direct-only seat below. SenseNova is not inserted: that consumer is
@@ -119,6 +123,10 @@ MACHINE_CONSUMERS: dict[str, str] = {
 MACHINE_CONSUMER_ADDITIONAL_ROUTES: dict[str, tuple[str, ...]] = {
     "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
     "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+    "glm-workers.json": (
+        "strata-b550-b,qwen4-35b-a3b-strata",
+        "minimax,MiniMax-M3.1-Flash",
+    ),
 }
 MACHINE_QUOTA_SOURCES: dict[str, dict[str, Any]] = {
     "minimax": {
@@ -160,15 +168,20 @@ _M4_MAIN_TIER_GATE: dict[str, Any] = {
 # strict request must not push a known-oversized prompt into the server, and a
 # gated-out chain still fails open when no other tier remains.
 _STRATA_QWEN4_35B_ROUTE = "strata-b550,qwen4-35b-a3b-strata"
+_STRATA_QWEN4_35B_ROUTE_B = "strata-b550-b,qwen4-35b-a3b-strata"
 _STRATA_QWEN4_35B_TIER_GATE: dict[str, Any] = {
     "maxPromptTokens": 1044480,
     "bypassOnDirect": False,
     "bypassOnStrict": False,
 }
+_STRATA_QWEN4_35B_GATES: dict[str, dict[str, Any]] = {
+    route: dict(_STRATA_QWEN4_35B_TIER_GATE)
+    for route in (_STRATA_QWEN4_35B_ROUTE, _STRATA_QWEN4_35B_ROUTE_B)
+}
 MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
     name: {
         "minimax,MiniMax-M4": dict(_M4_MAIN_TIER_GATE),
-        _STRATA_QWEN4_35B_ROUTE: dict(_STRATA_QWEN4_35B_TIER_GATE),
+        **{route: dict(gate) for route, gate in _STRATA_QWEN4_35B_GATES.items()},
     }
     for name in ("config.json", "config-auth.json")
 }
@@ -177,7 +190,7 @@ MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
 # gate. The MiniMax M4 quota gate stays main/auth only.
 MACHINE_CONSUMER_TIER_GATES.update(
     {
-        name: {_STRATA_QWEN4_35B_ROUTE: dict(_STRATA_QWEN4_35B_TIER_GATE)}
+        name: {route: dict(gate) for route, gate in _STRATA_QWEN4_35B_GATES.items()}
         for name in ("glm-workers.json", "ocr-reviewers.json")
     }
 )
@@ -417,6 +430,23 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
             "use": [["maxtoken", {"max_tokens": 4096, "only_if_missing": True}]]
         },
     },
+    # Lane B: a second full copy of the same Qwen4-35B model on the other
+    # RTX 3090 Ti, so the tier can serve two concurrent 1M-context requests.
+    # Measured: both lanes reach READY 1048576 and answer concurrently with
+    # one model copy per GPU. Same model id on purpose; the provider name is
+    # what distinguishes the lane.
+    "strata-b550-b": {
+        "name": "strata-b550-b",
+        "api_base_url": "http://127.0.0.1:18082/v1",
+        "api_key": "${CCR_STRATA_B550_API_KEY}",
+        "protocol": "openai",
+        "models": ["qwen4-35b-a3b-strata"],
+        "maxInflight": 1,
+        "force_reasoning_effort": "none",
+        "transformer": {
+            "use": [["maxtoken", {"max_tokens": 4096, "only_if_missing": True}]]
+        },
+    },
     # Local Holo4-35B-A3B (Apache-2.0, H Company) served on this Mac by the
     # LM Studio llama.cpp runtime. It is a vision grounding model: it reads a
     # screenshot and returns an element location, which is what the native
@@ -506,7 +536,7 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # 2026-12-04: register a second named Z.AI key option ("zai-alt",
     # ${CCR_ZAI_ALT_API_KEY}) and route it behind the primary coding-plan
     # key as a lower-priority fallback seat for the same GLM models.
-    "860a1b566eae14862c8c9de5f4bab49d5e58690d756902e0d191b6e49abdb097"
+    "97c14828cb728858b726bcecafb66ba449aa7a2901cf79067e3e2f38ca98222e"
 )
 
 
