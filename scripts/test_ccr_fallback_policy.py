@@ -786,12 +786,12 @@ class PolicyTests(unittest.TestCase):
                 self.assertNotIn("quotaSources", derived["Router"])
 
     def test_strata_context_gate_applies_to_every_consumer(self) -> None:
-        # The Strata Qwen4-35B server advertises a hard 16384-token context and
-        # rejects an oversized prompt with HTTP 400 instead of truncating it.
-        # The provider transformer pins max_tokens at 4096, so the prompt
-        # ceiling is 16384 - 4096 = 12288. Every consumer's tier list carries
-        # the shared chain, so every consumer can reach the route and every
-        # consumer needs the gate.
+        # The Strata Qwen4-35B server advertises the model's native
+        # 1,048,576-token context and rejects an oversized prompt with HTTP 400
+        # instead of truncating it. The provider transformer pins max_tokens at
+        # 4096, so the prompt ceiling is 1048576 - 4096 = 1044480. Every
+        # consumer's tier list carries the shared chain, so every consumer can
+        # reach the route and every consumer needs the gate.
         machine_policy = policy.default_policy()
         expected_pin = hashlib.sha256(
             json.dumps(machine_policy, sort_keys=True).encode()
@@ -806,7 +806,7 @@ class PolicyTests(unittest.TestCase):
             },
         }
         expected_gate = {
-            "maxPromptTokens": 12288,
+            "maxPromptTokens": 1044480,
             "bypassOnDirect": False,
             "bypassOnStrict": False,
         }

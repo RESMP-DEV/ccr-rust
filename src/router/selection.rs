@@ -583,12 +583,13 @@ mod tests {
     }
 
     #[test]
-    fn strata_context_gate_skips_the_16384_tier_for_an_oversized_prompt() {
-        // The Strata Qwen4-35B route advertises a hard 16384-token context and
-        // rejects an oversized prompt instead of truncating it. The policy
-        // gate keys on the route string, so the router must consult the gate
-        // for "strata-b550,qwen4-35b-a3b-strata" exactly as it does for any
-        // other tier.
+    fn strata_context_gate_skips_the_tier_for_an_oversized_prompt() {
+        // The Strata Qwen4-35B route advertises the model's native
+        // 1,048,576-token context and rejects an oversized prompt instead of
+        // truncating it. The policy gate keys on the route string, so the
+        // router must consult the gate for
+        // "strata-b550,qwen4-35b-a3b-strata" exactly as it does for any other
+        // tier.
         let config = load_test_config(json!({
             "default": "strata-b550,qwen4-35b-a3b-strata",
             "strictTierOrder": true,
@@ -598,7 +599,7 @@ mod tests {
             ],
             "tierGates": {
                 "strata-b550,qwen4-35b-a3b-strata": {
-                    "maxPromptTokens": 12288,
+                    "maxPromptTokens": 1044480,
                     "bypassOnDirect": false,
                     "bypassOnStrict": false
                 }
@@ -609,7 +610,8 @@ mod tests {
         let quota = QuotaTracker::new();
 
         // A prompt that fits the advertised window keeps the Strata tier.
-        let (fits, _) = candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 12_288);
+        let (fits, _) =
+            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 1_044_480);
         assert_eq!(
             fits.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
             vec!["strata-b550,qwen4-35b-a3b-strata", "zai,glm-5.4"]
@@ -617,7 +619,7 @@ mod tests {
 
         // One token over the ceiling drops the tier before dispatch.
         let (oversized, _) =
-            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 12_289);
+            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 1_044_481);
         assert_eq!(
             oversized
                 .iter()
@@ -627,14 +629,14 @@ mod tests {
         );
 
         // An explicit pin does not bypass the gate: the oversized prompt moves
-        // to the larger-context tier instead of the 16K server.
+        // to the larger-context tier instead of the capped server.
         let pinned = ResolvedModel {
             client_model: "strata-b550,qwen4-35b-a3b-strata".to_string(),
             requested_model: "strata-b550,qwen4-35b-a3b-strata".to_string(),
             strict: None,
         };
         let (pinned_order, pinned_len) =
-            candidate_order(&config, &ewma, &quota, &tiers, &pinned, 12_289);
+            candidate_order(&config, &ewma, &quota, &tiers, &pinned, 1_044_481);
         assert_eq!(pinned_len, 0);
         assert_eq!(
             pinned_order

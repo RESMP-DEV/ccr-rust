@@ -88,11 +88,11 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # replaces the 27B as the final tier. The 27B provider stays registered
     # below so an explicit pin still resolves.
     # 2026-12-06 user direction: the Qwen4-35B Strata path is a shared
-    # fallback ahead of the resident local35 MLX, gated to a 12288-token
-    # prompt ceiling because its server advertises a hard 16384-token context.
-    # It is the tool-orchestration seat, not the knowledge frontier, and it is
-    # not a consumer primary: the task-worker prompt shape measures ~29.7K
-    # tokens, which no 16K server can hold.
+    # fallback ahead of the resident local35 MLX, indexed on the model's
+    # native 1,048,576-token context. Its server now advertises that window
+    # (measured: a 1,013,393-token prompt retrieved a needle with decode at
+    # 98.8 tok/s on one RTX 3090 Ti), so the gate is 1,048,576 - 4,096. It is
+    # the long-context tool-orchestration seat, not the knowledge frontier.
     "strata-b550,qwen4-35b-a3b-strata",
     "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
 )
@@ -148,19 +148,20 @@ _M4_MAIN_TIER_GATE: dict[str, Any] = {
     "bypassOnStrict": True,
     "promoteToFront": True,
 }
-# The Strata Qwen4-35B server on B550 advertises a hard 16384-token context
-# and never truncates: an oversized prompt is rejected with HTTP 400. The
-# provider transformer pins max_tokens at 4096, so a 12288-token prompt
-# ceiling leaves exactly 4096 tokens of room for the answer inside the
-# advertised context. The router consults this gate before dispatch, so an
-# oversized request never spends a 400 on the Strata tier and moves to a
-# larger-context tier instead. The bypass flags stay off on purpose: an
-# explicit provider,model pin and a strict request must not push a
-# known-oversized prompt into a 16K server, and a gated-out chain still
-# fails open when no other tier remains.
+# The Strata Qwen4-35B server on B550 is raised to its native 1,048,576-token
+# context (model max_position_embeddings, rope_scaling null, so 1M is native
+# and not YaRN-extended). It never truncates: an oversized prompt is rejected
+# with HTTP 400. The provider transformer pins max_tokens at 4096, so a
+# 1,044,480-token prompt ceiling leaves exactly 4096 tokens of room for the
+# answer inside the advertised context (1,048,576 - 4,096 = 1,044,480). The
+# router consults this gate before dispatch, so an oversized request never
+# spends a 400 on the Strata tier and moves to a larger-context tier instead.
+# The bypass flags stay off on purpose: an explicit provider,model pin and a
+# strict request must not push a known-oversized prompt into the server, and a
+# gated-out chain still fails open when no other tier remains.
 _STRATA_QWEN4_35B_ROUTE = "strata-b550,qwen4-35b-a3b-strata"
 _STRATA_QWEN4_35B_TIER_GATE: dict[str, Any] = {
-    "maxPromptTokens": 12288,
+    "maxPromptTokens": 1044480,
     "bypassOnDirect": False,
     "bypassOnStrict": False,
 }
@@ -505,7 +506,7 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # 2026-12-04: register a second named Z.AI key option ("zai-alt",
     # ${CCR_ZAI_ALT_API_KEY}) and route it behind the primary coding-plan
     # key as a lower-priority fallback seat for the same GLM models.
-    "38c4b9e00a3db549a8fb671dfce85262e946e6e08a481b78bf5b37feab34faae"
+    "860a1b566eae14862c8c9de5f4bab49d5e58690d756902e0d191b6e49abdb097"
 )
 
 
@@ -820,6 +821,14 @@ def derive(
     router.update(
         default=primary, tiers=tiers, strictTierOrder=True, ignoreDirect=False
     )
+    # The Strata route serves the model's native 1,048,576-token context, and a
+    # cold full-window prefill measured 343.7 s at 1,013,393 prompt tokens.
+    # Both timeouts must clear that, or a legitimate long-context request fails
+    # over before the first token ever arrives. The first-event timeout is the
+    # binding one on the streaming path (Codex streams), so it gets 10 minutes;
+    # the whole request gets 30 minutes to also cover the decode.
+    router.setdefault("streamFirstEventTimeoutMs", 600_000)
+    result["API_TIMEOUT_MS"] = max(int(result.get("API_TIMEOUT_MS", 0)), 1_800_000)
     tier_gates = settings.get("tier_gates")
     if tier_gates:
         router["tierGates"] = copy.deepcopy(tier_gates)

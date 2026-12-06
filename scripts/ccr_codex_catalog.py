@@ -81,9 +81,10 @@ def target_metadata(provider: str, model: str) -> tuple[str, str]:
         return (
             "Qwen4-35B-A3B Strata (B550 via CCR)",
             "Qwen4-35B-A3B served by the Strata router on B550 through CCR. The "
-            "server advertises a hard 16384-token context and rejects an "
-            "oversized prompt instead of truncating it, so this entry declares "
-            "16384 tokens of context and no Codex freeform patch tool.",
+            "server advertises the model's native 1048576-token context and "
+            "rejects an oversized prompt instead of truncating it, so this "
+            "entry declares 1048576 tokens of context, a 99 percent usable "
+            "margin, and no Codex freeform patch tool.",
         )
     return (
         f"{model} (via CCR)",
@@ -93,17 +94,21 @@ def target_metadata(provider: str, model: str) -> tuple[str, str]:
 
 # Measured capability overrides for slugs whose served model has a profile of
 # its own. The donor clone above would otherwise publish a 1M-token context
-# window, a freeform patch tool, and Codex-only experimental tools for a model
-# that supports none of them, and a client that trusts those fields would
-# build a prompt the upstream rejects. Each override replaces exactly the
-# fields that were measured on the served model.
+# window with no usable margin, a freeform patch tool, and Codex-only
+# experimental tools, and a client that trusts those fields would build a
+# prompt the upstream rejects. Each override replaces exactly the fields that
+# were measured on the served model.
 SLUG_CAPABILITY_OVERRIDES: dict[str, dict[str, Any]] = {
     slug: {
-        # The Strata server advertises a 16384-token context and never
-        # truncates a request that does not fit.
-        "context_window": 16384,
-        # The whole advertised window is usable; there is no reserved margin.
-        "effective_context_window_percent": 100,
+        # The Strata server advertises the model's native 1,048,576-token
+        # context (max_position_embeddings 1048576, rope_scaling null) and
+        # never truncates a request that does not fit.
+        "context_window": 1048576,
+        # 99 percent leaves 10,486 tokens of headroom, which covers the 4,096
+        # output reserve the route pins.
+        "effective_context_window_percent": 99,
+        # Make the donor value explicit so the pair is self-consistent.
+        "max_context_window": 1048576,
         # The Strata server exposes no Codex freeform patch tool.
         "apply_patch_tool_type": None,
         # No multi-agent surface is advertised by the Strata server.

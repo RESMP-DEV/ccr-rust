@@ -88,11 +88,11 @@ class CodexCatalogTests(unittest.TestCase):
         self.assertNotIn("minimax,MiniMax-M3.1-Flash-Preview", slugs)
         self.assertTrue(result["ok"])
 
-    def test_strata_slugs_declare_their_measured_16384_profile(self) -> None:
-        # The Strata Qwen4-35B server advertises a hard 16384-token context and
-        # no Codex freeform patch tool, so the cloned donor profile would
-        # publish a 1M-token window and a freeform tool the server does not
-        # have.
+    def test_strata_slugs_declare_their_measured_1m_profile(self) -> None:
+        # The Strata Qwen4-35B server advertises the model's native
+        # 1,048,576-token context with a 99 percent usable margin and no Codex
+        # freeform patch tool. The cloned donor would publish the same window
+        # with no margin and a freeform tool the server does not have.
         self.source.update(
             {
                 "effective_context_window_percent": 95,
@@ -111,8 +111,9 @@ class CodexCatalogTests(unittest.TestCase):
         for slug in ("strata-b550,qwen4-35b-a3b-strata", "qwen4-35b-a3b-strata"):
             self.assertIn(slug, entries)
             entry = entries[slug]
-            self.assertEqual(entry["context_window"], 16384)
-            self.assertEqual(entry["effective_context_window_percent"], 100)
+            self.assertEqual(entry["context_window"], 1048576)
+            self.assertEqual(entry["max_context_window"], 1048576)
+            self.assertEqual(entry["effective_context_window_percent"], 99)
             self.assertIsNone(entry["apply_patch_tool_type"])
             self.assertIsNone(entry["multi_agent_version"])
             self.assertEqual(entry["experimental_supported_tools"], [])
