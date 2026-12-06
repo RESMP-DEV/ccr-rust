@@ -20,7 +20,7 @@ while true; do
     for host in "${hosts[@]}"; do
         printf '[strata-b550-tunnel] trying %s\n' "$host"
         /usr/bin/ssh -N \
-            -L 127.0.0.1:18081:127.0.0.1:18080 \
+            -L 127.0.0.1:18081:127.0.0.1:18081 \
             -o ExitOnForwardFailure=yes \
             -o ServerAliveInterval=10 \
             -o ServerAliveCountMax=3 \
