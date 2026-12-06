@@ -338,13 +338,18 @@ class PolicyTests(unittest.TestCase):
                 policy.load_policy(self.root)
             self.policy["consumers"]["config.json"]["tier_gates"] = original_gates
 
+            original_worker_gates = copy.deepcopy(
+                self.policy["consumers"]["glm-workers.json"]["tier_gates"]
+            )
             self.policy["consumers"]["glm-workers.json"]["tier_gates"] = {
                 "minimax,MiniMax-M4": original_gates["minimax,MiniMax-M4"]
             }
             self.write_policy()
-            with self.assertRaisesRegex(ValueError, "must not configure tier gates"):
+            with self.assertRaisesRegex(ValueError, "tier gates must remain"):
                 policy.load_policy(self.root)
-            self.policy["consumers"]["glm-workers.json"].pop("tier_gates")
+            self.policy["consumers"]["glm-workers.json"]["tier_gates"] = (
+                original_worker_gates
+            )
 
             original_quota_sources = copy.deepcopy(self.policy["quota_sources"])
             self.policy["quota_sources"]["minimax"]["pollIntervalMs"] = 1000
@@ -386,7 +391,7 @@ class PolicyTests(unittest.TestCase):
             },
         )
         self.assertEqual(
-            policy.MACHINE_ROUTE_CHAIN[-2],
+            policy.MACHINE_ROUTE_CHAIN[-3],
             "gemini-api,gemini-4-hydrogen",
         )
         self.assertNotIn("minimax,MiniMax-M4", policy.MACHINE_ROUTE_CHAIN)
@@ -459,6 +464,7 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.4",
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
+                "strata-b550,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ),
         )
@@ -556,7 +562,7 @@ class PolicyTests(unittest.TestCase):
         # remains final after the 2026-11-23 Tetra cordon.
         self.assertNotIn("zai,glm-5.3-flashx", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
-            policy.MACHINE_ROUTE_CHAIN[-2],
+            policy.MACHINE_ROUTE_CHAIN[-3],
             "gemini-api,gemini-4-hydrogen",
         )
         self.assertNotIn("tetra-vllm,", str(policy.MACHINE_ROUTE_CHAIN))
@@ -585,6 +591,7 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.4",
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
+                "strata-b550,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ),
         )
@@ -645,6 +652,7 @@ class PolicyTests(unittest.TestCase):
                 "minimax,MiniMax-M3.1-Flash",
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
+                "strata-b550,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
         )
@@ -673,6 +681,7 @@ class PolicyTests(unittest.TestCase):
                 "minimax,MiniMax-M3.1-Flash",
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
+                "strata-b550,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
             "config-auth.json": [
@@ -682,6 +691,7 @@ class PolicyTests(unittest.TestCase):
                 "minimax,MiniMax-M3.1-Flash",
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
+                "strata-b550,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
             "ocr-reviewers.json": [
@@ -690,6 +700,7 @@ class PolicyTests(unittest.TestCase):
                 "minimax,MiniMax-M3.1-Flash",
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
+                "strata-b550,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
             "glm-workers.json": [
@@ -698,6 +709,7 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.4",
                 "zai-alt,glm-5.4",
                 "gemini-api,gemini-4-hydrogen",
+                "strata-b550,qwen4-35b-a3b-strata",
                 "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
             ],
         }
@@ -752,8 +764,8 @@ class PolicyTests(unittest.TestCase):
                     copy.deepcopy(base_config), machine_policy, consumer
                 )
                 self.assertEqual(
-                    derived["Router"]["tierGates"],
-                    {"minimax,MiniMax-M4": expected_gate},
+                    derived["Router"]["tierGates"]["minimax,MiniMax-M4"],
+                    expected_gate,
                 )
                 self.assertEqual(
                     derived["Router"]["quotaSources"],
@@ -770,8 +782,46 @@ class PolicyTests(unittest.TestCase):
                     "minimax": copy.deepcopy(expected_source)
                 }
                 derived = policy.derive(stale_config, machine_policy, consumer)
-                self.assertNotIn("tierGates", derived["Router"])
+                self.assertNotIn("minimax,MiniMax-M4", derived["Router"]["tierGates"])
                 self.assertNotIn("quotaSources", derived["Router"])
+
+    def test_strata_context_gate_applies_to_every_consumer(self) -> None:
+        # The Strata Qwen4-35B server advertises a hard 16384-token context and
+        # rejects an oversized prompt with HTTP 400 instead of truncating it.
+        # The provider transformer pins max_tokens at 4096, so the prompt
+        # ceiling is 16384 - 4096 = 12288. Every consumer's tier list carries
+        # the shared chain, so every consumer can reach the route and every
+        # consumer needs the gate.
+        machine_policy = policy.default_policy()
+        expected_pin = hashlib.sha256(
+            json.dumps(machine_policy, sort_keys=True).encode()
+        ).hexdigest()
+        self.assertEqual(expected_pin, policy.MACHINE_POLICY_INTEGRITY_SHA256)
+
+        base_config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+            },
+        }
+        expected_gate = {
+            "maxPromptTokens": 12288,
+            "bypassOnDirect": False,
+            "bypassOnStrict": False,
+        }
+        route = "strata-b550,qwen4-35b-a3b-strata"
+        for consumer in policy.MACHINE_CONSUMERS:
+            with self.subTest(consumer=consumer):
+                derived = policy.derive(
+                    copy.deepcopy(base_config), machine_policy, consumer
+                )
+                self.assertIn(route, derived["Router"]["tiers"])
+                self.assertEqual(derived["Router"]["tierGates"][route], expected_gate)
+                # The gate names no quota source, so no quota source is
+                # published for a consumer that has no other gate.
+                if consumer not in ("config.json", "config-auth.json"):
+                    self.assertNotIn("quotaSources", derived["Router"])
 
     def test_derive_filters_unreferenced_quota_sources_and_rejects_unknown(
         self,
@@ -873,7 +923,10 @@ class PolicyTests(unittest.TestCase):
         )
         script = (root / "scripts" / "strata_b550_tunnel.sh").read_text()
         self.assertIn("hosts=(b550-zt B550 b550-jump)", script)
-        self.assertIn("127.0.0.1:18081:127.0.0.1:18080", script)
+        # The Qwen4-35B Strata server listens on 18081 on the B550, so the
+        # forward is 18081 to 18081; the old 18080 target was the FlashNext
+        # era lane and is gone.
+        self.assertIn("127.0.0.1:18081:127.0.0.1:18081", script)
         for option in (
             "ExitOnForwardFailure=yes",
             "ControlMaster=no",

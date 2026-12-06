@@ -660,6 +660,18 @@ fn is_context_window_rejection(body: &str) -> bool {
         "context_length_exceeded",
         "maximum context length",
         "context window",
+        // The Strata server rejects an oversized prompt with its own wording
+        // instead of truncating it: "prompt (29786 tokens) + max tokens (4096)
+        // exceeds the context (16384); requests are never truncated. Send a
+        // smaller max_tokens (at most 0 here), or add \"fit_max_tokens\": true
+        // to the model strata-<model>.json to shorten it to the room left".
+        // None of those phrasings match the signatures above, so a genuine
+        // context-window overflow used to be classified as a deterministic
+        // rejection and the request died on that tier instead of moving to a
+        // larger-context later tier.
+        "exceeds the context",
+        "requests are never truncated",
+        "fit_max_tokens",
     ]
     .iter()
     .any(|signature| normalized.contains(signature))
@@ -1696,6 +1708,21 @@ mod tests {
             422,
             r#"{"error":"This model has a maximum context length of 100 tokens"}"#,
         );
+    }
+
+    #[test]
+    fn strata_context_window_rejections_remain_steerable() {
+        // The Strata server states the overflow in its own words and never
+        // truncates, so the tier must not be treated as a deterministic
+        // rejection: a larger-context later tier may serve the request.
+        let body = r#"{"error":{"message":"prompt (29786 tokens) + max tokens (4096) exceeds the context (16384); requests are never truncated. Send a smaller max_tokens (at most 0 here), or add \"fit_max_tokens\": true to the model strata-qwen4-35b-a3b-strata.json to shorten it to the room left (#545)"}}"#;
+        assert_retryable(400, body);
+        assert_retryable(
+            400,
+            "prompt (4096 tokens) + max tokens (4096) exceeds the context (16384)",
+        );
+        assert_retryable(400, "requests are never truncated");
+        assert_retryable(400, "add \"fit_max_tokens\": true to shorten it");
     }
 
     #[test]

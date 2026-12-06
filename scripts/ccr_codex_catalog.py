@@ -21,6 +21,9 @@ DEFAULT_CATALOG = Path.home() / ".codex" / "ccr-live-model-catalog.json"
 # own, because a cloned profile would assert capability fields nobody
 # measured. A live catalog without a glm-5.4 entry therefore fails the sync
 # with a structured error instead of writing a fabricated glm-5.4 profile.
+# A route whose upstream model was measured on its own is the exception:
+# SLUG_CAPABILITY_OVERRIDES carries that measured profile, so the clone
+# describes the model the route actually serves.
 SOURCE_SLUG = "glm-5.4"
 GLM_REASONING_EFFORTS = ("low", "high", "max")
 
@@ -74,10 +77,45 @@ def target_metadata(provider: str, model: str) -> tuple[str, str]:
             "and text/image/video/file input with text output; see "
             "docs.z.ai/guides/llm/glm-5.4.",
         )
+    if model == "qwen4-35b-a3b-strata":
+        return (
+            "Qwen4-35B-A3B Strata (B550 via CCR)",
+            "Qwen4-35B-A3B served by the Strata router on B550 through CCR. The "
+            "server advertises a hard 16384-token context and rejects an "
+            "oversized prompt instead of truncating it, so this entry declares "
+            "16384 tokens of context and no Codex freeform patch tool.",
+        )
     return (
         f"{model} (via CCR)",
         f"{model} through the exact {provider} CCR route; metadata mirrors GLM 5.4.",
     )
+
+
+# Measured capability overrides for slugs whose served model has a profile of
+# its own. The donor clone above would otherwise publish a 1M-token context
+# window, a freeform patch tool, and Codex-only experimental tools for a model
+# that supports none of them, and a client that trusts those fields would
+# build a prompt the upstream rejects. Each override replaces exactly the
+# fields that were measured on the served model.
+SLUG_CAPABILITY_OVERRIDES: dict[str, dict[str, Any]] = {
+    slug: {
+        # The Strata server advertises a 16384-token context and never
+        # truncates a request that does not fit.
+        "context_window": 16384,
+        # The whole advertised window is usable; there is no reserved margin.
+        "effective_context_window_percent": 100,
+        # The Strata server exposes no Codex freeform patch tool.
+        "apply_patch_tool_type": None,
+        # No multi-agent surface is advertised by the Strata server.
+        "multi_agent_version": None,
+        # No Codex-only experimental tools exist on this route.
+        "experimental_supported_tools": [],
+    }
+    for slug in (
+        "strata-b550,qwen4-35b-a3b-strata",
+        "qwen4-35b-a3b-strata",
+    )
+}
 
 
 RETIRED_SLUGS = frozenset(
@@ -136,6 +174,9 @@ def derive_entry(source: dict[str, Any], target: dict[str, str]) -> dict[str, An
     for field in ("displayName", "display_name"):
         derived[field] = target["display_name"]
     derived["description"] = target["description"]
+    override = SLUG_CAPABILITY_OVERRIDES.get(slug)
+    if override is not None:
+        derived.update(copy.deepcopy(override))
     return derived
 
 

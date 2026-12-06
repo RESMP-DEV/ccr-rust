@@ -88,6 +88,46 @@ class CodexCatalogTests(unittest.TestCase):
         self.assertNotIn("minimax,MiniMax-M3.1-Flash-Preview", slugs)
         self.assertTrue(result["ok"])
 
+    def test_strata_slugs_declare_their_measured_16384_profile(self) -> None:
+        # The Strata Qwen4-35B server advertises a hard 16384-token context and
+        # no Codex freeform patch tool, so the cloned donor profile would
+        # publish a 1M-token window and a freeform tool the server does not
+        # have.
+        self.source.update(
+            {
+                "effective_context_window_percent": 95,
+                "apply_patch_tool_type": "freeform",
+                "experimental_supported_tools": ["send_user_message_async"],
+            }
+        )
+        self.write_catalog([self.source])
+        self.policy["routes"].append("strata-b550,qwen4-35b-a3b-strata")
+        result = catalog.catalog_sync(
+            self.path, apply=True, take_snapshot=False, policy=self.policy
+        )
+        document = json.loads(self.path.read_text())
+        entries = {entry["slug"]: entry for entry in document["models"]}
+        self.assertTrue(result["ok"])
+        for slug in ("strata-b550,qwen4-35b-a3b-strata", "qwen4-35b-a3b-strata"):
+            self.assertIn(slug, entries)
+            entry = entries[slug]
+            self.assertEqual(entry["context_window"], 16384)
+            self.assertEqual(entry["effective_context_window_percent"], 100)
+            self.assertIsNone(entry["apply_patch_tool_type"])
+            self.assertIsNone(entry["multi_agent_version"])
+            self.assertEqual(entry["experimental_supported_tools"], [])
+        # Every other slug keeps the donor profile untouched.
+        for slug in ("zai,glm-5.4", "glm-5.4", "minimax,MiniMax-M3.1-Flash"):
+            with self.subTest(slug=slug):
+                self.assertEqual(entries[slug]["context_window"], 1048576)
+                self.assertEqual(entries[slug]["effective_context_window_percent"], 95)
+                self.assertEqual(entries[slug]["apply_patch_tool_type"], "freeform")
+                self.assertEqual(
+                    entries[slug]["experimental_supported_tools"],
+                    ["send_user_message_async"],
+                )
+                self.assertNotIn("multi_agent_version", entries[slug])
+
     def test_check_reports_drift_without_writing(self) -> None:
         before = self.path.read_text()
         result = catalog.catalog_sync(self.path, apply=False, policy=self.policy)

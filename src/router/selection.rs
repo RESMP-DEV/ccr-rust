@@ -583,6 +583,69 @@ mod tests {
     }
 
     #[test]
+    fn strata_context_gate_skips_the_16384_tier_for_an_oversized_prompt() {
+        // The Strata Qwen4-35B route advertises a hard 16384-token context and
+        // rejects an oversized prompt instead of truncating it. The policy
+        // gate keys on the route string, so the router must consult the gate
+        // for "strata-b550,qwen4-35b-a3b-strata" exactly as it does for any
+        // other tier.
+        let config = load_test_config(json!({
+            "default": "strata-b550,qwen4-35b-a3b-strata",
+            "strictTierOrder": true,
+            "tiers": [
+                "strata-b550,qwen4-35b-a3b-strata",
+                "zai,glm-5.4"
+            ],
+            "tierGates": {
+                "strata-b550,qwen4-35b-a3b-strata": {
+                    "maxPromptTokens": 12288,
+                    "bypassOnDirect": false,
+                    "bypassOnStrict": false
+                }
+            }
+        }));
+        let tiers = config.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+
+        // A prompt that fits the advertised window keeps the Strata tier.
+        let (fits, _) = candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 12_288);
+        assert_eq!(
+            fits.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+            vec!["strata-b550,qwen4-35b-a3b-strata", "zai,glm-5.4"]
+        );
+
+        // One token over the ceiling drops the tier before dispatch.
+        let (oversized, _) =
+            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 12_289);
+        assert_eq!(
+            oversized
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4"]
+        );
+
+        // An explicit pin does not bypass the gate: the oversized prompt moves
+        // to the larger-context tier instead of the 16K server.
+        let pinned = ResolvedModel {
+            client_model: "strata-b550,qwen4-35b-a3b-strata".to_string(),
+            requested_model: "strata-b550,qwen4-35b-a3b-strata".to_string(),
+            strict: None,
+        };
+        let (pinned_order, pinned_len) =
+            candidate_order(&config, &ewma, &quota, &tiers, &pinned, 12_289);
+        assert_eq!(pinned_len, 0);
+        assert_eq!(
+            pinned_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4"]
+        );
+    }
+
+    #[test]
     fn gating_never_leaves_non_empty_chain_empty() {
         let config = load_test_config(json!({
             "default": "minimax,MiniMax-M4",

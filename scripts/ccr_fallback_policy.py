@@ -87,6 +87,13 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # 2026-12-04 user direction: the resident Qwen4-35B-A3B MXFP4 MLX server
     # replaces the 27B as the final tier. The 27B provider stays registered
     # below so an explicit pin still resolves.
+    # 2026-12-06 user direction: the Qwen4-35B Strata path is a shared
+    # fallback ahead of the resident local35 MLX, gated to a 12288-token
+    # prompt ceiling because its server advertises a hard 16384-token context.
+    # It is the tool-orchestration seat, not the knowledge frontier, and it is
+    # not a consumer primary: the task-worker prompt shape measures ~29.7K
+    # tokens, which no 16K server can hold.
+    "strata-b550,qwen4-35b-a3b-strata",
     "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
 )
 MACHINE_CONSUMERS: dict[str, str] = {
@@ -141,10 +148,38 @@ _M4_MAIN_TIER_GATE: dict[str, Any] = {
     "bypassOnStrict": True,
     "promoteToFront": True,
 }
+# The Strata Qwen4-35B server on B550 advertises a hard 16384-token context
+# and never truncates: an oversized prompt is rejected with HTTP 400. The
+# provider transformer pins max_tokens at 4096, so a 12288-token prompt
+# ceiling leaves exactly 4096 tokens of room for the answer inside the
+# advertised context. The router consults this gate before dispatch, so an
+# oversized request never spends a 400 on the Strata tier and moves to a
+# larger-context tier instead. The bypass flags stay off on purpose: an
+# explicit provider,model pin and a strict request must not push a
+# known-oversized prompt into a 16K server, and a gated-out chain still
+# fails open when no other tier remains.
+_STRATA_QWEN4_35B_ROUTE = "strata-b550,qwen4-35b-a3b-strata"
+_STRATA_QWEN4_35B_TIER_GATE: dict[str, Any] = {
+    "maxPromptTokens": 12288,
+    "bypassOnDirect": False,
+    "bypassOnStrict": False,
+}
 MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
-    name: {"minimax,MiniMax-M4": dict(_M4_MAIN_TIER_GATE)}
+    name: {
+        "minimax,MiniMax-M4": dict(_M4_MAIN_TIER_GATE),
+        _STRATA_QWEN4_35B_ROUTE: dict(_STRATA_QWEN4_35B_TIER_GATE),
+    }
     for name in ("config.json", "config-auth.json")
 }
+# Every consumer's tier list contains the whole shared chain, so every
+# consumer can reach the Strata route and every consumer needs the context
+# gate. The MiniMax M4 quota gate stays main/auth only.
+MACHINE_CONSUMER_TIER_GATES.update(
+    {
+        name: {_STRATA_QWEN4_35B_ROUTE: dict(_STRATA_QWEN4_35B_TIER_GATE)}
+        for name in ("glm-workers.json", "ocr-reviewers.json")
+    }
+)
 # Direct-only seats are configured in consumer JSON but never inserted into
 # Router.tiers. CCR serves an explicit provider,model pin as a one-tier request
 # while normal failures continue through the shared chain.
@@ -374,7 +409,7 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
         "api_base_url": "http://127.0.0.1:18081/v1",
         "api_key": "${CCR_STRATA_B550_API_KEY}",
         "protocol": "openai",
-        "models": ["qwen3.8-flash-next-coder"],
+        "models": ["qwen4-35b-a3b-strata"],
         "maxInflight": 1,
         "force_reasoning_effort": "none",
         "transformer": {
@@ -470,7 +505,7 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # 2026-12-04: register a second named Z.AI key option ("zai-alt",
     # ${CCR_ZAI_ALT_API_KEY}) and route it behind the primary coding-plan
     # key as a lower-priority fallback seat for the same GLM models.
-    "efe602e1f49c97faac7762359487a16c2913eec97bbb6001ce66fe37c4e0ab5f"
+    "38c4b9e00a3db549a8fb671dfce85262e946e6e08a481b78bf5b37feab34faae"
 )
 
 
