@@ -125,13 +125,11 @@ SLUG_CAPABILITY_OVERRIDES: dict[str, dict[str, Any]] = {
 
 RETIRED_SLUGS = frozenset(
     {
-        # 2026-11-23: GLM-5.4 supersedes GLM-5.3 and GLM-5.3 Flash as the
-        # Z.AI coding-plan model and the Z.AI vision head, so their slugs are
-        # no longer advertised routes.
+        # 2026-11-23: GLM-5.4 supersedes GLM-5.3 and GLM-5.3 FlashX; GLM-5.3 Flash
+        # was restored to the shared fallback policy on 2026-12-04, so only the
+        # genuinely retired slugs remain here.
         "glm-5.3",
         "zai,glm-5.3",
-        "glm-5.3-flash",
-        "zai,glm-5.3-flash",
         "glm-5.3-flashx",
         "zai,glm-5.3-flashx",
         "MiniMax-M3.1-Flash-Preview",
