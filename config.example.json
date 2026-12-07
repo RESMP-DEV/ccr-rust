@@ -1,0 +1,194 @@
+{
+    "PORT": 3456,
+    "HOST": "127.0.0.1",
+    "AUTH_PORT": 3459,
+    "AUTH_HOST": "127.0.0.1",
+    "API_TIMEOUT_MS": 600000,
+    "CLIENT_API_KEY": "${CCR_CLIENT_API_KEY}",
+    "Persistence": {
+        "_comment": "Optional metrics/dashboard persistence. Set mode=redis to survive server restarts.",
+        "mode": "none",
+        "redis_url": "redis://127.0.0.1:6379/0",
+        "redis_prefix": "ccr-rust:persistence:v1"
+    },
+    "Providers": [
+        {
+            "name": "deepseek",
+            "api_base_url": "https://api.deepseek.com",
+            "api_key": "${DEEPSEEK_API_KEY}",
+            "models": [
+                "deepseek-reasoner",
+                "deepseek-chat"
+            ]
+        },
+        {
+            "name": "minimax",
+            "api_base_url": "https://api.minimax.io/v1",
+            "api_key": "${MINIMAX_API_KEY}",
+            "models": [
+                "MiniMax-M2.7"
+            ],
+            "transformer": {
+                "use": [
+                    "minimax"
+                ]
+            }
+        },
+        {
+            "name": "minimax-anthropic",
+            "api_base_url": "https://api.minimax.io/anthropic/v1",
+            "api_key": "${MINIMAX_API_KEY}",
+            "protocol": "anthropic",
+            "auth_header": "authorization",
+            "models": [
+                "MiniMax-M3.1-Flash",
+                "MiniMax-M3"
+            ]
+        },
+        {
+            "name": "openrouter",
+            "api_base_url": "https://openrouter.ai/api/v1",
+            "api_key": "${OPENROUTER_API_KEY}",
+            "models": [
+                "inclusionai/ling-2.6-flash:free",
+                "nvidia/nemotron-3-super-120b-a12b:free",
+                "minimax/minimax-m2.5:free",
+                "tencent/hy3-preview:free",
+                "xiaomi/mimo-v2.5-pro",
+                "qwen/qwen3.6-flash",
+                "qwen/qwen3.6-max-preview",
+                "qwen/qwen3.6-plus",
+                "qwen/qwen3.6-35b-a3b"
+            ],
+            "transformer": {
+                "use": [
+                    "anthropic",
+                    "openrouter"
+                ]
+            }
+        },
+        {
+            "name": "qwen",
+            "_comment": "Qwen Token Plan. An sk-sp- key must use the Anthropic-compatible token-plan endpoint, including /v1.",
+            "api_base_url": "https://token-plan.maas.qwencloudapi.com/apps/anthropic/v1",
+            "api_key": "${CCR_QWEN_API_KEY}",
+            "protocol": "anthropic",
+            "models": [
+                "qwen3.8-flash",
+                "qwen3.8-max",
+                "qwen3.7-max",
+                "qwen3.7-plus",
+                "qwen3.6-flash",
+                "deepseek-v4.1-flash-1017",
+                "deepseek-v4.1-flash",
+                "deepseek-v4-pro",
+                "glm-5.3",
+                "glm-5.2",
+                "auto"
+            ],
+            "transformer": {
+                "use": [
+                    [
+                        "maxtoken",
+                        {
+                            "max_tokens": 32768,
+                            "only_if_missing": true
+                        }
+                    ]
+                ]
+            },
+            "tier_name": "ccr-qwen"
+        }
+    ],
+    "Router": {
+        "default": "deepseek,deepseek-reasoner",
+        "background": "deepseek,deepseek-chat",
+        "tiers": [
+            "deepseek,deepseek-reasoner",
+            "qwen,qwen3.8-flash",
+            "minimax,MiniMax-M2.7",
+            "openrouter,inclusionai/ling-2.6-flash:free"
+        ],
+        "_comment_strictTierOrder": "true = tiers are a strict preference chain: tier 0 serves unless it fails, then tier 1, and so on; EWMA reordering, cold-start shuffling, and GP reranking never change the order. Cannot be combined with topK (rejected at config load). false (default) = tiers are latency-load-balanced (EWMA-weighted, shuffled while unmeasured), which can send traffic to later tiers while earlier ones are healthy.",
+        "strictTierOrder": false,
+        "retrySweeps": {
+            "_comment": "Hold exhausted requests open and re-cascade the tier list instead of surfacing 429/503 to the harness. enabled=false preserves fail-fast behavior.",
+            "enabled": false,
+            "maxSweeps": 0,
+            "sweepCooldownMs": 2000,
+            "maxHoldMs": 60000
+        },
+        "retryBudgetPercent": 20,
+        "stickySessions": {
+            "_comment": "Keep a conversation on the provider family that last served it, so failover does not switch protocol families mid-conversation. The pinned prefix (direct routing, web search) never moves.",
+            "enabled": false,
+            "ttlMs": 3600000
+        },
+        "hedging": {
+            "_comment": "Launch the next eligible tier after this threshold and return the first usable result. Hedges consume retry budget and admission permits.",
+            "enabled": false,
+            "ttftThresholdMs": 10000
+        },
+        "quotaSources": {
+            "_comment": "External quota polls used by tierGates. kind=minimax_remains_percent reads the MiniMax token-plan remaining percentages; apiKey may reference an environment variable.",
+            "minimax_plan": {
+                "kind": "minimax_remains_percent",
+                "url": "https://platform.minimax.io/backend/account/token_plan/remains_percent",
+                "apiKey": "${CCR_MINIMAX_API_KEY}",
+                "pollIntervalMs": 60000,
+                "staleAfterMs": 300000,
+                "requestTimeoutMs": 5000
+            }
+        },
+        "tierGates": {
+            "_comment": "Gate a tier on prompt size and quota headroom. promoteToFront moves a surviving gated tier ahead of the configured order for friendly-alias requests; explicit provider,model pins and strict: requests stay pinned. bypassOnDirect and bypassOnStrict skip the gate for those requests.",
+            "minimax,MiniMax-M4": {
+                "maxPromptTokens": 100000,
+                "quotaSource": "minimax_plan",
+                "minIntervalRemainingPct": 50.0,
+                "minWeeklyRemainingPct": 20.0,
+                "bypassOnDirect": true,
+                "bypassOnStrict": true,
+                "promoteToFront": true
+            }
+        }
+    },
+    "Presets": {
+        "coding": {
+            "route": "deepseek,deepseek-chat",
+            "temperature": 0.7
+        },
+        "reasoning": {
+            "route": "deepseek,deepseek-reasoner"
+        },
+        "documentation": {
+            "route": "deepseek,deepseek-chat"
+        }
+    },
+    "Frontend": {
+        "_comment": "Configuration for frontend-specific behaviors",
+        "codex": {
+            "_comment": "Settings for the Codex/OpenAI compatible endpoint",
+            "modelMappings": {
+                "_comment": "Maps model names requested by the client to specific provider models. 'default' is used if no mapping matches.",
+                "default": "o3-mini",
+                "o3-mini": "o3-mini",
+                "gpt-4o": "gpt-4o",
+                "o1": "o1"
+            }
+        },
+        "claudeCode": {
+            "_comment": "Settings for Claude Code specific features (optional)",
+            "cachePreferences": {
+                "_comment": "Controls server-side caching for system prompts to reduce latency.",
+                "promptCaching": true,
+                "maxCacheAgeHours": 24
+            }
+        }
+    },
+    "Plugins": {
+        "_comment": "Runtime-loadable transformer plugins. dir is scanned for executable drop-in files (plugin name = file stem); plugins holds named declarations that override drop-ins. Built-in transformer names always win. See docs/plugins.md and examples/plugins/.",
+        "dir": "~/.claude-code-router/plugins",
+        "plugins": {}
+    }
+}
