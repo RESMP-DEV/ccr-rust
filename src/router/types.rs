@@ -324,6 +324,70 @@ pub struct OpenAIStreamToolFunction {
     pub arguments: Option<String>,
 }
 
+/// Resolves OpenAI streaming `delta.tool_calls` entries to unique logical tool
+/// slots even when an upstream omits `index` (defaulting to `0`) or reuses the
+/// same `index` across distinct `id`s (such as Gemini OpenAI-compat SSE).
+#[derive(Debug, Default)]
+pub(in crate::router) struct OpenAiToolSlotTracker {
+    active_slot_by_raw_index: std::collections::BTreeMap<usize, usize>,
+    slot_ids: std::collections::BTreeMap<usize, String>,
+    slot_by_id: std::collections::BTreeMap<String, usize>,
+    used_slots: std::collections::BTreeSet<usize>,
+    next_slot: usize,
+}
+
+impl OpenAiToolSlotTracker {
+    pub(in crate::router) fn resolve(&mut self, raw_index: usize, id: Option<&str>) -> usize {
+        if let Some(new_id) = id.filter(|value| !value.is_empty()) {
+            if let Some(&existing_slot) = self.slot_by_id.get(new_id) {
+                self.active_slot_by_raw_index
+                    .insert(raw_index, existing_slot);
+                return existing_slot;
+            }
+            if let Some(&current_slot) = self.active_slot_by_raw_index.get(&raw_index) {
+                if self.slot_ids.contains_key(&current_slot) {
+                    let new_slot = self.alloc_slot(None);
+                    self.bind_slot(raw_index, new_slot, Some(new_id));
+                    return new_slot;
+                }
+                self.slot_ids.insert(current_slot, new_id.to_string());
+                self.slot_by_id.insert(new_id.to_string(), current_slot);
+                return current_slot;
+            }
+            let slot = self.alloc_slot(Some(raw_index));
+            self.bind_slot(raw_index, slot, Some(new_id));
+            return slot;
+        }
+        if let Some(&current_slot) = self.active_slot_by_raw_index.get(&raw_index) {
+            return current_slot;
+        }
+        let slot = self.alloc_slot(Some(raw_index));
+        self.bind_slot(raw_index, slot, None);
+        slot
+    }
+
+    fn bind_slot(&mut self, raw_index: usize, slot: usize, id: Option<&str>) {
+        self.active_slot_by_raw_index.insert(raw_index, slot);
+        if let Some(id) = id {
+            self.slot_ids.insert(slot, id.to_string());
+            self.slot_by_id.insert(id.to_string(), slot);
+        }
+    }
+
+    fn alloc_slot(&mut self, preferred: Option<usize>) -> usize {
+        if let Some(idx) = preferred.filter(|idx| self.used_slots.insert(*idx)) {
+            self.next_slot = self.next_slot.max(idx + 1);
+            return idx;
+        }
+        while !self.used_slots.insert(self.next_slot) {
+            self.next_slot += 1;
+        }
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        slot
+    }
+}
+
 // ============================================================================
 // Anthropic Response Types (Output)
 // ============================================================================

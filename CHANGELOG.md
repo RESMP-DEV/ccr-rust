@@ -13,6 +13,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added a true per-request cascade deadline (`Router.requestDeadlineMs`,
+  `src/config/types.rs`) on 2026-12-07. Per-tier `streamFirstEventTimeoutMs`
+  budgets only bounded each attempt, so a fully hung nine-tier cascade summed
+  past the review profile (600 + 600 + 5 * 120 = 1800 s) with no total cap,
+  since `retrySweeps.maxHoldMs` exempts the first cascade. The new deadline is
+  validated to clear the largest per-tier first-event budget, clamps every
+  attempt's budget to the remaining time (streaming first-event and a
+  per-request reqwest timeout for non-streaming), clamps the re-sweep cooldown,
+  and stops the cascade between tiers. `scripts/ccr_fallback_policy.py` now
+  writes `requestDeadlineMs = 1800000` (the review profile budget).
+  Integration coverage is in `tests/test_retry_sweeps.rs`
+  (`request_deadline_bounds_a_hung_first_cascade`,
+  `request_deadline_allows_a_fast_healthy_response`). Deployment requires a
+  rebuilt binary, a policy sync, then an idle-gated listener restart.
+
+- Fixed Codex `/v1/responses` fallback onto Gemini (`gemini-4-hydrogen`)
+  parallel tool-call SSE and trailing assistant-turn rejections:
+  - Added `OpenAiToolSlotTracker` (`src/router/types.rs`) and wired it through
+    `translate_stream_chunk_to_anthropic`, `stream_response_translated`, and
+    `ResponsesStreamConverter` so indexless or colliding `delta.tool_calls`
+    with distinct `id`s stay in separate slots instead of concatenating JSON
+    arguments (`trailing characters at line 1 column N`).
+  - Validated accumulated `tool.arguments` in `ResponsesStreamConverter::finish()`
+    before emitting `response.output_item.done` so a failed tool stream never
+    commits a preceding assistant message into Codex history.
+  - Guarded `normalize_gemini_openai_request` (`src/router/dispatch/provider_overrides.rs`)
+    to strip empty no-op trailing assistant turns and append a continuation
+    user turn when a Gemini request still ends on a non-tool-call assistant turn
+    (`"Requests ending with a model turn are not supported."`).
+- Removed the launcher-level Qoder primary lane. `ccr-worker` now runs every
+  worker on the governed MiniMax-first CCR chain, with no separate primary.
+  The lane code (`qoder_lane.py`, `qoder_write.py`) and its tests were
+  removed from `ccr-worker-launcher`; the launcher keeps `--no-qoder-primary`
+  as an accepted no-op so existing callers keep working, and `--owned-path`
+  validation moved into `worker.py` as a receipt contract rather than an
+  isolated-worktree write lane. The `qoder_primary_requested`,
+  `qoder_bypass_reason`, and `qoder_attempt_outcome` receipt fields, the
+  `Qoder:` human-rendering line, and the `qoder_lane` usage counters were
+  removed from the inspector and from `ccr-worker-usage`. The archive of the
+  removed lane lives on B550 at
+  `/home/kearm/backups/qoder-lane-20261207T072647Z/`.
 - Promoted `minimax,MiniMax-M4` to the front of the main and auth candidate
   order for friendly-alias requests (`promoteToFront: true`) with a 100K prompt
   ceiling, keeping the 50% 5h / 20% weekly MiniMax reserve floors so the

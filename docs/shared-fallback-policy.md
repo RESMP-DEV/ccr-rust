@@ -170,49 +170,44 @@ it. There is no hard stop, no scheduled removal, and no change to the routes,
 the policy integrity pin, or any provider definition; the checkpoint records a
 review date only.
 
-The scoped-worker
-primary had moved to MiniMax on 2026-10-21 by user authorization: the Z.AI GLM
-plan kept exhausting its monthly utilization window, so GLM Flash moved
-behind MiniMax instead of burning that window first on every scoped-worker
-dispatch. Since 2026-10-24, the installed worker launcher adds a Qoder lane
-before this HTTP chain for fresh offline briefs and offline read-only resumes.
-Qoder requests `DeepSeek-Flash` (`dfmodel`, DeepSeek V4.1 Flash) at maximum reasoning.
-Read-only briefs expose only Read/Glob/Grep;
-`--write-workspace` briefs with declared
-`--owned-path` entries run in an isolated git worktree with Read/Glob/Grep/
-Write/Edit, no Bash or network, and only the declared paths are applied back.
-This lane is owned by `ccr-worker-launcher`; it deliberately has no
-`Router.tiers` entry, provider definition, credential placeholder, catalog
-slug, or listener restart. A clean Qoder result bypasses CCR, while all other
-eligible paths use the governed MiniMax-first chain above. Both GLM tiers were
-cordoned 2026-10-18 after the Z.AI monthly tool quota reported 4000/4000
-used, then restored the same day by user direction once that premise was
-disproved: Z.AI meters usage without distinguishing model sessions from tool
-use, the router kept completing GLM calls (by the thousand) after the probe
-read zero, as did the ZCode app on the same plan, and the observed completion
-limits are the rolling 5-hour prompt window and concurrency caps, so the
-cordon's guaranteed-refusal rationale did not apply. The Qwen Token Plan lane
-was removed from the chain, and from the main/auth `qwen,qwen3.8-max` seat,
-on 2026-10-19: its monthly utilization window was exhausted, so every dispatch
-paid one guaranteed refusal before reaching a tier that could still serve. An
-exhausted window is not something routing can optimize around; the lane is
-skipped until it recovers. Qwen and native GMI stay registered but unrouted,
-as do the superseded GLM-5.3 and former FlashX heads, so a dated re-approval
-restores them without rewiring credentials; GLM-5.3-Flash left that group on
-2026-12-04 when it became a real route. DeepSeek
-returned to the chain on 2026-10-21 after its
-balance was topped up and a live request passed. The B550 Strata service is
-single-flight with a 16384-token context; it left the automatic chain on
-2026-12-04 (registered but unrouted), and local35, the resident 35B-A3B server, is
-the final free tier. MiniMax
-resolves M3-family and legacy preview requests through a dispatch-level guard:
-`MiniMax-M3.1-Flash` is sent only when the provider lists that id in `models`,
-otherwise the provider's first configured model is sent, and a provider with
-no models keeps the requested name. `MiniMax-M4` requests keep the
-`MiniMax-M4` ID. On the governed `minimax` provider the provider-level
-`modelMap` rewrites an explicit `MiniMax-M3.1-Flash` request onto
-`MiniMax-M4`, and the guard resolves every other M3-family name to that same
-first configured model, so the removed model is not served on the wire.
+The scoped-worker primary had moved to MiniMax on 2026-10-21 by user
+authorization: the Z.AI GLM plan kept exhausting its monthly utilization
+window, so GLM Flash moved behind MiniMax instead of burning that window first
+on every scoped-worker dispatch. The launcher-level Qoder lane that preceded
+this HTTP chain for fresh offline briefs and offline read-only resumes was
+removed on 2026-12-07. It requested `DeepSeek-Flash` (`dfmodel`, DeepSeek V4.1
+Flash) at maximum reasoning, exposed only Read/Glob/Grep to read-only briefs,
+and ran `--write-workspace` briefs with declared `--owned-path` entries in an
+isolated git worktree. It was owned by `ccr-worker-launcher` and deliberately
+had no `Router.tiers` entry, provider definition, credential placeholder,
+catalog slug, or listener restart. Every worker now uses the governed
+MiniMax-first chain above. Both GLM tiers were cordoned 2026-10-18 after the
+Z.AI monthly tool quota reported 4000/4000 used, then restored the same day by
+user direction once that premise was disproved: Z.AI meters usage without
+distinguishing model sessions from tool use, the router kept completing GLM
+calls (by the thousand) after the probe read zero, as did the ZCode app on the
+same plan, and the observed completion limits are the rolling 5-hour prompt
+window and concurrency caps, so the cordon's guaranteed-refusal rationale did
+not apply. The Qwen Token Plan lane was removed from the chain, and from the
+main/auth `qwen,qwen3.8-max` seat, on 2026-10-19: its monthly utilization
+window was exhausted, so every dispatch paid one guaranteed refusal before
+reaching a tier that could still serve. An exhausted window is not something
+routing can optimize around; the lane is skipped until it recovers. Qwen and
+native GMI stay registered but unrouted, as do the superseded GLM-5.3 and
+former FlashX heads, so a dated re-approval restores them without rewiring
+credentials; GLM-5.3-Flash left that group on 2026-12-04 when it became a real
+route. DeepSeek returned to the chain on 2026-10-21 after its balance was
+topped up and a live request passed. The B550 Strata service is single-flight
+with a 16384-token context; it left the automatic chain on 2026-12-04
+(registered but unrouted), and local35, the resident 35B-A3B server, is the
+final free tier. MiniMax resolves M3-family and legacy preview requests through
+a dispatch-level guard: `MiniMax-M3.1-Flash` is sent only when the provider
+lists that id in `models`, otherwise the provider's first configured model is
+sent, and a provider with no models keeps the requested name. `MiniMax-M4`
+requests keep the `MiniMax-M4` ID. On the governed `minimax` provider the
+provider-level `modelMap` rewrites an explicit `MiniMax-M3.1-Flash` request
+onto `MiniMax-M4`, and the guard resolves every other M3-family name to that
+same first configured model, so the removed model is not served on the wire.
 Tetra stays registered but unrouted as of 2026-11-23 until live host
 authorization, `com.kearm.tetra-vllm-tunnel`, its credential reference, and
 endpoint health are restored together. Its prepared endpoint is loopback-only
@@ -225,29 +220,28 @@ tunnel. Tetra is not a normal local tier because Elliot may reclaim or stop the
 guest service at any time; CCR never manages the remote engine.
 
 A mixed task splits along the lane boundary instead of becoming one broad
-network-authorized or broad-write worker. The split is internal launch
-context: it belongs in the briefs and the project receipt, never in the
-conversation, and no decomposition ledger or policy markup is emitted as an
-artifact. The parent or a separately authorized network worker fetches the primary
-evidence first; an offline Qoder worker then digests, compares, or
-synthesizes it, or generates a scoped patch; a `--write-workspace` brief
-names the exact task-owned paths through `--owned-path`; and the parent runs
-the acceptance command and inspects the diff only as the final accept/reject
-step. Qoder never writes production configuration, model routing,
-credentials, git remotes, or live services, and a clean Qoder result is
-evidence for parent acceptance, never acceptance itself.
+network-authorized or broad-write worker. The split is internal launch context:
+it belongs in the briefs and the project receipt, never in the conversation,
+and no decomposition ledger or policy markup is emitted as an artifact. The
+parent or a separately authorized network worker fetches the primary evidence
+first; an offline read-only worker then digests, compares, or synthesizes it,
+or generates a scoped patch; a `--write-workspace` brief names the exact
+task-owned paths through `--owned-path`; and the parent runs the acceptance
+command and inspects the diff only as the final accept/reject step. A worker
+never writes production configuration, model routing, credentials, git remotes,
+or live services, and a worker result is evidence for parent acceptance, never
+acceptance itself.
 
 Delegation is not optional for discovery. Path, symbol, and entry-point
 discovery is a bounded discovery worker brief, not parent exploration, and
 source audit, patch authoring, test running, log and evidence collection, and
 drafting findings are worker work. Every actionable user turn starts a fresh
-split before progress-making tools. Qoder ineligibility changes the selected
-worker lane, never the
-decision to delegate: command-requiring verify or repair briefs pass
-`--no-qoder-primary` and run on the MiniMax-first chain, while offline source
-audits and scoped patch generation use Qoder first. `create_thread` and
-native Codex child tasks are never a delegation mechanism; `Workers:` means a
-`codex-ccr-worker` run or the named judgment tier.
+split before progress-making tools. Provider failure changes the selected
+worker tier, never the decision to delegate: a command-requiring verify or
+repair brief runs on the MiniMax-first chain, and offline source audits and
+scoped patch generation use that chain. `create_thread` and native Codex child
+tasks are never a delegation mechanism; `Workers:` means a `codex-ccr-worker`
+run or the named judgment tier.
 
 Before changing or restarting a shared provider route, run:
 
@@ -293,29 +287,26 @@ instead of maintaining their own allowed-model list. A requested model in a
 worker receipt is not proof of the upstream used; inspect actual router logs or
 per-tier counters.
 
-Mixed tasks keep the launcher-level Qoder lane usable. Qoder requests
-`DeepSeek-Flash` for DeepSeek V4.1 Flash (internal key `dfmodel`) with maximum
-reasoning and runs with no Bash or network. When a task needs live web or
-account access, the parent or a separately authorized network worker fetches
-the primary evidence, then an offline Qoder worker performs source digestion,
-comparison, or synthesis. For implementation work, a discovery worker maps the
-exact files, then Qoder generates a scoped patch with declared owned paths;
-the parent replays only the named acceptance command. Do not turn a whole
-mixed task into one network-authorized or broad-write worker merely because
-one component needs that privilege.
+Mixed tasks keep the governed MiniMax-first chain usable. When a task needs
+live web or account access, the parent or a separately authorized network
+worker fetches the primary evidence, then an offline read-only worker performs
+source digestion, comparison, or synthesis. For implementation work, a
+discovery worker maps the exact files, then a write worker generates a scoped
+patch with declared owned paths; the parent replays only the named acceptance
+command. Do not turn a whole mixed task into one network-authorized or
+broad-write worker merely because one component needs that privilege.
 
 Delegation is not optional for discovery. Path, symbol, and entry-point
 discovery is a bounded discovery worker brief, and source audit, patch
 authoring, test running, log/evidence collection, and drafting findings are
 worker work. Every actionable user turn starts a fresh
-`Workers:`/`Parent-only:`/`Terminal budget:` ledger. Qoder ineligibility
-changes the selected worker lane, never the decision to delegate:
-command-bearing verify or repair briefs pass `--no-qoder-primary`, while
-offline audits and scoped patch generation use Qoder first. `create_thread`
-and native Codex child tasks are never a delegation mechanism; `Workers:`
-means `codex-ccr-worker` or the named judgment tier. This changes no provider
-policy: the Qoder lane is a launcher-level choice and never enters
-`Router.tiers` or the shared fallback chain.
+`Workers:`/`Parent-only:`/`Terminal budget:` ledger. Provider failure changes
+the selected worker tier, never the decision to delegate: command-bearing
+verify or repair briefs run on the MiniMax-first chain, and offline audits and
+scoped patch generation use that chain. `create_thread` and native Codex child
+tasks are never a delegation mechanism; `Workers:` means `codex-ccr-worker` or
+the named judgment tier. This changes no provider policy: provider selection is
+governed solely by `Router.tiers` or the shared fallback chain.
 
 The module is validated against `MACHINE_SHARED_PROVIDERS` on every load, so an
 installed copy of `ccr_fallback_policy.py` that predates a source change will

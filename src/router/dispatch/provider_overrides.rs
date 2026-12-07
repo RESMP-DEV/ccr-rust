@@ -150,7 +150,7 @@ fn normalize_gemini_openai_request(
     let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
-    for message in messages {
+    for message in &mut *messages {
         let Some(tool_calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) else {
             continue;
         };
@@ -203,6 +203,49 @@ fn normalize_gemini_openai_request(
                 }
             }
         }
+    }
+
+    // Gemini OpenAI-compat rejects conversations ending in a model/assistant turn
+    // ("Requests ending with a model turn are not supported.").
+    while messages.len() >= 2
+        && messages.last().is_some_and(is_empty_assistant_message)
+        && messages[messages.len() - 2]
+            .get("role")
+            .and_then(Value::as_str)
+            != Some("system")
+    {
+        messages.pop();
+    }
+    if messages.last().is_some_and(|message| {
+        message.get("role").and_then(Value::as_str) == Some("assistant")
+            && !message
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+    }) {
+        messages.push(json!({
+            "role": "user",
+            "content": "Continue."
+        }));
+    }
+}
+
+fn is_empty_assistant_message(message: &Value) -> bool {
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return false;
+    }
+    if message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty())
+    {
+        return false;
+    }
+    match message.get("content") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(_) => false,
     }
 }
 

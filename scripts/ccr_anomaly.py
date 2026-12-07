@@ -539,7 +539,6 @@ def launch_triage(brief_file: Path, cwd: Path, profile: str, yes: bool) -> dict:
         "--cwd",
         str(cwd),
         "--read-only",
-        "--no-qoder-primary",
         "--timeout-profile",
         profile,
         "--output",

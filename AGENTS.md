@@ -176,24 +176,21 @@ wait; it may not silently take over a delegated piece. At synthesis, cite
 each worker run beside the parent's independent verification and record the
 consolidated result in the project receipt.
 
-Delegation starts with the launcher-level Qoder lane for eligible fresh read-only
-workers, offline read-only resumes, and narrowly scoped writes. On the
-maintainer's Mac, the lane is Qoder CLI `DeepSeek-Flash`
-(`dfmodel`, DeepSeek V4.1 Flash) with maximum reasoning. Read-only briefs
-expose only Read/Glob/Grep. Briefs launched with `--write-workspace` and one
-or more `--owned-path` declarations run in an isolated git worktree with
-Read/Glob/Grep/Write/Edit, no Bash or network, and only the declared paths
-are applied back; out-of-scope changes are rejected and the worker falls back
-to the MiniMax-first CCR chain. A clean Qoder result bypasses the Responses
-listener; network, write-workspace without `--owned-path`, disabled, and
-unclean tasks use that chain directly as a worker brief, never parent
-execution. Qoder ineligibility changes the selected worker lane, never the
-decision to delegate: command-requiring verify or repair briefs pass
-`--no-qoder-primary` and run on the MiniMax-first chain, while offline source
-audits and scoped patch generation use Qoder first. Qoder has no synthetic
-attempt-count budget; local concurrency, task deadlines, explicit opt-out,
-and real provider errors govern execution. Qoder never enters `Router.tiers`
-or the shared fallback policy.
+Delegation runs every worker on the governed MiniMax-first CCR chain; there is
+no separate launcher-level primary. A read-only brief runs the Codex engine
+under the `:read-only` permission profile: no filesystem writes, and no network
+unless the parent and the invocation both authorize `--allow-network`. A brief
+launched with `--write-workspace` and one or more `--owned-path` declarations
+names the exact files a scoped write may touch; the declaration is validated
+against `--cwd`, recorded in the receipt, and reported back as
+`owned_changed_paths` for parent verification, so it is a receipt contract and
+not a sandbox, and the parent runs the acceptance command and inspects the
+diff. The chain has no synthetic attempt-count budget; local concurrency, task
+deadlines, explicit opt-out, and real provider errors govern execution.
+Provider failure changes the selected worker tier, never the decision to
+delegate, and a delegated piece stays a worker brief, never parent execution.
+Provider selection is governed solely by `Router.tiers`; no agent CLI is a
+routing tier.
 
 ### Judgment-tier sub-agents
 
@@ -268,22 +265,20 @@ service activation, and mechanism changes. When synthesizing, cite the worker
 run ID and state the parent verification beside it; never restate a worker
 verdict as the parent's finding.
 
-### Worker inspection commands
-Use `ccr-rust workers list --limit 5` and `ccr-rust workers show RUN --json`
-to inspect native `codex-ccr-worker` artifacts without loading full JSONL
-transcripts, then summarize adoption with `ccr-worker-usage --days 7`
-(source: `scripts/ccr_worker_usage.py`). Its Qoder breakdown distinguishes
-served, fell-back, bypassed, and eligible-not-attempted receipts;
-`--parent-sessions` audits local rollout metadata for launcher delegation
-versus native `create_thread` child delegation without printing prompt text.
-Keep the launcher's verbose
-stdout/stderr redirected to private files. Select an exact run ID or receipt
-path; `latest` can change when other workers start. For progress, use
-`workers events RUN --after CURSOR --limit 10 --json` and retain
-`next_cursor`. Fetch individual evidence with `workers detail RUN
-EVENT_CURSOR --max-chars 2000`. Completion and final reports are claims, not
-verified success; inspect failed commands and verify the resulting diff and
-tests. See `docs/worker-inspection.md` for limits and exit semantics.
+### Worker inspection commands Use `ccr-rust workers list --limit 5` and
+`ccr-rust workers show RUN --json` to inspect native `codex-ccr-worker`
+artifacts without loading full JSONL transcripts, then summarize adoption with
+`ccr-worker-usage --days 7` (source: `scripts/ccr_worker_usage.py`). It reports
+per-run outcomes, timeout profiles, requested routes, and read-only or network
+permissions; `--parent-sessions` audits local rollout metadata for launcher
+delegation versus native `create_thread` child delegation without printing
+prompt text. Keep the launcher's verbose stdout/stderr redirected to private
+files. Select an exact run ID or receipt path; `latest` can change when other
+workers start. For progress, use `workers events RUN --after CURSOR --limit 10
+--json` and retain `next_cursor`. Fetch individual evidence with `workers
+detail RUN EVENT_CURSOR --max-chars 2000`. Completion and final reports are
+claims, not verified success; inspect failed commands and verify the resulting
+diff and tests. See `docs/worker-inspection.md` for limits and exit semantics.
 
 ## Validation Expectations
 

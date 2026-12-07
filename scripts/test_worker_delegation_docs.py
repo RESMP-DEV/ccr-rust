@@ -128,37 +128,26 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
             self.paragraph_starting_with("docs/worker-inspection.md", prefix),
         )
 
-    def test_both_guides_define_the_qoder_primary_lane(self) -> None:
-        prefix = "Delegation starts with the launcher-level Qoder lane"
+    def test_both_guides_define_the_single_worker_lane(self) -> None:
+        prefix = "Delegation runs every worker on the governed MiniMax-first CCR chain"
         for relative_path in ("AGENTS.md", "docs/worker-inspection.md"):
             with self.subTest(relative_path=relative_path):
                 guide = self.read(relative_path)
                 self.assertIn(prefix, guide)
-                self.assertIn("Qoder CLI `DeepSeek-Flash`", guide)
-                self.assertIn("`dfmodel`, DeepSeek V4.1 Flash", guide)
-                self.assertIn("maximum reasoning", guide)
-                self.assertIn("no synthetic attempt-count budget", guide)
-                self.assertIn("offline read-only resumes", guide)
-                self.assertIn("Read-only briefs expose only Read/Glob/Grep", guide)
+                self.assertIn("no separate launcher-level primary", guide)
+                self.assertIn("`:read-only` permission profile", guide)
+                self.assertIn("`--allow-network`", guide)
                 self.assertIn("`--owned-path`", guide)
-                self.assertIn("isolated git worktree", guide)
-                self.assertIn("only the declared paths are applied back", guide)
-                self.assertIn("out-of-scope changes are rejected", guide)
-                self.assertIn("bypasses the Responses listener", guide)
-                self.assertIn("MiniMax-first CCR chain", guide)
-                self.assertIn("never enters `Router.tiers`", guide)
+                self.assertIn("`owned_changed_paths`", guide)
+                self.assertIn("receipt contract and not a sandbox", guide)
+                self.assertIn("no synthetic attempt-count budget", guide)
                 self.assertIn("never parent execution", guide)
                 self.assertIn(
-                    "Qoder ineligibility changes the selected worker lane,"
-                    " never the decision to delegate",
+                    "Provider failure changes the selected worker tier, never"
+                    " the decision to delegate",
                     guide,
                 )
-                self.assertIn("command-requiring verify or repair briefs pass", guide)
-                self.assertIn("`--no-qoder-primary`", guide)
-                self.assertIn(
-                    "offline source audits and scoped patch generation use Qoder first",
-                    guide,
-                )
+                self.assertNotIn("Qoder", guide)
         self.assertEqual(
             self.paragraph_starting_with("AGENTS.md", prefix),
             self.paragraph_starting_with("docs/worker-inspection.md", prefix),
@@ -200,7 +189,7 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                 )
 
     def test_private_split_precedes_launcher_details(self) -> None:
-        launcher_prefix = "Delegation starts with the launcher-level Qoder lane"
+        launcher_prefix = "Delegation runs every worker on the governed MiniMax-first CCR chain"
         for relative_path in ("AGENTS.md", "docs/worker-inspection.md"):
             with self.subTest(relative_path=relative_path):
                 text = (ROOT / relative_path).read_text(encoding="utf-8")
@@ -211,19 +200,22 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                     text.index(launcher_prefix),
                 )
 
-    def test_guides_and_policy_name_the_deepseek_qoder_identity(self) -> None:
-        for relative_path in (
-            "AGENTS.md",
-            "docs/worker-inspection.md",
-            "docs/shared-fallback-policy.md",
-        ):
+    def test_policy_records_the_removed_qoder_lane_identity(self) -> None:
+        policy = self.read("docs/shared-fallback-policy.md")
+        self.assertIn("launcher-level Qoder lane", policy)
+        self.assertIn("removed on 2026-12-07", policy)
+        self.assertIn("DeepSeek-Flash", policy)
+        self.assertIn("`dfmodel`", policy)
+        self.assertIn("DeepSeek V4.1 Flash", policy)
+        self.assertNotIn("Qwen4-Max-Preview", policy)
+        self.assertNotIn("qmodel_latest", policy)
+        for relative_path in ("AGENTS.md", "docs/worker-inspection.md"):
             with self.subTest(relative_path=relative_path):
-                text = self.read(relative_path)
-                self.assertIn("DeepSeek-Flash", text)
-                self.assertIn("`dfmodel`", text)
-                self.assertIn("DeepSeek V4.1 Flash", text)
-                self.assertNotIn("Qwen4-Max-Preview", text)
-                self.assertNotIn("qmodel_latest", text)
+                guide = self.read(relative_path)
+                self.assertNotIn("DeepSeek-Flash", guide)
+                self.assertNotIn("`dfmodel`", guide)
+                self.assertNotIn("Qwen4", guide)
+                self.assertNotIn("qmodel", guide)
 
     def test_policy_explains_mixed_task_splitting(self) -> None:
         policy = self.read("docs/shared-fallback-policy.md")
@@ -236,7 +228,7 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
             " the primary evidence",
             policy,
         )
-        self.assertIn("offline Qoder worker", policy)
+        self.assertIn("offline read-only worker", policy)
         self.assertIn("exact task-owned paths", policy)
         self.assertIn(
             "parent runs the acceptance command and inspects the diff", policy
@@ -257,11 +249,11 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
             policy,
         )
         self.assertIn(
-            "Qoder ineligibility changes the selected worker lane, never"
+            "Provider failure changes the selected worker tier, never"
             " the decision to delegate",
             policy,
         )
-        self.assertIn("`--no-qoder-primary`", policy)
+        self.assertNotIn("`--no-qoder-primary`", policy)
         self.assertIn(
             "`create_thread` and native Codex child tasks are never a"
             " delegation mechanism",
@@ -383,18 +375,13 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                     self.paragraph_starting_with("docs/worker-inspection.md", prefix),
                 )
 
-    def test_both_guides_pin_the_current_qoder_lane_identity(self) -> None:
-        prefix = "Delegation starts with the launcher-level Qoder lane"
+    def test_both_guides_pin_the_current_worker_lane_contract(self) -> None:
+        prefix = "Delegation runs every worker on the governed MiniMax-first CCR chain"
         for relative_path in ("AGENTS.md", "docs/worker-inspection.md"):
             with self.subTest(relative_path=relative_path):
                 guide = self.read(relative_path)
-                self.assertIn("`DeepSeek-Flash`", guide)
-                self.assertIn("DeepSeek V4.1 Flash", guide)
-                self.assertIn("`dfmodel`", guide)
-                self.assertIn("maximum reasoning", guide)
-                self.assertIn("no Bash or network", guide)
-                self.assertIn("bypasses the Responses listener", guide)
-                self.assertIn("MiniMax-first chain", guide)
+                self.assertIn("MiniMax-first CCR chain", guide)
+                self.assertIn("`Router.tiers`", guide)
                 self.assertNotIn("Qwen4", guide)
                 self.assertNotIn("qmodel", guide)
         self.assertEqual(
@@ -402,21 +389,21 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
             self.paragraph_starting_with("docs/worker-inspection.md", prefix),
         )
 
-    def test_shared_fallback_guide_splits_mixed_tasks_for_the_qoder_lane(self) -> None:
+    def test_shared_fallback_guide_splits_mixed_tasks_for_the_ccr_chain(self) -> None:
         guide = self.read("docs/shared-fallback-policy.md")
-        self.assertIn("Mixed tasks keep the launcher-level Qoder lane usable", guide)
+        self.assertIn("Mixed tasks keep the governed MiniMax-first chain usable", guide)
         self.assertIn("live web or account access", guide)
         self.assertIn("separately authorized network worker", guide)
-        self.assertIn("offline Qoder worker", guide)
+        self.assertIn("offline read-only worker", guide)
         self.assertIn("discovery worker maps the exact files", guide)
         self.assertIn("replays only the named acceptance command", guide)
         self.assertIn("Delegation is not optional for discovery", guide)
         self.assertIn(
-            "Qoder ineligibility changes the selected worker lane, never the"
+            "Provider failure changes the selected worker tier, never the"
             " decision to delegate",
             guide,
         )
-        self.assertIn("`--no-qoder-primary`", guide)
+        self.assertNotIn("`--no-qoder-primary`", guide)
         self.assertIn(
             "`create_thread` and native Codex child tasks are never a delegation"
             " mechanism",
@@ -424,28 +411,23 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
         )
         self.assertIn("network-authorized or broad-write worker", guide)
         self.assertIn("changes no provider policy", guide)
-        self.assertIn("never enters `Router.tiers` or the shared fallback chain", guide)
-        self.assertIn("`DeepSeek-Flash`", guide)
-        self.assertIn("`dfmodel`", guide)
-        self.assertNotIn("Qwen4", guide)
-        self.assertNotIn("qmodel", guide)
+        self.assertIn(
+            "provider selection is governed solely by `Router.tiers`", guide
+        )
 
-    def test_usage_documentation_and_helper_aggregate_the_qoder_lane(self) -> None:
+    def test_usage_documentation_and_helper_dropped_the_qoder_lane(self) -> None:
         for relative_path in (
             "docs/worker-inspection.md",
             "scripts/ccr_worker_usage.py",
         ):
             with self.subTest(relative_path=relative_path):
                 text = self.read(relative_path)
-                self.assertIn("qoder_primary_attempt", text)
-                self.assertIn("qoder_bypass_reason", text)
-                self.assertIn("not_recorded", text)
-                self.assertIn("served", text)
-                self.assertIn("fell_back", text)
-                self.assertIn("eligible_not_attempted", text)
+                self.assertNotIn("qoder_primary_attempt", text)
+                self.assertNotIn("qoder_bypass_reason", text)
+                self.assertNotIn("qoder_lane", text)
+                self.assertNotIn("eligible_not_attempted", text)
         self.assertIn("--parent-sessions", self.read("docs/worker-inspection.md"))
         self.assertIn("create_thread", self.read("docs/worker-inspection.md"))
-        self.assertIn("qoder_lane", self.read("scripts/ccr_worker_usage.py"))
 
     def test_changelog_records_the_operator_workflow_change(self) -> None:
         changelog = self.read("CHANGELOG.md")
@@ -485,29 +467,22 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
             changelog,
         )
 
-    def test_changelog_and_policy_docs_record_the_qoder_lane(self) -> None:
+    def test_changelog_and_policy_docs_record_the_removed_qoder_lane(self) -> None:
         changelog = self.read("CHANGELOG.md")
-        self.assertIn("launcher-level Qoder primary lane", changelog)
-        self.assertIn("DeepSeek-Flash", changelog)
-        self.assertIn("`dfmodel`", changelog)
-        self.assertIn("offline read-only resumes", changelog)
-        self.assertIn("maximum reasoning", changelog)
-        self.assertIn("no synthetic attempt-count budget", changelog)
-        self.assertIn("MiniMax-first", changelog)
-        self.assertIn("outside shared fallback policy", changelog)
-        self.assertIn("isolated git worktree", changelog)
-        self.assertIn("`--owned-path`", changelog)
+        self.assertIn("Removed the launcher-level Qoder primary lane", changelog)
+        self.assertIn("`qoder_primary_requested`", changelog)
+        self.assertIn("`qoder_lane` usage counters", changelog)
+        self.assertIn("`--no-qoder-primary`", changelog)
+        self.assertIn("/home/kearm/backups/qoder-lane-", changelog)
 
         policy = self.read("docs/shared-fallback-policy.md")
-        self.assertIn("Qoder lane before this HTTP chain", policy)
+        self.assertIn("launcher-level Qoder lane", policy)
+        self.assertIn("removed on 2026-12-07", policy)
         self.assertIn("no `Router.tiers` entry", policy)
         self.assertIn("owned by `ccr-worker-launcher`", policy)
-        self.assertIn("isolated git worktree", policy)
-        self.assertIn("only the declared paths are applied back", policy)
 
         local = self.read("docs/local-operation.md")
-        self.assertIn("launcher-level Qoder lane", local)
-        self.assertIn("every eligible task", local)
+        self.assertIn("governed MiniMax-first CCR chain for every task", local)
         self.assertIn("scoped writes with declared", local)
 
 

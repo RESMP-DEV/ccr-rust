@@ -619,7 +619,6 @@ def launch_triage(
         "--cwd",
         str(HOME),
         "--read-only",
-        "--no-qoder-primary",
         "--timeout-profile",
         "quick",
         "--output",

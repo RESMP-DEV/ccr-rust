@@ -626,3 +626,219 @@ fn thought_signature_cache_public_api_smoke() {
     assert_eq!(cache.get("call_pub").as_deref(), Some("sig-pub"));
     assert_eq!(cache.get("call_bypass"), None);
 }
+
+#[tokio::test]
+async fn parallel_indexless_gemini_sse_tool_calls_complete_cleanly_on_responses() {
+    if skip_if_localhost_bind_unavailable(
+        "parallel_indexless_gemini_sse_tool_calls_complete_cleanly_on_responses",
+    ) {
+        return;
+    }
+    let sse = concat!(
+        "data: {\"id\":\"chatcmpl-gem-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gemini-4-hydrogen\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"extra_content\":{\"google\":{\"thought_signature\":\"sig-p1\"}},\"function\":{\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\",\"name\":\"exec_command\"},\"id\":\"call_gem_1\",\"type\":\"function\"}]},\"index\":0}]}\n\n",
+        "data: {\"id\":\"chatcmpl-gem-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gemini-4-hydrogen\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\",\"name\":\"exec_command\"},\"id\":\"call_gem_2\",\"type\":\"function\"}]},\"index\":0}]}\n\n",
+        "data: {\"id\":\"chatcmpl-gem-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gemini-4-hydrogen\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":\"stop\",\"index\":0}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(GEMINI_CHAT_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let config = load_config(
+        json!([{
+            "name": "gemini",
+            "api_base_url": format!("{}{}", mock_server.uri(), GEMINI_PATH),
+            "api_key": "test-gemini-key",
+            "models": ["gemini-4-hydrogen"]
+        }]),
+        "gemini,gemini-4-hydrogen",
+    );
+    let app = build_app(config);
+    let req_body = json!({
+        "model": "gemini,gemini-4-hydrogen",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run pwd and ls"}]}],
+        "tools": [{"type": "function", "name": "exec_command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}],
+        "stream": true
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&req_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload = String::from_utf8(body.to_vec()).unwrap();
+    let events: Vec<Value> = payload
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str(d).ok())
+        .collect();
+    let calls: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e["type"] == "response.output_item.done" && e["item"]["type"] == "function_call"
+        })
+        .collect();
+    assert_eq!(calls.len(), 2, "expected 2 function calls: {payload}");
+    assert_eq!(calls[0]["item"]["call_id"], "call_gem_1");
+    assert_eq!(calls[0]["item"]["arguments"], "{\"cmd\":\"pwd\"}");
+    assert_eq!(calls[1]["item"]["call_id"], "call_gem_2");
+    assert_eq!(calls[1]["item"]["arguments"], "{\"cmd\":\"ls\"}");
+    assert!(events.iter().any(|e| e["type"] == "response.completed"));
+    assert!(events.iter().all(|e| e["type"] != "response.failed"));
+}
+
+#[tokio::test]
+async fn gemini_normalizer_appends_user_continuation_after_trailing_assistant_turn() {
+    if skip_if_localhost_bind_unavailable(
+        "gemini_normalizer_appends_user_continuation_after_trailing_assistant_turn",
+    ) {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(GEMINI_CHAT_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-cont",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gemini-4-hydrogen",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Resumed cleanly."},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let config = load_config(
+        json!([{
+            "name": "gemini",
+            "api_base_url": format!("{}{}", mock_server.uri(), GEMINI_PATH),
+            "api_key": "test-gemini-key",
+            "models": ["gemini-4-hydrogen"]
+        }]),
+        "gemini,gemini-4-hydrogen",
+    );
+    let app = build_app(config);
+    let req_body = json!({
+        "model": "gemini,gemini-4-hydrogen",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Check status"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking now."}]}
+        ],
+        "stream": false
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&req_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let received = mock_server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let gemini_req: Value = received[0].body_json().unwrap();
+    let messages = gemini_req["messages"].as_array().unwrap();
+    assert_eq!(messages.last().unwrap()["role"], "user");
+    assert_eq!(messages.last().unwrap()["content"], "Continue.");
+}
+
+#[tokio::test]
+async fn repeated_zero_index_parallel_tool_calls_stay_separate_across_responses_pipeline() {
+    if skip_if_localhost_bind_unavailable(
+        "repeated_zero_index_parallel_tool_calls_stay_separate_across_responses_pipeline",
+    ) {
+        return;
+    }
+    let sse = concat!(
+        "data: {\"id\":\"chatcmpl-gem-z\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gemini-4-hydrogen\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\",\"name\":\"exec_command\"},\"id\":\"call_z1\",\"type\":\"function\"}]},\"index\":0}]}\n\n",
+        "data: {\"id\":\"chatcmpl-gem-z\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gemini-4-hydrogen\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\",\"name\":\"exec_command\"},\"id\":\"call_z2\",\"type\":\"function\"}]},\"index\":0}]}\n\n",
+        "data: {\"id\":\"chatcmpl-gem-z\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gemini-4-hydrogen\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":\"tool_calls\",\"index\":0}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(GEMINI_CHAT_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let config = load_config(
+        json!([{
+            "name": "gemini",
+            "api_base_url": format!("{}{}", mock_server.uri(), GEMINI_PATH),
+            "api_key": "test-gemini-key",
+            "models": ["gemini-4-hydrogen"]
+        }]),
+        "gemini,gemini-4-hydrogen",
+    );
+    let app = build_app(config);
+    let req_body = json!({
+        "model": "gemini,gemini-4-hydrogen",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run pwd and ls"}]}],
+        "tools": [{"type": "function", "name": "exec_command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}],
+        "stream": true
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&req_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload = String::from_utf8(body.to_vec()).unwrap();
+    let events: Vec<Value> = payload
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str(d).ok())
+        .collect();
+    let calls: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e["type"] == "response.output_item.done" && e["item"]["type"] == "function_call"
+        })
+        .collect();
+    assert_eq!(calls.len(), 2, "expected 2 function calls: {payload}");
+    assert_eq!(calls[0]["item"]["call_id"], "call_z1");
+    assert_eq!(calls[1]["item"]["call_id"], "call_z2");
+    assert!(events.iter().any(|e| e["type"] == "response.completed"));
+    assert!(events.iter().all(|e| e["type"] != "response.failed"));
+}

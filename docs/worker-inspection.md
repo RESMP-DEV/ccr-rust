@@ -73,24 +73,21 @@ wait; it may not silently take over a delegated piece. At synthesis, cite
 each worker run beside the parent's independent verification and record the
 consolidated result in the project receipt.
 
-Delegation starts with the launcher-level Qoder lane for eligible fresh read-only
-workers, offline read-only resumes, and narrowly scoped writes. On the
-maintainer's Mac, the lane is Qoder CLI `DeepSeek-Flash`
-(`dfmodel`, DeepSeek V4.1 Flash) with maximum reasoning. Read-only briefs
-expose only Read/Glob/Grep. Briefs launched with `--write-workspace` and one
-or more `--owned-path` declarations run in an isolated git worktree with
-Read/Glob/Grep/Write/Edit, no Bash or network, and only the declared paths
-are applied back; out-of-scope changes are rejected and the worker falls back
-to the MiniMax-first CCR chain. A clean Qoder result bypasses the Responses
-listener; network, write-workspace without `--owned-path`, disabled, and
-unclean tasks use that chain directly as a worker brief, never parent
-execution. Qoder ineligibility changes the selected worker lane, never the
-decision to delegate: command-requiring verify or repair briefs pass
-`--no-qoder-primary` and run on the MiniMax-first chain, while offline source
-audits and scoped patch generation use Qoder first. Qoder has no synthetic
-attempt-count budget; local concurrency, task deadlines, explicit opt-out,
-and real provider errors govern execution. Qoder never enters `Router.tiers`
-or the shared fallback policy.
+Delegation runs every worker on the governed MiniMax-first CCR chain; there is
+no separate launcher-level primary. A read-only brief runs the Codex engine
+under the `:read-only` permission profile: no filesystem writes, and no network
+unless the parent and the invocation both authorize `--allow-network`. A brief
+launched with `--write-workspace` and one or more `--owned-path` declarations
+names the exact files a scoped write may touch; the declaration is validated
+against `--cwd`, recorded in the receipt, and reported back as
+`owned_changed_paths` for parent verification, so it is a receipt contract and
+not a sandbox, and the parent runs the acceptance command and inspects the
+diff. The chain has no synthetic attempt-count budget; local concurrency, task
+deadlines, explicit opt-out, and real provider errors govern execution.
+Provider failure changes the selected worker tier, never the decision to
+delegate, and a delegated piece stays a worker brief, never parent execution.
+Provider selection is governed solely by `Router.tiers`; no agent CLI is a
+routing tier.
 
 ## Judgment-tier sub-agents
 
@@ -230,8 +227,9 @@ codex-ccr-worker --cwd "$PWD" --read-only --output "$run/result.txt" \
   >"$run/relay.jsonl" 2>"$run/launcher.stderr"
 ```
 
-For a narrowly scoped write, declare every writable path; the Qoder lane runs
-in an isolated worktree and copies back only those paths:
+For a narrowly scoped write, declare every writable path; the declaration is
+validated against the workspace and reported back as `owned_changed_paths` for
+parent verification:
 
 ```bash
 write_brief=$(cat <<'BRIEF'
@@ -286,23 +284,6 @@ profiles, permission choices, requested routes, and elapsed-time totals.
 receipt directories are unavailable. Listener counters are in-memory and reset
 on restart, while receipt history remains local and private. A requested route
 is still not proof of the served upstream route.
-
-Qoder work is visible only in launcher receipts when Qoder serves a brief,
-because a Qoder success bypasses the CCR listener and never increments its
-per-tier request counters. `qoder_lane` counts every receipt with a non-empty
-`qoder_primary_attempt` as `attempted`, then classifies the attempt rather than
-the top-level receipt outcome: `served` counts an attempt whose receipt records
-`engine` as `qoder` or a `served_route` that is `qoder` or `qoder`-prefixed
-(begins with `qoder,`), and `fell_back` counts every other attempted receipt,
-so `attempted` equals `served` plus `fell_back`.
-`outcome:<value>` counters preserve the attempt's recorded outcome, and
-`attempted` remains the total attempt count for compatibility. A receipt that
-requested Qoder (`qoder_primary_requested`, or a requested route beginning with
-`qoder`) with no attempt and no bypass reason on a receipt whose outcome is not
-`running` counts as `eligible_not_attempted`; bypass reasons keep their own
-counters, and legacy receipts with no Qoder evidence remain `not_recorded`.
-Listener tier counters and receipt-derived Qoder counts answer different
-questions: only the receipt can show Qoder work.
 
 `--parent-sessions` is a separate opt-in mode. It scans Codex JSONL rollouts
 under `--sessions-root` (default `~/.codex/sessions`), selects sessions whose
@@ -384,51 +365,39 @@ receipt selectors, and inspect their selected `run_dir` when necessary.
 ## Evidence, not automatic approval
 
 - `completed` is the launcher's outcome, not a test or correctness verdict.
-  `task_verified` is always false. Failed commands may have been recovered;
-  read their detail and the subsequent evidence before accepting the task.
-- `running` means the launcher wrote its initial receipt. `receipt_pending`
-  means no readable completion receipt (including an absent receipt for an
-  older run) and does not prove process liveness. Queued runs with no
-  artifacts may not appear yet.
-- Non-completed runs and completed runs with failed commands may carry a
-  `salvage` object. Its partial report, changed paths, and resume command are
-  recovery evidence, not proof that the work or tests passed.
-- Started items without an observed completion are reported, not asserted to
-  be live processes. A terminal failure can leave such an item in the trace.
-- Counts reflect observed completion/change records, not deduplicated diffs
-  or independently verified filesystem changes. Failed patch attempts remain
-  visible; inspect `failed_items` and the actual diff before accepting work.
-- `needs_attention` covers non-completed outcomes, failed items/commands,
-  event errors, and artifact warnings. `stderr_bytes` tells you whether a
-  separate diagnostic file exists; stderr itself is not included or interpreted.
-- Usage sums `turn.completed.usage` records. `reported_turns: 0` means no usage
-  was reported, not zero actual token consumption. Mid-turn consumption and
-  unreported provider usage are unknown. Cached tokens are a subset of input;
-  reasoning tokens are a subset of output when the client reports them.
-- `model_requested` comes from the launcher receipt. `provider_verified` is
-  always false: configured model names and worker claims are not live upstream
-  proof. Confirm routing separately from actual router/runtime evidence.
-- `engine`, `served_route`, `model_identity`, `qoder_primary_requested`,
-  `qoder_bypass_reason`, and `qoder_attempt_outcome` are copied from the
-  launcher receipt into both `list` entries and `show` detail. Absent fields,
-  or fields whose value has an unexpected type, stay `null`, so legacy
-  receipts remain inspectable. These are recorded launcher values, not live
-  upstream proof. `engine: qoder` or a `served_route` of `qoder` or `qoder,...`
-  marks a Qoder-served attempt; a recorded attempt outcome without that
-  evidence marks a fallback to the governed CCR chain; a bypass reason records
-  a structural bypass (for example `disabled` or `network`) that never
-  attempted Qoder. A Qoder success bypasses the listener, so these receipt
-  fields are the only local evidence that Qoder served a brief. Human output
-  adds one compact `Qoder:` line: `list` annotates only runs with recorded
-  Qoder evidence, `show` prints `Qoder: lane=not_recorded` for legacy
-  receipts, and an explicit `qoder_primary_requested: false` with no attempt,
-  bypass, or served-route evidence renders `Qoder: lane=not_requested`.
-- `retry_not_before` preserves a rate-limit receipt's epoch timestamp. Inspection
-  does not spend quota or override cooldowns. Inspection exits 0 even for a
-  failed worker; use JSON fields and the launcher's exit code for automation.
-- Parent-session counts are local metadata, not proof of delegation quality or
-  served routing. `create_thread` and `codex-ccr-worker` are detected from
-  local tool-call records, and user prompt text is never retained or rendered.
+`task_verified` is always false. Failed commands may have been recovered; read
+their detail and the subsequent evidence before accepting the task. - `running`
+means the launcher wrote its initial receipt. `receipt_pending` means no
+readable completion receipt (including an absent receipt for an older run) and
+does not prove process liveness. Queued runs with no artifacts may not appear
+yet. - Non-completed runs and completed runs with failed commands may carry a
+`salvage` object. Its partial report, changed paths, and resume command are
+recovery evidence, not proof that the work or tests passed. - Started items
+without an observed completion are reported, not asserted to be live processes.
+A terminal failure can leave such an item in the trace. - Counts reflect
+observed completion/change records, not deduplicated diffs or independently
+verified filesystem changes. Failed patch attempts remain visible; inspect
+`failed_items` and the actual diff before accepting work. - `needs_attention`
+covers non-completed outcomes, failed items/commands, event errors, and
+artifact warnings. `stderr_bytes` tells you whether a separate diagnostic file
+exists; stderr itself is not included or interpreted. - Usage sums
+`turn.completed.usage` records. `reported_turns: 0` means no usage was
+reported, not zero actual token consumption. Mid-turn consumption and
+unreported provider usage are unknown. Cached tokens are a subset of input;
+reasoning tokens are a subset of output when the client reports them. -
+`model_requested` comes from the launcher receipt. `provider_verified` is
+always false: configured model names and worker claims are not live upstream
+proof. Confirm routing separately from actual router/runtime evidence. -
+`engine`, `served_route`, and `model_identity` are copied from the launcher
+receipt into both `list` entries and `show` detail. Absent fields, or fields
+whose value has an unexpected type, stay `null`, so legacy receipts remain
+inspectable. These are recorded launcher values, not live upstream proof. -
+`retry_not_before` preserves a rate-limit receipt's epoch timestamp. Inspection
+does not spend quota or override cooldowns. Inspection exits 0 even for a
+failed worker; use JSON fields and the launcher's exit code for automation. -
+Parent-session counts are local metadata, not proof of delegation quality or
+served routing. `create_thread` and `codex-ccr-worker` are detected from local
+tool-call records, and user prompt text is never retained or rendered.
 
 Fixtures exercise the CLI without API access. Live saved artifacts are useful
 compatibility checks, but neither fixture success nor readable receipts certify

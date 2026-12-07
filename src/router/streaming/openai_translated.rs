@@ -104,7 +104,7 @@ pub async fn stream_response_translated(
         let mut translation_state = StreamTranslationState::new();
         let mut accumulated_content = String::new();
         let mut accumulated_reasoning = String::new();
-        let mut _has_reasoning = false;
+        let mut trace_tool_slots = OpenAiToolSlotTracker::default();
         let mut accumulated_tool_calls: Vec<(String, String, String)> = Vec::new();
         let mut input_tokens: u64 = 0;
         let mut output_tokens: u64 = 0;
@@ -189,11 +189,10 @@ pub async fn stream_response_translated(
                         }
                         if let Some(ref reasoning) = choice.delta.reasoning_content {
                             accumulated_reasoning.push_str(reasoning);
-                            _has_reasoning = true;
                         }
                         if let Some(ref tool_calls) = choice.delta.tool_calls {
                             for tc in tool_calls {
-                                let idx = tc.index;
+                                let idx = trace_tool_slots.resolve(tc.index, tc.id.as_deref());
                                 while accumulated_tool_calls.len() <= idx {
                                     accumulated_tool_calls.push((
                                         String::new(),

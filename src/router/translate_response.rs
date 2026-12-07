@@ -184,10 +184,13 @@ pub(super) struct StreamTranslationState {
     /// both `id` and `name` are known, unless the stream ends first.
     pub tool_identities: BTreeMap<usize, ToolIdentity>,
     /// Argument fragments that arrived before the tool identity, keyed by
-    /// upstream tool index. They are replayed once the identity arrives, or
+    /// upstream tool slot. They are replayed once the identity arrives, or
     /// at end of stream with a placeholder identity, so
     /// `content_block_start` always precedes the first `input_json_delta`.
     pub pending_tool_fragments: BTreeMap<usize, Vec<String>>,
+    /// Disambiguates OpenAI tool calls that omit `index` or share an `index`
+    /// with distinct `id`s.
+    pub tool_slots: OpenAiToolSlotTracker,
 }
 
 /// The `id` and `name` of one tool call, accumulated across chunks.
@@ -461,7 +464,9 @@ pub(super) fn translate_stream_chunk_to_anthropic(
 
         if let Some(tool_calls) = &choice.delta.tool_calls {
             for tool_call in tool_calls {
-                let upstream_index = tool_call.index;
+                let upstream_index = state
+                    .tool_slots
+                    .resolve(tool_call.index, tool_call.id.as_deref());
                 // Identity fields can arrive in separate chunks; accumulate
                 // them so the block starts once with both id and name.
                 let identity = state.tool_identities.entry(upstream_index).or_default();
