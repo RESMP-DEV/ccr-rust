@@ -225,6 +225,76 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             policy.derive(self.config, shared, "worker.json")
 
+    def test_tier_first_event_budget_lands_where_the_router_reads_it(self) -> None:
+        # The router reads the first-event budget from the per-tier retry map.
+        # A router-level streamFirstEventTimeoutMs is dropped by serde, so the
+        # derived config must not rely on it.
+        config = copy.deepcopy(self.config)
+        config["Router"]["streamFirstEventTimeoutMs"] = 600_000
+        derived = policy.derive(config, self.policy, "worker.json")
+        router = derived["Router"]
+        self.assertNotIn("streamFirstEventTimeoutMs", router)
+        tier_retries = router["tierRetries"]
+        self.assertEqual(
+            sorted(tier_retries), ["fast", "full", "last"]
+        )
+        for entry in tier_retries.values():
+            self.assertEqual(entry["max_retries"], 0)
+            self.assertEqual(
+                entry["streamFirstEventTimeoutMs"],
+                policy.MACHINE_DEFAULT_FIRST_EVENT_TIMEOUT_MS,
+            )
+
+    def test_a_route_with_a_measured_prefill_gets_its_own_budget(self) -> None:
+        # The budget table is keyed by route, so a route with a measured
+        # prefill gets a longer first-event budget than the default.
+        route = next(iter(policy.MACHINE_TIER_FIRST_EVENT_TIMEOUT_MS))
+        provider_name, model = route.split(",", 1)
+        config = copy.deepcopy(self.config)
+        config["Providers"].append(
+            {"name": provider_name, "models": [model], "api_key": "${EXTRA_KEY}"}
+        )
+        self.policy["routes"] = [route, "fast,x", "fast,y", "last,k"]
+        self.policy["consumers"]["worker.json"]["primary"] = route
+        self.policy["providers"].append(
+            {"name": provider_name, "models": [model], "api_key": "${EXTRA_KEY}"}
+        )
+        derived = policy.derive(config, self.policy, "worker.json")
+        tier_retries = derived["Router"]["tierRetries"]
+        self.assertEqual(
+            tier_retries[provider_name]["streamFirstEventTimeoutMs"],
+            policy.MACHINE_TIER_FIRST_EVENT_TIMEOUT_MS[route],
+        )
+        self.assertEqual(
+            tier_retries["fast"]["streamFirstEventTimeoutMs"],
+            policy.MACHINE_DEFAULT_FIRST_EVENT_TIMEOUT_MS,
+        )
+
+    def test_the_cascade_does_not_exceed_the_caller_budget(self) -> None:
+        # One attempt per tier plus a per-tier first-event budget is what
+        # keeps the cascade inside the launcher's wall-clock budget: the
+        # measured-prefill tiers get their own budget and each fallback gets
+        # the default, so the worst case does not exceed the 1800 s review
+        # profile the launcher enforces.
+        route = next(iter(policy.MACHINE_TIER_FIRST_EVENT_TIMEOUT_MS))
+        provider_name, model = route.split(",", 1)
+        config = copy.deepcopy(self.config)
+        config["Providers"].append(
+            {"name": provider_name, "models": [model], "api_key": "${EXTRA_KEY}"}
+        )
+        self.policy["routes"] = [route, "fast,x", "fast,y", "last,k"]
+        self.policy["consumers"]["worker.json"]["primary"] = route
+        self.policy["providers"].append(
+            {"name": provider_name, "models": [model], "api_key": "${EXTRA_KEY}"}
+        )
+        derived = policy.derive(config, self.policy, "worker.json")
+        budgets = [
+            entry["streamFirstEventTimeoutMs"]
+            for entry in derived["Router"]["tierRetries"].values()
+        ]
+        worst_case = sum(budgets) / 1000.0
+        self.assertLessEqual(worst_case, 1800.0)
+
     def test_derive_prunes_dormant_providers_and_aliases(self) -> None:
         config = copy.deepcopy(self.config)
         config["Providers"].append(

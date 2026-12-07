@@ -25,6 +25,20 @@ ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 # repair credentials or consumer drift, but cannot expand routing by editing
 # JSON. Route changes require a source change, tests, and live qualification.
 MACHINE_ROOT = ROOT
+# Per-route streaming first-event budgets, in milliseconds.
+#
+# The Strata routes serve a 1,048,576-token context and a cold full-window
+# prefill measured 343.7 s at 1,013,393 prompt tokens, so their first-event
+# budget must clear that measurement. Every other tier uses the router's own
+# per-tier default, which is stated here rather than left implicit.
+MACHINE_TIER_FIRST_EVENT_TIMEOUT_MS: dict[str, int] = {
+    "strata-b550,qwen4-35b-a3b-strata": 600_000,
+    "strata-b550-b,qwen4-35b-a3b-strata": 600_000,
+}
+
+# The first-event budget for every tier not listed above.
+MACHINE_DEFAULT_FIRST_EVENT_TIMEOUT_MS = 120_000
+
 MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # 2026-12-04 user direction: MiniMax M4 is a direct-only first judgment
     # seat (kept out of Router.tiers so parallel workers and long-context main
@@ -853,11 +867,36 @@ def derive(
     )
     # The Strata route serves the model's native 1,048,576-token context, and a
     # cold full-window prefill measured 343.7 s at 1,013,393 prompt tokens.
-    # Both timeouts must clear that, or a legitimate long-context request fails
-    # over before the first token ever arrives. The first-event timeout is the
-    # binding one on the streaming path (Codex streams), so it gets 10 minutes;
-    # the whole request gets 30 minutes to also cover the decode.
-    router.setdefault("streamFirstEventTimeoutMs", 600_000)
+    # The first-event timeout must clear that, or a legitimate long-context
+    # request fails over before the first token ever arrives.
+    #
+    # The router reads the first-event timeout from the per-tier retry map.
+    # RouterConfig has no streamFirstEventTimeoutMs field, so a router-level
+    # value is dropped by serde and the per-tier default of 120000 ms applies
+    # instead, which is below the measured 343.7 s prefill. Write it where the
+    # router reads it, and drop the key that was silently ignored.
+    #
+    # One attempt per tier keeps the whole cascade inside the caller's
+    # wall-clock budget: the Strata tiers get 600 s for that prefill and each
+    # fallback tier gets 120 s, so the worst case is
+    # 600 + 600 + 5 * 120 = 1800 s, which is the review profile's own budget,
+    # and the realistic single-hang case is 600 + 5 * 120 = 1200 s. Retrying a
+    # tier that has already missed its first event buys nothing and starves
+    # the healthy tier behind it, because the cascade has no total deadline
+    # of its own.
+    router.pop("streamFirstEventTimeoutMs", None)
+    tier_retries: dict[str, Any] = {}
+    for route in tiers:
+        provider_name = route.partition(",")[0]
+        provider = providers.get(provider_name, {})
+        tier_name = provider.get("tier_name") or provider_name
+        tier_retries[tier_name] = {
+            "max_retries": 0,
+            "streamFirstEventTimeoutMs": MACHINE_TIER_FIRST_EVENT_TIMEOUT_MS.get(
+                route, MACHINE_DEFAULT_FIRST_EVENT_TIMEOUT_MS
+            ),
+        }
+    router["tierRetries"] = tier_retries
     result["API_TIMEOUT_MS"] = max(int(result.get("API_TIMEOUT_MS", 0)), 1_800_000)
     tier_gates = settings.get("tier_gates")
     if tier_gates:
