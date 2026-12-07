@@ -132,10 +132,27 @@ async fn execute_attempt<'a>(
     frontend: FrontendType,
     local_estimate: u64,
     client_wants_stream: bool,
+    request_deadline: Option<tokio::time::Instant>,
 ) -> Option<SelectedAttempt<'a>> {
     let primary_forced_non_streaming = forced_non_streaming(config, tier);
     let primary_effective_stream = client_wants_stream && !primary_forced_non_streaming;
     let retry_config = config.get_tier_retry(tier_name);
+    // Clamp the attempt's first-event budget to the remaining per-request
+    // deadline so a single tier cannot overshoot it; without a deadline the
+    // tier's own budget is used unchanged.
+    let first_event_budget = |full: std::time::Duration| -> std::time::Duration {
+        match request_deadline {
+            Some(deadline) => {
+                full.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            }
+            None => full,
+        }
+    };
+    // The remaining deadline is also applied as a per-request reqwest
+    // timeout, so a single non-streaming attempt (which has no first-event
+    // budget) cannot outlive the cascade deadline either.
+    let attempt_timeout = request_deadline
+        .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
     let provider = config.resolve_provider(tier);
     let provider_limit = provider.and_then(|p| p.max_inflight);
     let provider_token_limit = provider.and_then(|p| p.max_inflight_tokens);
@@ -155,8 +172,9 @@ async fn execute_attempt<'a>(
         tier,
         tier_name,
         local_estimate,
-        stream_first_event_timeout: retry_config.stream_first_event_timeout(),
+        stream_first_event_timeout: first_event_budget(retry_config.stream_first_event_timeout()),
         stream_idle_timeout: retry_config.stream_idle_timeout(),
+        attempt_timeout,
         ratelimit_tracker: state.ratelimit_tracker.clone(),
         thought_signatures: state.thought_signatures.clone(),
         admission_permit,
@@ -247,8 +265,11 @@ async fn execute_attempt<'a>(
                 tier: hedge_tier,
                 tier_name: hedge_tier_name,
                 local_estimate,
-                stream_first_event_timeout: hedge_retry_config.stream_first_event_timeout(),
+                stream_first_event_timeout: first_event_budget(
+                    hedge_retry_config.stream_first_event_timeout(),
+                ),
                 stream_idle_timeout: hedge_retry_config.stream_idle_timeout(),
+                attempt_timeout,
                 ratelimit_tracker: state.ratelimit_tracker.clone(),
                 thought_signatures: state.thought_signatures.clone(),
                 admission_permit: hedge_admission_permit,
@@ -649,6 +670,15 @@ async fn handle_messages_inner(
     let sweeps = config.router().retry_sweeps;
     let hold_deadline = (sweeps.max_hold_ms > 0)
         .then(|| start + std::time::Duration::from_millis(sweeps.max_hold_ms));
+    // A true per-request cascade deadline. Unlike maxHoldMs, this bounds the
+    // first cascade too: it stops the cascade from starting new tiers and
+    // clamps each attempt's first-event budget to the time remaining, so the
+    // sum of per-tier first-event budgets can never exceed the deadline.
+    let request_deadline = (config.router().request_deadline_ms > 0).then(|| {
+        tokio::time::Instant::now()
+            + std::time::Duration::from_millis(config.router().request_deadline_ms)
+    });
+    let mut deadline_exhausted = false;
     let mut sweep: usize = 0;
     let mut total_attempts: usize = 0;
     // Tiers that returned a deterministic 4xx rejection in an earlier sweep.
@@ -714,6 +744,19 @@ async fn handle_messages_inner(
             if rejected_tiers.contains(tier) {
                 tracing::debug!(tier = %tier_name, "Skipping deterministically rejected tier");
                 continue;
+            }
+            // Stop the cascade at the per-request deadline rather than letting
+            // the next tier spend its own first-event budget past it. The
+            // in-flight attempt that just returned already clamped its budget
+            // to the remaining time, so this check is the between-tier guard.
+            if request_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                info!(
+                    held_ms = start.elapsed().as_millis() as u64,
+                    "requestDeadlineMs reached; stopping the tier cascade"
+                );
+                deadline_exhausted = true;
+                saw_retryable_failure = true;
+                break;
             }
             let honor_remaining = config
                 .resolve_provider(tier)
@@ -824,6 +867,7 @@ async fn handle_messages_inner(
                     frontend,
                     local_estimate,
                     client_wants_stream,
+                    request_deadline,
                 )
                 .await
                 else {
@@ -1077,6 +1121,12 @@ async fn handle_messages_inner(
             }
         } // end of per-sweep tier loop
 
+        // The per-request deadline fired mid-cascade: surface the terminal
+        // failure now instead of holding the request open for another sweep.
+        if deadline_exhausted {
+            break;
+        }
+
         // The sweep exhausted without a success return. Decide whether to
         // hold the request open and cascade again (retrySweeps) or fall
         // through to the synthesized terminal response below.
@@ -1114,6 +1164,15 @@ async fn handle_messages_inner(
         let cooldown = match hold_deadline {
             Some(deadline) => {
                 cooldown.min(deadline.saturating_duration_since(std::time::Instant::now()))
+            }
+            None => cooldown,
+        };
+        // The per-request deadline bounds the re-sweep cooldown too: without
+        // this clamp a sweep that crosses the deadline still sleeps the full
+        // sweepCooldownMs before the between-tier check can surface it.
+        let cooldown = match request_deadline {
+            Some(deadline) => {
+                cooldown.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
             }
             None => cooldown,
         };

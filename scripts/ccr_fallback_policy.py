@@ -39,6 +39,12 @@ MACHINE_TIER_FIRST_EVENT_TIMEOUT_MS: dict[str, int] = {
 # The first-event budget for every tier not listed above.
 MACHINE_DEFAULT_FIRST_EVENT_TIMEOUT_MS = 120_000
 
+# True per-request cascade deadline. It must be at least the largest per-tier
+# first-event budget so the 600 s Strata prefill is expressible; 1800 s is the
+# review profile's own wall-clock budget, so a fully hung cascade surfaces at
+# the profile boundary instead of running past it.
+MACHINE_REQUEST_DEADLINE_MS = 1_800_000
+
 MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # 2026-12-04 user direction: MiniMax M4 is a direct-only first judgment
     # seat (kept out of Router.tiers so parallel workers and long-context main
@@ -876,14 +882,13 @@ def derive(
     # instead, which is below the measured 343.7 s prefill. Write it where the
     # router reads it, and drop the key that was silently ignored.
     #
-    # One attempt per tier keeps the whole cascade inside the caller's
-    # wall-clock budget: the Strata tiers get 600 s for that prefill and each
-    # fallback tier gets 120 s, so the worst case is
-    # 600 + 600 + 5 * 120 = 1800 s, which is the review profile's own budget,
-    # and the realistic single-hang case is 600 + 5 * 120 = 1200 s. Retrying a
-    # tier that has already missed its first event buys nothing and starves
-    # the healthy tier behind it, because the cascade has no total deadline
-    # of its own.
+    # One attempt per tier keeps each tier's own budget honest: the Strata
+    # tiers get 600 s for that prefill and each fallback tier gets 120 s.
+    # Retrying a tier that has already missed its first event buys nothing and
+    # starves the healthy tier behind it. The per-tier budgets alone sum past
+    # the review profile (600 + 600 + 5 * 120 = 1800 s, and two hung Strata
+    # tiers plus fallbacks exceed it), so the cascade also carries a true
+    # per-request deadline that clamps every attempt and stops the cascade.
     router.pop("streamFirstEventTimeoutMs", None)
     tier_retries: dict[str, Any] = {}
     for route in tiers:
@@ -897,6 +902,11 @@ def derive(
             ),
         }
     router["tierRetries"] = tier_retries
+    # A true per-request cascade deadline, independent of retrySweeps, which
+    # clamps each attempt's budget to the remaining time and stops the
+    # cascade once it passes. It must clear the largest per-tier first-event
+    # budget (the 600 s Strata prefill) so that prefill stays expressible.
+    router["requestDeadlineMs"] = MACHINE_REQUEST_DEADLINE_MS
     result["API_TIMEOUT_MS"] = max(int(result.get("API_TIMEOUT_MS", 0)), 1_800_000)
     tier_gates = settings.get("tier_gates")
     if tier_gates:

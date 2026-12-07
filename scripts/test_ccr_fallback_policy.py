@@ -270,6 +270,36 @@ class PolicyTests(unittest.TestCase):
             policy.MACHINE_DEFAULT_FIRST_EVENT_TIMEOUT_MS,
         )
 
+    def test_the_cascade_carries_a_true_request_deadline(self) -> None:
+        # Per-tier budgets alone can sum past the caller budget once enough
+        # tiers are chained, so the derived config must carry an explicit
+        # per-request deadline that the router clamps each attempt to. It must
+        # clear the largest per-tier first-event budget so the Strata prefill
+        # stays expressible.
+        route = next(iter(policy.MACHINE_TIER_FIRST_EVENT_TIMEOUT_MS))
+        provider_name, model = route.split(",", 1)
+        config = copy.deepcopy(self.config)
+        config["Providers"].append(
+            {"name": provider_name, "models": [model], "api_key": "${EXTRA_KEY}"}
+        )
+        self.policy["routes"] = [route, "fast,x", "fast,y", "last,k"]
+        self.policy["consumers"]["worker.json"]["primary"] = route
+        self.policy["providers"].append(
+            {"name": provider_name, "models": [model], "api_key": "${EXTRA_KEY}"}
+        )
+        derived = policy.derive(config, self.policy, "worker.json")
+        router = derived["Router"]
+        self.assertEqual(
+            router["requestDeadlineMs"], policy.MACHINE_REQUEST_DEADLINE_MS
+        )
+        max_first_event = max(
+            entry["streamFirstEventTimeoutMs"]
+            for entry in router["tierRetries"].values()
+        )
+        self.assertGreaterEqual(
+            router["requestDeadlineMs"], max_first_event
+        )
+
     def test_the_cascade_does_not_exceed_the_caller_budget(self) -> None:
         # One attempt per tier plus a per-tier first-event budget is what
         # keeps the cascade inside the launcher's wall-clock budget: the

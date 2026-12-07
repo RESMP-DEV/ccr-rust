@@ -336,6 +336,29 @@ pub(super) fn validate_retry_budget(router: &RouterConfig) -> Result<()> {
     Ok(())
 }
 
+/// Enforced in `Config::from_file` alongside the other router invariants: a
+/// deadline shorter than a tier's own first-event budget would truncate the
+/// very prefill that budget exists to allow, so the deadline must clear the
+/// largest configured per-tier first-event budget whenever it is enabled.
+pub(super) fn validate_request_deadline(router: &RouterConfig) -> Result<()> {
+    if router.request_deadline_ms == 0 {
+        return Ok(());
+    }
+    let max_tier_first_event = router
+        .tier_retries
+        .values()
+        .map(|tier| tier.stream_first_event_timeout_ms)
+        .max()
+        .unwrap_or(0);
+    anyhow::ensure!(
+        router.request_deadline_ms >= max_tier_first_event,
+        "Router.requestDeadlineMs ({}) must be >= maximum tierRetries.streamFirstEventTimeoutMs ({})",
+        router.request_deadline_ms,
+        max_tier_first_event
+    );
+    Ok(())
+}
+
 /// Names of plugins that fail the request stage.
 ///
 /// A hedge is built from the request before the primary's request stage has
@@ -507,6 +530,40 @@ mod tests {
             }
         }));
         validate_quota_and_tier_gates_with_override(&cfg, false).unwrap();
+    }
+
+    #[test]
+    fn request_deadline_clearing_the_tier_budget_passes() {
+        let cfg = config_file(serde_json::json!({
+            "default": "p,m",
+            "requestDeadlineMs": 1_800_000,
+            "tierRetries": {"m": {"streamFirstEventTimeoutMs": 600_000}}
+        }));
+        validate_request_deadline(&cfg.router).unwrap();
+    }
+
+    #[test]
+    fn request_deadline_below_the_tier_budget_is_rejected() {
+        let cfg = config_file(serde_json::json!({
+            "default": "p,m",
+            "requestDeadlineMs": 100_000,
+            "tierRetries": {"m": {"streamFirstEventTimeoutMs": 600_000}}
+        }));
+        let error = validate_request_deadline(&cfg.router).unwrap_err();
+        assert!(
+            error.to_string().contains("requestDeadlineMs"),
+            "error should name the offending field: {error}"
+        );
+    }
+
+    #[test]
+    fn request_deadline_disabled_accepts_any_tier_budget() {
+        let cfg = config_file(serde_json::json!({
+            "default": "p,m",
+            "requestDeadlineMs": 0,
+            "tierRetries": {"m": {"streamFirstEventTimeoutMs": 600_000}}
+        }));
+        validate_request_deadline(&cfg.router).unwrap();
     }
 
     #[test]

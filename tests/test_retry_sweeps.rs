@@ -635,3 +635,84 @@ fn zero_sweep_cooldown_rejected_at_config_load() {
         "disabled retrySweeps must not be rejected for a zero sweepCooldownMs"
     );
 }
+
+/// A true per-request deadline must bound the whole cascade, not just the
+/// re-sweeps. A hung upstream would otherwise hold the request open until
+/// `maxHoldMs` (or forever with an explicit unlimited hold); with
+/// `requestDeadlineMs` set, each attempt's first-event budget is clamped to
+/// the remaining time and the cascade stops, surfacing the 503 well under the
+/// configured hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_deadline_bounds_a_hung_first_cascade() {
+    if skip_if_localhost_bind_unavailable("request_deadline_bounds_a_hung_first_cascade") {
+        return;
+    }
+    // Upstream accepts the connection and never answers, so the only thing
+    // that can end the attempt is the first-event budget.
+    let (url, _started, _release) = spawn_blocking_upstream().await;
+    let config = json!({
+        "Providers": [{
+            "name": "mock",
+            "api_base_url": url,
+            "api_key": "test-key",
+            "models": ["test-model"]
+        }],
+        "Router": {
+            "default": "mock,test-model",
+            "tierRetries": {"mock": {"max_retries": 0, "streamFirstEventTimeoutMs": 500}},
+            // Unlimited sweeps and an explicit unlimited hold: without a
+            // request deadline this request would never surface.
+            "retrySweeps": {"enabled": true, "maxSweeps": 0, "maxHoldMs": 0, "sweepCooldownMs": 30000},
+            "requestDeadlineMs": 500
+        },
+        "API_TIMEOUT_MS": 30000
+    });
+
+    let started = std::time::Instant::now();
+    let (status, body) = send_message(build_app(load_config(
+        &serde_json::to_string_pretty(&config).unwrap(),
+    )))
+    .await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "service_unavailable");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "requestDeadlineMs must bound a hung cascade; took {elapsed:?}"
+    );
+}
+
+/// The deadline must not disable a healthy request that answers inside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_deadline_allows_a_fast_healthy_response() {
+    if skip_if_localhost_bind_unavailable("request_deadline_allows_a_fast_healthy_response") {
+        return;
+    }
+    let (url, _hits) = spawn_flaky_upstream(0, 500).await;
+    let config = json!({
+        "Providers": [{
+            "name": "mock",
+            "api_base_url": url,
+            "api_key": "test-key",
+            "models": ["test-model"]
+        }],
+        "Router": {
+            "default": "mock,test-model",
+            "tierRetries": {"mock": {"max_retries": 0, "streamFirstEventTimeoutMs": 5000}},
+            "requestDeadlineMs": 5000
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+
+    let (status, body) = send_message(build_app(load_config(
+        &serde_json::to_string_pretty(&config).unwrap(),
+    )))
+    .await;
+
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a healthy fast response must not be cut: {body}"
+    );
+}

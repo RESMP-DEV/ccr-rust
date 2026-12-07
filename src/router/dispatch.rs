@@ -305,6 +305,10 @@ pub(super) struct TryRequestArgs<'a> {
     pub(super) local_estimate: u64,
     pub(super) stream_first_event_timeout: Duration,
     pub(super) stream_idle_timeout: Duration,
+    /// Remaining per-request deadline at attempt start, applied as a
+    /// per-request reqwest timeout so a single attempt (streaming or not)
+    /// cannot outlive the cascade deadline. None when no deadline is set.
+    pub(super) attempt_timeout: Option<Duration>,
     pub(super) ratelimit_tracker: Arc<RateLimitTracker>,
     pub(super) thought_signatures: Arc<super::ThoughtSignatureCache>,
     pub(super) admission_permit: crate::admission::AdmissionPermit,
@@ -399,6 +403,7 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
         local_estimate,
         stream_first_event_timeout,
         stream_idle_timeout,
+        attempt_timeout,
         ratelimit_tracker,
         thought_signatures,
         admission_permit,
@@ -441,6 +446,7 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
         local_estimate,
         stream_first_event_timeout,
         stream_idle_timeout,
+        attempt_timeout,
         ratelimit_tracker,
         thought_signatures,
         admission_permit,
@@ -471,6 +477,9 @@ pub(super) struct TryRequestProtocolArgs<'a> {
     pub(super) local_estimate: u64,
     pub(super) stream_first_event_timeout: Duration,
     pub(super) stream_idle_timeout: Duration,
+    /// Remaining per-request deadline, applied as a per-request reqwest
+    /// timeout. None when no deadline is set.
+    pub(super) attempt_timeout: Option<Duration>,
     pub(super) ratelimit_tracker: Arc<RateLimitTracker>,
     pub(super) thought_signatures: Arc<super::ThoughtSignatureCache>,
     pub(super) admission_permit: crate::admission::AdmissionPermit,
@@ -735,6 +744,7 @@ pub(super) async fn try_request_via_openai_protocol(
         local_estimate,
         stream_first_event_timeout,
         stream_idle_timeout,
+        attempt_timeout,
         ratelimit_tracker,
         thought_signatures,
         admission_permit,
@@ -780,13 +790,15 @@ pub(super) async fn try_request_via_openai_protocol(
         None
     };
 
-    let resp = config
+    let mut request_builder = config
         .http_client()
         .post(&url)
         .headers(headers)
-        .json(&request_value)
-        .send()
-        .await;
+        .json(&request_value);
+    if let Some(attempt_timeout) = attempt_timeout {
+        request_builder = request_builder.timeout(attempt_timeout);
+    }
+    let resp = request_builder.send().await;
 
     // Handle connection errors with capture
     let resp = match resp {
@@ -1138,6 +1150,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
         local_estimate,
         stream_first_event_timeout,
         stream_idle_timeout,
+        attempt_timeout,
         ratelimit_tracker,
         thought_signatures: _,
         admission_permit,
@@ -1180,13 +1193,15 @@ pub(super) async fn try_request_via_anthropic_protocol(
         None
     };
 
-    let resp = config
+    let mut request_builder = config
         .http_client()
         .post(&url)
         .headers(headers)
-        .json(&request_value)
-        .send()
-        .await;
+        .json(&request_value);
+    if let Some(attempt_timeout) = attempt_timeout {
+        request_builder = request_builder.timeout(attempt_timeout);
+    }
+    let resp = request_builder.send().await;
 
     // Handle connection errors with capture
     let resp = match resp {

@@ -679,6 +679,17 @@ pub struct RouterConfig {
     #[serde(rename = "retryBudgetPercent")]
     pub retry_budget_percent: u8,
 
+    /// Wall-clock cap on the whole per-request tier cascade, in milliseconds.
+    /// Unlike `retrySweeps.maxHoldMs`, which only governs re-sweeps and
+    /// exempts the first cascade, this bounds the first cascade too: once the
+    /// deadline passes the cascade stops starting new tiers, and each
+    /// attempt's first-event budget is clamped to the time remaining. It
+    /// bounds time-to-acquired-response, never an already-committed client
+    /// stream, which stays governed by `streamIdleTimeoutMs`. 0 disables it.
+    #[serde(default)]
+    #[serde(rename = "requestDeadlineMs")]
+    pub request_deadline_ms: u64,
+
     /// Conversation-provider stickiness. Disabled by default.
     #[serde(default)]
     #[serde(rename = "stickySessions")]
@@ -738,6 +749,7 @@ impl Default for RouterConfig {
             tier_retries: HashMap::new(),
             retry_sweeps: RetrySweepConfig::default(),
             retry_budget_percent: default_retry_budget_percent(),
+            request_deadline_ms: 0,
             sticky_sessions: StickySessionsConfig::default(),
             hedging: HedgingConfig::default(),
             presets: HashMap::new(),
@@ -1257,6 +1269,26 @@ mod backoff_tests {
         )
         .unwrap();
         assert_eq!(router.retry_sweeps.max_hold_ms, 0);
+    }
+
+    #[test]
+    fn request_deadline_absent_means_disabled() {
+        let router: RouterConfig = serde_json::from_str(r#"{"default": "p,m"}"#).unwrap();
+        assert_eq!(router.request_deadline_ms, 0);
+    }
+
+    #[test]
+    fn request_deadline_parses_camel_case_field() {
+        let router: RouterConfig =
+            serde_json::from_str(r#"{"default": "p,m", "requestDeadlineMs": 1800000}"#).unwrap();
+        assert_eq!(router.request_deadline_ms, 1_800_000);
+    }
+
+    #[test]
+    fn request_deadline_zero_is_explicit_disabled() {
+        let router: RouterConfig =
+            serde_json::from_str(r#"{"default": "p,m", "requestDeadlineMs": 0}"#).unwrap();
+        assert_eq!(router.request_deadline_ms, 0);
     }
 
     #[test]
