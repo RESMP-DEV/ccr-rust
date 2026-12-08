@@ -80,6 +80,7 @@ class CrashWatchTests(unittest.TestCase):
         self.reports = self.root / "reports"
         self.reports.mkdir()
         self.state = self.root / "state"
+        self.real_work_gate = ccr_crash_watch.WORK_GATE
         patches = [
             mock.patch.object(ccr_crash_watch, "STATE", self.state),
             mock.patch.object(ccr_crash_watch, "DOCS", self.state / "docs"),
@@ -153,6 +154,21 @@ class CrashWatchTests(unittest.TestCase):
     def test_launch_refuses_without_yes(self):
         with self.assertRaises(SystemExit):
             ccr_crash_watch.launch_triage(self.root / "doc.md", yes=False)
+
+    def test_worker_and_work_gate_resolve_to_home_local_bin(self):
+        with mock.patch.object(
+            ccr_crash_watch, "WORK_GATE", self.real_work_gate
+        ):
+            self.assertEqual(
+                ccr_crash_watch.WORKER,
+                ccr_crash_watch.HOME / ".local" / "bin" / "ccr-worker",
+            )
+            self.assertEqual(
+                ccr_crash_watch.WORK_GATE,
+                ccr_crash_watch.HOME / ".local" / "bin" / "work-gate",
+            )
+            self.assertTrue(ccr_crash_watch.WORKER.is_absolute())
+            self.assertTrue(ccr_crash_watch.WORK_GATE.is_absolute())
 
     def test_browser_scan_writes_browser_document(self):
         write_browser_ips(self.reports / "Google Chrome-a.ips")
@@ -326,6 +342,46 @@ class CrashWatchTests(unittest.TestCase):
         command = run.call_args.args[0]
         self.assertEqual(command[-1], notice + "\n\n" + "existing document text")
         self.assertEqual(outcome["exit_code"], 0)
+
+    def test_scan_skips_triage_when_worker_missing(self):
+        write_browser_ips(self.reports / "Google Chrome-a.ips")
+        with (
+            mock.patch.object(ccr_crash_watch.shutil, "which", return_value=None),
+            mock.patch.object(ccr_crash_watch.subprocess, "run") as run,
+        ):
+            result = ccr_crash_watch.scan(self.reports, triage_new=True)
+        run.assert_not_called()
+        self.assertEqual(result["fresh_reports"], 1)
+        self.assertEqual(len(result["triaged"]), 1)
+        entry = result["triaged"][0]
+        self.assertTrue(entry["skipped"])
+        self.assertEqual(entry["skip_reason"], "worker_missing")
+        self.assertEqual(entry["worker"], str(ccr_crash_watch.WORKER))
+        audit_events = [
+            json.loads(line)
+            for line in (self.state / "audit.jsonl").read_text().splitlines()
+        ]
+        self.assertIn("worker_missing", [event["event"] for event in audit_events])
+        worker_event = next(
+            event for event in audit_events if event["event"] == "worker_missing"
+        )
+        self.assertEqual(worker_event["tool"], str(ccr_crash_watch.WORKER))
+        self.assertTrue((self.state / "seen.json").exists())
+        self.assertTrue((self.state / "triaged.json").exists())
+
+    def test_launch_triage_invokes_worker_by_absolute_path(self):
+        doc = self.root / "doc.md"
+        doc.write_text("# Browser crash: X\n")
+        result = mock.Mock(returncode=0, stderr="")
+        with mock.patch.object(
+            ccr_crash_watch.shutil, "which", return_value=str(ccr_crash_watch.WORKER)
+        ), mock.patch.object(
+            ccr_crash_watch.subprocess, "run", return_value=result
+        ) as run:
+            ccr_crash_watch.launch_triage(doc, yes=True)
+        self.assertEqual(
+            run.call_args.args[0][0], str(ccr_crash_watch.HOME / ".local" / "bin" / "ccr-worker")
+        )
 
     def test_launch_triage_returns_124_on_timeout(self):
         doc = self.root / "doc.md"

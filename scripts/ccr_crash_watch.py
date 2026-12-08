@@ -30,7 +30,8 @@ DOCS = STATE / "docs"
 SEEN = STATE / "seen.json"
 AUDIT = STATE / "audit.jsonl"
 KILL_SWITCH = STATE / "DISABLED"
-WORK_GATE = "work-gate"
+WORK_GATE = HOME / ".local/bin" / "work-gate"
+WORKER = HOME / ".local/bin" / "ccr-worker"
 FRAME_BLACKLIST = (
     "abort",
     "__pthread_kill",
@@ -415,7 +416,11 @@ def record_fix_work(
     """
     try:
         if not shutil.which(WORK_GATE):
-            audit("work_gate_missing", signature=signature, tool=WORK_GATE)
+            audit(
+                "work_gate_missing",
+                signature=signature,
+                tool=str(WORK_GATE),
+            )
             return None
         if markdown is None:
             markdown = document.read_text(encoding="utf-8")
@@ -602,6 +607,15 @@ def scan(
 def launch_triage(
     doc: Path, yes: bool, timeout: float = 300.0, detached: bool = False
 ) -> dict:
+    if shutil.which(WORKER) is None:
+        audit("worker_missing", tool=str(WORKER), path=str(WORKER))
+        return {
+            "skipped": True,
+            "skip_reason": "worker_missing",
+            "worker": str(WORKER),
+            "triaged": False,
+            "detached": False,
+        }
     if not yes:
         raise SystemExit("refusing to launch a worker without --yes")
     STATE.mkdir(parents=True, exist_ok=True)
@@ -615,11 +629,10 @@ def launch_triage(
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     output = STATE / f"triage-{doc.stem[:80]}-{stamp}.txt"
     command = [
-        "ccr-worker",
+        str(WORKER),
         "--cwd",
         str(HOME),
         "--read-only",
-        "--no-qoder-primary",
         "--timeout-profile",
         "quick",
         "--output",
