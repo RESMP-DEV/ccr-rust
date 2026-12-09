@@ -121,16 +121,18 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
 # reads this map to report a capacity-unavailable seat instead of letting a
 # dead provider look like a healthy one.
 MACHINE_REGISTERED_NOT_ROUTED: dict[str, str] = {
-    # The resident MLX server is the free crawl-back tier: it ignores the
-    # request model name, needs no auth, and cannot 429. Its server log
-    # (~/.local/state/local35-mxfp4/logs/server.log) stops at 2026-12-07
-    # 18:22 local with LocalTorchBlockedError raised inside
+    # Retired 2026-12-09 by user direction: there is no plan to use or restore
+    # this seat. Its server log (~/.local/state/local35-mxfp4/logs/server.log)
+    # stops at 2026-12-07 18:22 local with LocalTorchBlockedError raised inside
     # importlib.util.find_spec("torch") during the transformers import, so
     # every request to 127.0.0.1:8082 was refused for 1,099 consecutive
-    # attempts through 2026-12-09.
+    # attempts through 2026-12-09. The replacement lane is the B550 Strata
+    # build (strata-b550,qwen4-35b-a3b-strata) once that host and its tunnel
+    # are back, not this local MLX server. Do not re-add local35 without a new
+    # dated user direction.
     "local35": (
-        "restore once the mlx-lm torch-guard find_spec probe is fixed and the"
-        " service answers on :8082"
+        "retired 2026-12-09 by user direction; do not restore. Superseded by"
+        " strata-b550,qwen4-35b-a3b-strata when the B550 lane returns"
     ),
     # The second named Z.AI key is a separate account whose weekly window is
     # exhausted until 2026-12-12 11:25, so all 669 attempts between
