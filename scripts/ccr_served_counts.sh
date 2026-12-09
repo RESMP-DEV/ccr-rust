@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Count per-hour served-tier successes across every CCR listener log family.
+# Scans both the legacy stdout logs and the live stderr logs, strips ANSI SGR
+# escapes before matching, and writes hour, tier, and lane rows. Bash 3.2 safe.
+set -euo pipefail
+
+LOGDIR=/Users/kearm/.claude-code-router/logs
+OUTDIR=/Users/kearm/ccr-rust/build/reports/ccr-served-counts
+DAYS=0
+
+usage() {
+  printf 'usage: %s [--days N] [--out PATH]\n' "${0##*/}" >&2
+  printf 'example: %s --days 2\n' "${0##*/}" >&2
+  printf 'anti-pattern: hand-rolling an awk parser over colored CCR stderr, or scanning only the stdout logs that stopped on 2026-11-26.\n' >&2
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --days) DAYS="$2"; shift 2 ;;
+    --days=*) DAYS="${1#*=}"; shift ;;
+    --out) OUTDIR="$2"; shift 2 ;;
+    --out=*) OUTDIR="${1#*=}"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage; exit 2 ;;
+  esac
+done
+
+case "$DAYS" in ''|*[!0-9]*) usage; exit 2 ;; esac
+mkdir -p "$OUTDIR"
+OUT="$OUTDIR/ccr_served_counts.tsv"
+: > "$OUT"
+
+if [ "$DAYS" -gt 0 ]; then
+  CUTOFF="$(date -u -v-"$DAYS"d '+%Y-%m-%dT%H' 2>/dev/null || true)"
+else
+  CUTOFF=""
+fi
+
+scan_file() {
+  local file="$1" lane="$2"
+  [ -f "$file" ] || return 0
+  # shellcheck disable=SC2016
+  sed -e 's/\x1b\[[0-9;]*m//g' "$file" | awk -v lane="$lane" -v cutoff="$CUTOFF" '
+    /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]/ {
+      hour = substr($0, 1, 13)
+      if (cutoff != "" && hour < cutoff) { hour = "" }
+    }
+    /Success on / {
+      if (hour != "" && match($0, /Success on [A-Za-z0-9_.-]+/)) {
+        tier = substr($0, RSTART + 11, RLENGTH - 11)
+        sub(/,.*/, "", tier)
+        print hour "\t" tier "\t" lane
+      }
+    }'
+}
+
+{
+  scan_file "$LOGDIR/service.stdout.log" main
+  scan_file "$LOGDIR/service.stderr.log" main
+  scan_file "$LOGDIR/glm-workers.stdout.log" worker
+  scan_file "$LOGDIR/glm-workers.stderr.log" worker
+  scan_file "$LOGDIR/ocr.stdout.log" ocr
+  scan_file "$LOGDIR/ocr.stderr.log" ocr
+} >> "$OUT"
+
+printf 'wrote %s rows to %s\n' "$(wc -l < "$OUT" | tr -d ' ')" "$OUT" >&2
