@@ -5,7 +5,9 @@
 set -euo pipefail
 
 DRY_RUN=0
-THRESHOLD_MB=100
+# 50 MiB matches the harness-canary `max_log_bytes` bound for com.kearm.* and
+# dev.resmp.* launchd services, so rotation happens before the canary warns.
+THRESHOLD_MB=50
 KEEP=5
 
 usage() {
