@@ -156,9 +156,7 @@ class CrashWatchTests(unittest.TestCase):
             ccr_crash_watch.launch_triage(self.root / "doc.md", yes=False)
 
     def test_worker_and_work_gate_resolve_to_home_local_bin(self):
-        with mock.patch.object(
-            ccr_crash_watch, "WORK_GATE", self.real_work_gate
-        ):
+        with mock.patch.object(ccr_crash_watch, "WORK_GATE", self.real_work_gate):
             self.assertEqual(
                 ccr_crash_watch.WORKER,
                 ccr_crash_watch.HOME / ".local" / "bin" / "ccr-worker",
@@ -373,14 +371,20 @@ class CrashWatchTests(unittest.TestCase):
         doc = self.root / "doc.md"
         doc.write_text("# Browser crash: X\n")
         result = mock.Mock(returncode=0, stderr="")
-        with mock.patch.object(
-            ccr_crash_watch.shutil, "which", return_value=str(ccr_crash_watch.WORKER)
-        ), mock.patch.object(
-            ccr_crash_watch.subprocess, "run", return_value=result
-        ) as run:
+        with (
+            mock.patch.object(
+                ccr_crash_watch.shutil,
+                "which",
+                return_value=str(ccr_crash_watch.WORKER),
+            ),
+            mock.patch.object(
+                ccr_crash_watch.subprocess, "run", return_value=result
+            ) as run,
+        ):
             ccr_crash_watch.launch_triage(doc, yes=True)
         self.assertEqual(
-            run.call_args.args[0][0], str(ccr_crash_watch.HOME / ".local" / "bin" / "ccr-worker")
+            run.call_args.args[0][0],
+            str(ccr_crash_watch.HOME / ".local" / "bin" / "ccr-worker"),
         )
 
     def test_launch_triage_returns_124_on_timeout(self):

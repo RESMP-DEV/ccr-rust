@@ -2,9 +2,12 @@ use super::TryRequestError;
 use crate::config::{Provider, ProviderProtocol};
 use crate::router::ThoughtSignatureCache;
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use tracing::trace;
 
 pub(super) const GEMINI_THOUGHT_SIG_BYPASS: &str = "skip_thought_signature_validator";
+const CUSTOM_TOOL_DEFAULT_DESCRIPTION: &str =
+    "Invoke this custom tool by passing the raw tool text in the 'input' field.";
 
 pub(super) fn is_gemini_openai_endpoint(provider: &Provider) -> bool {
     provider
@@ -15,9 +18,15 @@ pub(super) fn is_gemini_openai_endpoint(provider: &Provider) -> bool {
 
 /// Normalize one Responses-API or Chat-Completions tool definition into zero or
 /// more standard OpenAI Chat Completions `{"type": "function", "function": ...}`
-/// entries. Non-function Responses-only tools (`custom`, `web_search`, etc.) are
-/// omitted because strict Chat Completions upstreams such as Gemini reject them.
-fn normalize_chat_tool(tool: &Value, out: &mut Vec<Value>) {
+/// entries. Responses `custom` tools are mapped to a `{input: string}` function
+/// schema and their names are recorded in `custom_tool_names`; other non-function
+/// Responses-only tools (`web_search`, etc.) are omitted because strict Chat
+/// Completions upstreams such as Gemini reject them.
+fn normalize_chat_tool(
+    tool: &Value,
+    out: &mut Vec<Value>,
+    custom_tool_names: &mut HashSet<String>,
+) {
     let Some(obj) = tool.as_object() else {
         return;
     };
@@ -53,10 +62,42 @@ fn normalize_chat_tool(tool: &Value, out: &mut Vec<Value>) {
                 "function": Value::Object(function),
             }));
         }
+        Some("custom") => {
+            let Some(name) = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+            else {
+                return;
+            };
+            custom_tool_names.insert(name.to_string());
+            let description = obj
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty())
+                .unwrap_or(CUSTOM_TOOL_DEFAULT_DESCRIPTION);
+            out.push(json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "input": {
+                                "type": "string",
+                                "description": "Raw text input for the custom tool."
+                            }
+                        },
+                        "required": ["input"]
+                    }
+                }
+            }));
+        }
         Some("namespace") => {
             if let Some(nested) = obj.get("tools").and_then(Value::as_array) {
                 for entry in nested {
-                    normalize_chat_tool(entry, out);
+                    normalize_chat_tool(entry, out, custom_tool_names);
                 }
             }
         }
@@ -75,11 +116,12 @@ fn normalize_openai_chat_request(
     object.remove("previous_response_id");
 
     let mut has_tools = false;
+    let mut custom_tool_names = HashSet::new();
     if let Some(tools_val) = object.remove("tools") {
         if let Some(tools) = tools_val.as_array() {
             let mut normalized = Vec::with_capacity(tools.len());
             for tool in tools {
-                normalize_chat_tool(tool, &mut normalized);
+                normalize_chat_tool(tool, &mut normalized, &mut custom_tool_names);
             }
             if !normalized.is_empty() {
                 has_tools = true;
@@ -95,11 +137,25 @@ fn normalize_openai_chat_request(
             Value::Object(ref obj) => {
                 if !has_tools {
                     None
-                } else if obj.get("type").and_then(Value::as_str) == Some("function") {
-                    if obj.get("function").is_some_and(Value::is_object) {
-                        Some(choice)
-                    } else {
-                        obj.get("name")
+                } else {
+                    match obj.get("type").and_then(Value::as_str) {
+                        Some("function") => {
+                            if obj.get("function").is_some_and(Value::is_object) {
+                                Some(choice)
+                            } else {
+                                obj.get("name")
+                                    .and_then(Value::as_str)
+                                    .filter(|n| !n.is_empty())
+                                    .map(|name| {
+                                        json!({
+                                            "type": "function",
+                                            "function": { "name": name }
+                                        })
+                                    })
+                            }
+                        }
+                        Some("custom") => obj
+                            .get("name")
                             .and_then(Value::as_str)
                             .filter(|n| !n.is_empty())
                             .map(|name| {
@@ -107,10 +163,9 @@ fn normalize_openai_chat_request(
                                     "type": "function",
                                     "function": { "name": name }
                                 })
-                            })
+                            }),
+                        _ => None,
                     }
-                } else {
-                    None
                 }
             }
             _ => None,
@@ -120,12 +175,53 @@ fn normalize_openai_chat_request(
         }
     }
 
+    if !custom_tool_names.is_empty() {
+        if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
+            for message in messages {
+                let Some(tool_calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut)
+                else {
+                    continue;
+                };
+                for tool_call in tool_calls {
+                    let Some(func) = tool_call.get_mut("function").and_then(Value::as_object_mut)
+                    else {
+                        continue;
+                    };
+                    let is_custom = func
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| custom_tool_names.contains(name));
+                    if !is_custom {
+                        continue;
+                    }
+                    if let Some(raw_args) = func.get("arguments").and_then(Value::as_str) {
+                        let already_wrapped =
+                            serde_json::from_str::<Value>(raw_args).is_ok_and(|parsed| {
+                                parsed
+                                    .as_object()
+                                    .and_then(|o| o.get("input"))
+                                    .and_then(Value::as_str)
+                                    .is_some()
+                            });
+                        if !already_wrapped {
+                            func.insert(
+                                "arguments".to_string(),
+                                Value::String(json!({ "input": raw_args }).to_string()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if is_gemini_openai_endpoint(provider) {
         normalize_gemini_openai_request(object, thought_signatures);
     }
 }
 
 /// Apply Gemini OpenAI-compatibility requirements:
+/// - strip unsupported `"thinking"` field copied from Anthropic payloads;
 /// - map unsupported `reasoning_effort: "max"` to `"xhigh"`;
 /// - replay cached authentic `extra_content.google.thought_signature` values
 ///   when available, falling back to Google's documented bypass sentinel only
@@ -136,6 +232,7 @@ fn normalize_gemini_openai_request(
     object: &mut Map<String, Value>,
     thought_signatures: Option<&ThoughtSignatureCache>,
 ) {
+    object.remove("thinking");
     if object
         .get("reasoning_effort")
         .and_then(Value::as_str)
@@ -150,7 +247,7 @@ fn normalize_gemini_openai_request(
     let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
-    for message in messages {
+    for message in &mut *messages {
         let Some(tool_calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) else {
             continue;
         };
@@ -203,6 +300,49 @@ fn normalize_gemini_openai_request(
                 }
             }
         }
+    }
+
+    // Gemini OpenAI-compat rejects conversations ending in a model/assistant turn
+    // ("Requests ending with a model turn are not supported.").
+    while messages.len() >= 2
+        && messages.last().is_some_and(is_empty_assistant_message)
+        && messages[messages.len() - 2]
+            .get("role")
+            .and_then(Value::as_str)
+            != Some("system")
+    {
+        messages.pop();
+    }
+    if messages.last().is_some_and(|message| {
+        message.get("role").and_then(Value::as_str) == Some("assistant")
+            && !message
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+    }) {
+        messages.push(json!({
+            "role": "user",
+            "content": "Continue."
+        }));
+    }
+}
+
+fn is_empty_assistant_message(message: &Value) -> bool {
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return false;
+    }
+    if message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty())
+    {
+        return false;
+    }
+    match message.get("content") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(_) => false,
     }
 }
 
@@ -344,6 +484,23 @@ mod tests {
                 {
                     "type": "function",
                     "function": {
+                        "name": "apply_patch",
+                        "description": CUSTOM_TOOL_DEFAULT_DESCRIPTION,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "input": {
+                                    "type": "string",
+                                    "description": "Raw text input for the custom tool."
+                                }
+                            },
+                            "required": ["input"]
+                        }
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
                         "name": "lookup",
                         "description": "Find",
                         "parameters": {"type": "object", "properties": {}}
@@ -460,5 +617,130 @@ mod tests {
             calls[2]["extra_content"]["google"]["thought_signature"],
             GEMINI_THOUGHT_SIG_BYPASS
         );
+    }
+
+    #[test]
+    fn converts_custom_tool_and_custom_tool_choice_with_description_preserved() {
+        let p = provider("https://api.openai.com/v1", ProviderProtocol::Openai);
+        let mut req = json!({
+            "model": "gpt-5.4",
+            "messages": [{"role": "user", "content": "patch file"}],
+            "tools": [
+                {
+                    "type": "custom",
+                    "name": "apply_patch",
+                    "description": "Apply a unified patch.",
+                    "format": {"type": "grammar"}
+                }
+            ],
+            "tool_choice": {"type": "custom", "name": "apply_patch"}
+        });
+
+        apply_provider_request_overrides(&p, &mut req, None).unwrap();
+
+        assert_eq!(
+            req["tools"],
+            json!([{
+                "type": "function",
+                "function": {
+                    "name": "apply_patch",
+                    "description": "Apply a unified patch.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "input": {
+                                "type": "string",
+                                "description": "Raw text input for the custom tool."
+                            }
+                        },
+                        "required": ["input"]
+                    }
+                }
+            }])
+        );
+        assert_eq!(
+            req["tool_choice"],
+            json!({"type": "function", "function": {"name": "apply_patch"}})
+        );
+    }
+
+    #[test]
+    fn non_gemini_openai_wraps_custom_tool_arguments_without_double_wrapping() {
+        let p = provider("https://api.openai.com/v1", ProviderProtocol::Openai);
+        let mut req = json!({
+            "model": "gpt-5.4",
+            "messages": [
+                {"role": "user", "content": "patch"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_raw",
+                            "type": "function",
+                            "function": {
+                                "name": "apply_patch",
+                                "arguments": "*** Begin Patch\n*** End Patch"
+                            }
+                        },
+                        {
+                            "id": "call_wrapped",
+                            "type": "function",
+                            "function": {
+                                "name": "apply_patch",
+                                "arguments": "{\"input\":\"*** Begin Patch\\n*** End Patch\"}"
+                            }
+                        },
+                        {
+                            "id": "call_other",
+                            "type": "function",
+                            "function": {
+                                "name": "exec_command",
+                                "arguments": "{\"cmd\":\"ls\"}"
+                            }
+                        }
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_raw", "content": "ok"}
+            ],
+            "tools": [
+                {"type": "custom", "name": "apply_patch"},
+                {"type": "function", "name": "exec_command"}
+            ]
+        });
+
+        apply_provider_request_overrides(&p, &mut req, None).unwrap();
+
+        let calls = req["messages"][1]["tool_calls"].as_array().unwrap();
+        let raw_wrapped: Value =
+            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            raw_wrapped,
+            json!({"input": "*** Begin Patch\n*** End Patch"})
+        );
+        assert_eq!(
+            calls[1]["function"]["arguments"],
+            "{\"input\":\"*** Begin Patch\\n*** End Patch\"}"
+        );
+        assert_eq!(calls[2]["function"]["arguments"], "{\"cmd\":\"ls\"}");
+    }
+
+    #[test]
+    fn gemini_strips_thinking_while_preserving_reasoning_effort() {
+        let gemini_p = provider(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            ProviderProtocol::Openai,
+        );
+        let mut req = json!({
+            "model": "gemini-4-hydrogen",
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+
+        apply_provider_request_overrides(&gemini_p, &mut req, None).unwrap();
+
+        assert!(req.get("thinking").is_none());
+        assert_eq!(req["reasoning_effort"], "high");
     }
 }

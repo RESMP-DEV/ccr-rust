@@ -132,6 +132,10 @@ pub(super) fn translate_response_openai_to_anthropic(
         })
         .unwrap_or_default();
 
+    let has_tool_use = content
+        .iter()
+        .any(|block| matches!(block, AnthropicContentBlock::ToolUse { .. }));
+
     AnthropicResponse {
         id: openai_resp.id,
         response_type: "message".to_string(),
@@ -141,6 +145,7 @@ pub(super) fn translate_response_openai_to_anthropic(
         usage,
         stop_reason: openai_resp.choices.first().and_then(|c| {
             c.finish_reason.as_deref().map(|reason| match reason {
+                "stop" if has_tool_use => "tool_use".to_string(),
                 "stop" => "end_turn".to_string(),
                 "length" => "max_tokens".to_string(),
                 "tool_calls" => "tool_use".to_string(),
@@ -184,10 +189,13 @@ pub(super) struct StreamTranslationState {
     /// both `id` and `name` are known, unless the stream ends first.
     pub tool_identities: BTreeMap<usize, ToolIdentity>,
     /// Argument fragments that arrived before the tool identity, keyed by
-    /// upstream tool index. They are replayed once the identity arrives, or
+    /// upstream tool slot. They are replayed once the identity arrives, or
     /// at end of stream with a placeholder identity, so
     /// `content_block_start` always precedes the first `input_json_delta`.
     pub pending_tool_fragments: BTreeMap<usize, Vec<String>>,
+    /// Disambiguates OpenAI tool calls that omit `index` or share an `index`
+    /// with distinct `id`s.
+    pub tool_slots: OpenAiToolSlotTracker,
 }
 
 /// The `id` and `name` of one tool call, accumulated across chunks.
@@ -203,6 +211,16 @@ impl StreamTranslationState {
             is_first: true,
             next_tool_block_index: 1,
             ..Default::default()
+        }
+    }
+
+    pub(super) fn effective_finish_reason(&self, has_invalid_arguments: bool) -> Option<&str> {
+        if has_invalid_arguments {
+            return None;
+        }
+        match self.finish_reason.as_deref() {
+            Some("stop") if !self.active_tool_indices.is_empty() => Some("tool_calls"),
+            other => other,
         }
     }
 }
@@ -461,14 +479,21 @@ pub(super) fn translate_stream_chunk_to_anthropic(
 
         if let Some(tool_calls) = &choice.delta.tool_calls {
             for tool_call in tool_calls {
-                let upstream_index = tool_call.index;
+                let upstream_index = state
+                    .tool_slots
+                    .resolve(tool_call.index, tool_call.id.as_deref());
                 // Identity fields can arrive in separate chunks; accumulate
                 // them so the block starts once with both id and name.
                 let identity = state.tool_identities.entry(upstream_index).or_default();
-                if let Some(id) = &tool_call.id {
+                if let Some(id) = tool_call.id.as_ref().filter(|id| !id.is_empty()) {
                     identity.id = Some(id.clone());
                 }
-                if let Some(name) = tool_call.function.as_ref().and_then(|f| f.name.as_ref()) {
+                if let Some(name) = tool_call
+                    .function
+                    .as_ref()
+                    .and_then(|f| f.name.as_ref())
+                    .filter(|name| !name.is_empty())
+                {
                     identity.name = Some(name.clone());
                 }
                 let has_complete_identity = identity.id.is_some() && identity.name.is_some();
@@ -1124,5 +1149,140 @@ mod tests {
         assert_eq!(events[3].delta.as_ref().unwrap()["partial_json"], "{}");
         assert_eq!(events[4].event_type, "content_block_stop");
         assert_eq!(events[4].index, Some(3));
+    }
+
+    fn openai_response_with_tools(
+        finish_reason: Option<&str>,
+        tool_calls: Option<Vec<OpenAIToolCall>>,
+    ) -> OpenAIResponse {
+        OpenAIResponse {
+            id: "chatcmpl-test".to_string(),
+            object: "chat.completion".to_string(),
+            created: 1,
+            model: "gemini-2.5-pro".to_string(),
+            choices: vec![OpenAIChoice {
+                index: 0,
+                message: OpenAIResponseMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    reasoning_content: None,
+                    refusal: None,
+                    tool_calls,
+                },
+                finish_reason: finish_reason.map(str::to_string),
+            }],
+            usage: None,
+            response_status: None,
+            incomplete_details: None,
+        }
+    }
+
+    #[test]
+    fn non_streaming_stop_with_tool_calls_maps_to_tool_use() {
+        let resp = openai_response_with_tools(
+            Some("stop"),
+            Some(vec![OpenAIToolCall {
+                id: Some("call_1".to_string()),
+                tool_type: Some("function".to_string()),
+                function: Some(OpenAIToolFunction {
+                    name: "read_file".to_string(),
+                    arguments: "{\"path\":\"a.txt\"}".to_string(),
+                }),
+                extra_content: None,
+            }]),
+        );
+        let translated = translate_response_openai_to_anthropic(resp, "gemini-2.5-pro");
+        assert_eq!(translated.stop_reason.as_deref(), Some("tool_use"));
+
+        let text_only = openai_response_with_tools(Some("stop"), None);
+        let translated_text_only =
+            translate_response_openai_to_anthropic(text_only, "gemini-2.5-pro");
+        assert_eq!(
+            translated_text_only.stop_reason.as_deref(),
+            Some("end_turn")
+        );
+    }
+
+    #[test]
+    fn streaming_stop_with_tool_calls_maps_to_tool_use_unless_arguments_invalid() {
+        let mut state = StreamTranslationState::new();
+        translate_stream_chunk_to_anthropic(
+            &chunk(
+                tool_delta(vec![tool_call(
+                    0,
+                    Some("call_gemini"),
+                    Some("read_file"),
+                    Some("{\"path\":\"a.txt\"}"),
+                )]),
+                Some("stop"),
+            ),
+            &mut state,
+        );
+        close_open_content_blocks(&mut state);
+        assert!(invalid_tool_arguments(&state).is_empty());
+        let effective = state.effective_finish_reason(false);
+        assert_eq!(effective, Some("tool_calls"));
+        let stop_events = create_stream_stop_events(None, effective);
+        assert_eq!(
+            stop_events[0].delta.as_ref().unwrap()["stop_reason"],
+            serde_json::json!("tool_use")
+        );
+
+        let invalid_effective = state.effective_finish_reason(true);
+        assert_eq!(invalid_effective, None);
+        let invalid_stop_events = create_stream_stop_events(None, invalid_effective);
+        assert_eq!(
+            invalid_stop_events[0].delta.as_ref().unwrap()["stop_reason"],
+            serde_json::Value::Null
+        );
+
+        let mut text_state = StreamTranslationState::new();
+        translate_stream_chunk_to_anthropic(
+            &chunk(text_delta("done"), Some("stop")),
+            &mut text_state,
+        );
+        close_open_content_blocks(&mut text_state);
+        let text_effective = text_state.effective_finish_reason(false);
+        assert_eq!(text_effective, Some("stop"));
+        let text_stop_events = create_stream_stop_events(None, text_effective);
+        assert_eq!(
+            text_stop_events[0].delta.as_ref().unwrap()["stop_reason"],
+            serde_json::json!("end_turn")
+        );
+    }
+
+    #[test]
+    fn empty_tool_identity_fields_do_not_overwrite_prior_values() {
+        let mut state = StreamTranslationState::new();
+        translate_stream_chunk_to_anthropic(
+            &chunk(
+                tool_delta(vec![tool_call(0, Some("call_keep"), Some(""), None)]),
+                None,
+            ),
+            &mut state,
+        );
+        let events = translate_stream_chunk_to_anthropic(
+            &chunk(
+                tool_delta(vec![tool_call(
+                    0,
+                    Some(""),
+                    Some("read_file"),
+                    Some("{\"path\":\"a.txt\"}"),
+                )]),
+                None,
+            ),
+            &mut state,
+        );
+        let started = events
+            .iter()
+            .find(|event| event.index == Some(1) && event.event_type == "content_block_start")
+            .and_then(|event| event.content_block.as_ref())
+            .expect("tool block should open once non-empty name arrives");
+        assert_eq!(started["id"], "call_keep");
+        assert_eq!(started["name"], "read_file");
+        assert_eq!(
+            state.tool_identities.get(&0).and_then(|i| i.id.as_deref()),
+            Some("call_keep")
+        );
     }
 }

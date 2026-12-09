@@ -56,6 +56,8 @@ pub(super) struct ResponsesStreamConverter {
     preserved_response: Option<serde_json::Value>,
     preserved_items_added: bool,
     tools: BTreeMap<usize, ToolAccum>,
+    custom_tool_names: std::collections::HashSet<String>,
+    tool_slots: crate::router::types::OpenAiToolSlotTracker,
     usage: serde_json::Value,
     finished: bool,
 }
@@ -159,9 +161,23 @@ impl ResponsesStreamConverter {
             preserved_response,
             preserved_items_added: false,
             tools: BTreeMap::new(),
+            custom_tool_names: std::collections::HashSet::new(),
+            tool_slots: crate::router::types::OpenAiToolSlotTracker::default(),
             usage: map_openai_usage_to_responses_usage(&serde_json::json!({})),
             finished: false,
         }
+    }
+
+    pub(super) fn with_custom_tool_names(
+        mut self,
+        names: std::collections::HashSet<String>,
+    ) -> Self {
+        self.custom_tool_names = names;
+        self
+    }
+
+    fn is_custom_tool(&self, name: &str) -> bool {
+        !name.is_empty() && self.custom_tool_names.contains(name)
     }
 
     pub(super) fn response_id(&self) -> &str {
@@ -536,19 +552,28 @@ impl ResponsesStreamConverter {
             self.discard_quote_prefix_before_tool();
         }
         for tool_call in tool_calls {
-            let index = tool_call
+            let raw_index = tool_call
                 .get("index")
                 .and_then(|value| value.as_u64())
                 .unwrap_or(0) as usize;
+            let index = self.tool_slots.resolve(
+                raw_index,
+                tool_call.get("id").and_then(|value| value.as_str()),
+            );
             let should_add = {
                 let entry = self.tools.entry(index).or_default();
-                if let Some(id) = tool_call.get("id").and_then(|value| value.as_str()) {
+                if let Some(id) = tool_call
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .filter(|id| !id.is_empty())
+                {
                     entry.id = id.to_string();
                 }
                 if let Some(name) = tool_call
                     .get("function")
                     .and_then(|function| function.get("name"))
                     .and_then(|value| value.as_str())
+                    .filter(|name| !name.is_empty())
                 {
                     entry.name = name.to_string();
                 }
@@ -559,7 +584,9 @@ impl ResponsesStreamConverter {
                 {
                     entry.arguments.push_str(arguments);
                 }
-                !entry.added && (!entry.id.is_empty() || !entry.name.is_empty())
+                !entry.added
+                    && (!entry.name.is_empty()
+                        || (self.custom_tool_names.is_empty() && !entry.id.is_empty()))
             };
             if should_add {
                 self.ensure_tool_item(index, output);
@@ -718,6 +745,14 @@ impl ResponsesStreamConverter {
     }
 
     fn ensure_tool_item(&mut self, index: usize, output: &mut String) {
+        if self.preserved_response.is_none()
+            && self
+                .tools
+                .get(&index)
+                .is_some_and(|entry| self.is_custom_tool(&entry.name))
+        {
+            return;
+        }
         let entry = self.tools.entry(index).or_default();
         if entry.added {
             return;
@@ -886,6 +921,38 @@ impl ResponsesStreamConverter {
             return String::new();
         }
         self.finished = true;
+        if self.preserved_response.is_none() {
+            // Validate accumulated tool arguments before emitting any
+            // `output_item.done` event so a failed tool stream never commits a
+            // partial assistant message into the client's turn history.
+            for tool in self.tools.values() {
+                if tool.arguments.is_empty() {
+                    continue;
+                }
+                if let Err(error) = serde_json::from_str::<serde_json::Value>(&tool.arguments) {
+                    let name = if tool.name.is_empty() {
+                        "tool"
+                    } else {
+                        tool.name.as_str()
+                    };
+                    let failed = serde_json::json!({
+                        "type": "response.failed",
+                        "response": {
+                            "id": self.response_id,
+                            "object": "response",
+                            "status": "failed",
+                            "error": {
+                                "message": format!(
+                                    "invalid arguments for function call {name}: {error}"
+                                ),
+                                "code": "invalid_tool_arguments"
+                            }
+                        }
+                    });
+                    return format!("event: response.failed\ndata: {failed}\n\n");
+                }
+            }
+        }
         let mut output = String::new();
         let mut indexed_output_items = Vec::new();
 
@@ -961,6 +1028,37 @@ impl ResponsesStreamConverter {
                 } else {
                     tool.name.clone()
                 };
+                if !name.is_empty() && self.custom_tool_names.contains(&name) {
+                    let input = super::handler::unwrap_custom_tool_input(&tool.arguments);
+                    let output_index = next_output_index;
+                    next_output_index += 1;
+                    let added = serde_json::json!({
+                        "type": "response.output_item.added",
+                        "output_index": output_index,
+                        "item": {
+                            "id": call_id,
+                            "type": "custom_tool_call",
+                            "status": "in_progress",
+                            "call_id": call_id,
+                            "name": name,
+                            "input": ""
+                        }
+                    });
+                    output.push_str("event: response.output_item.added\ndata: ");
+                    output.push_str(&added.to_string());
+                    output.push_str("\n\n");
+                    let item = serde_json::json!({
+                        "id": call_id,
+                        "type": "custom_tool_call",
+                        "status": "completed",
+                        "call_id": call_id,
+                        "name": name,
+                        "input": input
+                    });
+                    indexed_output_items.push((output_index, item.clone()));
+                    append_output_item_done(&mut output, output_index, &item);
+                    continue;
+                }
                 let output_index = tool.output_index.unwrap_or_else(|| {
                     let output_index = next_output_index;
                     next_output_index += 1;
@@ -993,29 +1091,6 @@ impl ResponsesStreamConverter {
                         "{}",
                         Some(identity),
                     );
-                }
-                // A stream that ends mid-argument leaves invalid JSON here.
-                // Emitting the item as done would make the client fail while
-                // the stream claims success, so fail the response instead.
-                if let Err(error) = serde_json::from_str::<serde_json::Value>(&tool.arguments) {
-                    let failed = serde_json::json!({
-                        "type": "response.failed",
-                        "response": {
-                            "id": self.response_id,
-                            "object": "response",
-                            "status": "failed",
-                            "error": {
-                                "message": format!(
-                                    "invalid arguments for function call {name}: {error}"
-                                ),
-                                "code": "invalid_tool_arguments"
-                            }
-                        }
-                    });
-                    output.push_str("event: response.failed\ndata: ");
-                    output.push_str(&failed.to_string());
-                    output.push_str("\n\n");
-                    return output;
                 }
                 let item = serde_json::json!({
                     "id": call_id,
@@ -1164,174 +1239,4 @@ fn append_output_item_done(output: &mut String, output_index: usize, item: &serd
     output.push_str("event: response.output_item.done\ndata: ");
     output.push_str(&done.to_string());
     output.push_str("\n\n");
-}
-
-#[cfg(test)]
-mod tool_argument_tests {
-    use super::*;
-
-    fn data_events(output: &str) -> Vec<serde_json::Value> {
-        output
-            .lines()
-            .filter_map(|line| line.strip_prefix("data: "))
-            .filter_map(|data| serde_json::from_str(data).ok())
-            .collect()
-    }
-
-    fn tool_call_frame(arguments: &str) -> String {
-        serde_json::json!({
-            "id": "resp_tool_args",
-            "choices": [{
-                "delta": {"tool_calls": [{
-                    "index": 0,
-                    "id": "call_1",
-                    "type": "function",
-                    "function": {"name": "get_blob", "arguments": arguments}
-                }]}
-            }]
-        })
-        .to_string()
-    }
-
-    fn function_call_done(events: &[serde_json::Value]) -> Option<&serde_json::Value> {
-        events.iter().find(|event| {
-            event["type"] == "response.output_item.done" && event["item"]["type"] == "function_call"
-        })
-    }
-
-    #[test]
-    fn truncated_tool_arguments_fail_instead_of_completing() {
-        let mut converter = ResponsesStreamConverter::new(None);
-        converter.push_frame(None, &tool_call_frame("{\"blob\":\"alpha-42\""));
-        let output = converter.finish();
-
-        let events = data_events(&output);
-        let failed = events
-            .iter()
-            .find(|event| event["type"] == "response.failed")
-            .expect("truncated arguments must fail the response");
-        assert_eq!(failed["response"]["status"], "failed");
-        let message = failed["response"]["error"]["message"]
-            .as_str()
-            .expect("failed event carries an error message");
-        assert!(
-            message.contains("invalid arguments for function call get_blob"),
-            "message must name the function: {message}"
-        );
-        assert!(
-            message.contains("EOF while parsing an object"),
-            "message must name the parse failure: {message}"
-        );
-        assert!(
-            events
-                .iter()
-                .all(|event| event["type"] != "response.completed"),
-            "a failed stream must not also complete: {output}"
-        );
-        assert!(
-            function_call_done(&events).is_none(),
-            "the truncated function call must not be emitted as done: {output}"
-        );
-    }
-
-    #[test]
-    fn valid_tool_arguments_keep_the_completed_item_unchanged() {
-        let mut converter = ResponsesStreamConverter::new(None);
-        let arguments = "{\"blob\":\"alpha-42\"}";
-        converter.push_frame(None, &tool_call_frame(arguments));
-        let output = converter.finish();
-
-        let events = data_events(&output);
-        let done = function_call_done(&events).expect("valid function call must complete");
-        assert_eq!(done["output_index"], 0);
-        assert_eq!(
-            done["item"],
-            serde_json::json!({
-                "id": "call_1",
-                "type": "function_call",
-                "call_id": "call_1",
-                "name": "get_blob",
-                "arguments": arguments
-            })
-        );
-        assert!(
-            events
-                .iter()
-                .any(|event| event["type"] == "response.completed"),
-            "valid arguments must still complete the response: {output}"
-        );
-        assert!(
-            events
-                .iter()
-                .all(|event| event["type"] != "response.failed"),
-            "valid arguments must not fail: {output}"
-        );
-    }
-
-    #[test]
-    fn empty_tool_arguments_emit_an_empty_object_delta() {
-        let mut converter = ResponsesStreamConverter::new(None);
-        converter.push_frame(None, &tool_call_frame(""));
-        let output = converter.finish();
-
-        let events = data_events(&output);
-        let delta = events
-            .iter()
-            .find(|event| event["type"] == "response.function_call_arguments.delta")
-            .expect("empty arguments must emit a delta");
-        assert_eq!(delta["delta"], "{}");
-        let done = function_call_done(&events).expect("empty arguments must complete the item");
-        let arguments = done["item"]["arguments"]
-            .as_str()
-            .expect("completed item carries arguments");
-        assert_eq!(arguments, "{}");
-        serde_json::from_str::<serde_json::Value>(arguments)
-            .expect("completed item arguments must be valid JSON");
-        assert!(
-            events
-                .iter()
-                .any(|event| event["type"] == "response.completed"),
-            "empty arguments must complete the response: {output}"
-        );
-        assert!(
-            events
-                .iter()
-                .all(|event| event["type"] != "response.failed"),
-            "empty arguments must not fail: {output}"
-        );
-    }
-
-    #[test]
-    fn non_function_items_are_unaffected_by_argument_validation() {
-        let mut converter = ResponsesStreamConverter::new(None);
-        converter.push_frame(
-            None,
-            &serde_json::json!({
-                "id": "resp_message",
-                "choices": [{"delta": {"content": "hello"}}]
-            })
-            .to_string(),
-        );
-        let output = converter.finish();
-
-        let events = data_events(&output);
-        let done = events
-            .iter()
-            .find(|event| event["type"] == "response.output_item.done")
-            .expect("message item must complete");
-        assert_eq!(done["item"]["type"], "message");
-        assert_eq!(done["item"]["content"][0]["text"], "hello");
-        assert!(
-            events
-                .iter()
-                .any(|event| event["type"] == "response.completed"),
-            "message output must still complete the response: {output}"
-        );
-        assert!(
-            events
-                .iter()
-                .all(|event| event["type"] != "response.failed"),
-            "message output must not fail: {output}"
-        );
-    }
 }

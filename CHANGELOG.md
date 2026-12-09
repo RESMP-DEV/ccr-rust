@@ -13,6 +13,91 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Removed two dead tiers from the shared fallback chain on 2026-12-09, and
+  taught the anomaly monitor to report them as capacity-unavailable instead
+  of letting them look healthy:
+  - `zai-alt,glm-5.4` left `MACHINE_ROUTE_CHAIN` because the Z.AI weekly
+    window behind that second key is exhausted until 2026-12-12 11:25. The
+    router's own stderr logs record 669 attempts between 2026-12-07 and
+    2026-12-09 with 466 rate limits and no success.
+  - `local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4` left
+    `MACHINE_ROUTE_CHAIN` because the resident server cannot start while
+    torch-guard raises `LocalTorchBlockedError` inside
+    `importlib.util.find_spec("torch")` during the `transformers` import, so
+    `127.0.0.1:8082` refused all 1,099 attempts in the same window.
+  - Both providers stay registered but unrouted. The restore condition of
+    each is recorded in the new `MACHINE_REGISTERED_NOT_ROUTED` map in
+    `scripts/ccr_fallback_policy.py`, and a new policy gate rejects a
+    registered-not-routed provider that appears in the route chain.
+  - The remaining tiers keep their order and definitions. The policy body
+    changed only in its routes list, so the integrity pin moved from
+    `b1b6497666665d125fa43a6ecf4695f438d96747aef0995483dbd8b953bc9072` to
+    `3931d619190962dff79aa7111db3ec55a6a7374d37f9cd92fcdfaadd155b020f`.
+  - `scripts/ccr_anomaly.py` gained two capacity checks: a registered
+    provider that no route references and whose endpoint refuses the
+    connection is reported as `capacity_provider_endpoint_refused`, and a
+    provider whose every recorded outcome since its last success is a rate
+    limit is reported as `capacity_tier_continuously_rate_limited`. Both are
+    severity-high findings carrying `capacity: unavailable`.
+
+- Fixed Gemini (`gemini-4-hydrogen`) custom tool round-trips, Anthropic
+  `thinking` forwarding, and `tool_use` stop-reason mapping:
+  - Converted inbound Responses `"type": "custom"` tools (such as
+    `apply_patch`) to `{input: string}` function tools on OpenAI-compat and
+    Anthropic upstreams, normalized `"type": "custom"` `tool_choice` entries,
+    wrapped custom tool history `arguments` as `{"input": ...}`, and unwrapped
+    `input` back into `type: "custom_tool_call"` items on streaming and
+    non-streaming `/v1/responses` outputs.
+  - Stripped Anthropic `"thinking"` fields in `normalize_gemini_openai_request`
+    for `generativelanguage.googleapis.com` OpenAI-compat upstreams.
+  - Mapped OpenAI `finish_reason: "stop"` with `tool_calls` to Anthropic
+    `stop_reason: "tool_use"` across streaming and non-streaming `/v1/messages`
+    responses.
+  - Integration coverage added in `tests/test_gemini_thought_signatures.rs`
+    (`custom_tool_apply_patch_round_trip_streams_custom_tool_call_and_replays_history`,
+    `messages_gemini_strips_thinking_and_maps_stop_with_tool_calls_to_tool_use`).
+
+- Added a true per-request cascade deadline (`Router.requestDeadlineMs`,
+  `src/config/types.rs`) on 2026-12-07. Per-tier `streamFirstEventTimeoutMs`
+  budgets only bounded each attempt, so a fully hung nine-tier cascade summed
+  past the review profile (600 + 600 + 5 * 120 = 1800 s) with no total cap,
+  since `retrySweeps.maxHoldMs` exempts the first cascade. The new deadline is
+  validated to clear the largest per-tier first-event budget, clamps every
+  attempt's budget to the remaining time (streaming first-event and a
+  per-request reqwest timeout for non-streaming), clamps the re-sweep cooldown,
+  and stops the cascade between tiers. `scripts/ccr_fallback_policy.py` now
+  writes `requestDeadlineMs = 1800000` (the review profile budget).
+  Integration coverage is in `tests/test_retry_sweeps.rs`
+  (`request_deadline_bounds_a_hung_first_cascade`,
+  `request_deadline_allows_a_fast_healthy_response`). Deployment requires a
+  rebuilt binary, a policy sync, then an idle-gated listener restart.
+
+- Fixed Codex `/v1/responses` fallback onto Gemini (`gemini-4-hydrogen`)
+  parallel tool-call SSE and trailing assistant-turn rejections:
+  - Added `OpenAiToolSlotTracker` (`src/router/types.rs`) and wired it through
+    `translate_stream_chunk_to_anthropic`, `stream_response_translated`, and
+    `ResponsesStreamConverter` so indexless or colliding `delta.tool_calls`
+    with distinct `id`s stay in separate slots instead of concatenating JSON
+    arguments (`trailing characters at line 1 column N`).
+  - Validated accumulated `tool.arguments` in `ResponsesStreamConverter::finish()`
+    before emitting `response.output_item.done` so a failed tool stream never
+    commits a preceding assistant message into Codex history.
+  - Guarded `normalize_gemini_openai_request` (`src/router/dispatch/provider_overrides.rs`)
+    to strip empty no-op trailing assistant turns and append a continuation
+    user turn when a Gemini request still ends on a non-tool-call assistant turn
+    (`"Requests ending with a model turn are not supported."`).
+- Removed the launcher-level Qoder primary lane. `ccr-worker` now runs every
+  worker on the governed MiniMax-first CCR chain, with no separate primary.
+  The lane code (`qoder_lane.py`, `qoder_write.py`) and its tests were
+  removed from `ccr-worker-launcher`; the launcher keeps `--no-qoder-primary`
+  as an accepted no-op so existing callers keep working, and `--owned-path`
+  validation moved into `worker.py` as a receipt contract rather than an
+  isolated-worktree write lane. The `qoder_primary_requested`,
+  `qoder_bypass_reason`, and `qoder_attempt_outcome` receipt fields, the
+  `Qoder:` human-rendering line, and the `qoder_lane` usage counters were
+  removed from the inspector and from `ccr-worker-usage`. The archive of the
+  removed lane lives on B550 at
+  `/home/kearm/backups/qoder-lane-20261207T072647Z/`.
 - Promoted `minimax,MiniMax-M4` to the front of the main and auth candidate
   order for friendly-alias requests (`promoteToFront: true`) with a 100K prompt
   ceiling, keeping the 50% 5h / 20% weekly MiniMax reserve floors so the

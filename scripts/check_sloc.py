@@ -68,7 +68,13 @@ SOURCE_ROOT = ROOT / "src"
 # InboundPassthrough, AnthropicRequest.extra, f64 temperature fidelity, and
 # gp_router/stickiness decoupling. Lowered router/mod.rs (1942 -> 1869) and
 # router/dispatch.rs (1940 -> 1648) hotspot ceilings; measured total 51074.
-TOTAL_CEILING = 51_074
+# Re-pinned 2026-12-09 for the Responses API incremental-stream split
+# (router/responses_api/{handler,incremental_stream,tests}.rs) and the Gemini
+# 400 override fixes (router/dispatch/provider_overrides.rs, frontend/codex.rs,
+# router/translate_response.rs). Measured total 52275; router/mod.rs (1927) and
+# router/dispatch.rs (1689) are re-pinned at their measured values, and the
+# split module keeps its own ceiling below the 2,500 file bound.
+TOTAL_CEILING = 52_275
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
@@ -79,8 +85,8 @@ FILE_CEILING = 2_500
 # must be offset elsewhere in the file or follow the ratchet's re-pin policy.
 HOTSPOT_CEILINGS: dict[str, int] = {
     "router/responses_api.rs": 2_419,
-    "router/mod.rs": 1_869,
-    "router/dispatch.rs": 1_648,
+    "router/mod.rs": 1_927,
+    "router/dispatch.rs": 1_689,
     "config/mod.rs": 1_172,
     "router/streaming/anthropic.rs": 536,
     "router/streaming/openai_translated.rs": 449,

@@ -7,6 +7,8 @@ import json
 import sqlite3
 import tempfile
 import unittest
+import urllib.error
+from email.message import Message
 from pathlib import Path
 from unittest import mock
 
@@ -152,6 +154,139 @@ class ParkFixTests(unittest.TestCase):
         )
         self.assertEqual(audit["event"], "park_runaway_queue")
         self.assertEqual(audit["changed"], 1)
+
+
+class CapacityTests(unittest.TestCase):
+    """A dead seat must be reported, not counted as a healthy one."""
+
+    def test_refused_registered_not_routed_provider_is_flagged(self):
+        seats = [
+            {
+                "name": "local35",
+                "api_base_url": "http://127.0.0.1:8082/v1",
+                "restore_condition": "restore once the probe is fixed",
+                "local": True,
+                "probe": {"reachable": False, "refused": True},
+            }
+        ]
+        findings = ccr_anomaly.evaluate_capacity(seats, {})
+        self.assertEqual(
+            [f["id"] for f in findings],
+            ["capacity_provider_endpoint_refused"],
+        )
+        self.assertEqual(findings[0]["capacity"], "unavailable")
+        self.assertEqual(findings[0]["provider"], "local35")
+        self.assertIn(
+            "Restore condition: restore once the probe is fixed", findings[0]["detail"]
+        )
+
+    def test_reachable_registered_not_routed_provider_is_quiet(self):
+        seats = [
+            {
+                "name": "local35",
+                "api_base_url": "http://127.0.0.1:8082/v1",
+                "restore_condition": "restore once the probe is fixed",
+                "local": True,
+                "probe": {"reachable": True, "refused": False},
+            }
+        ]
+        self.assertEqual(ccr_anomaly.evaluate_capacity(seats, {}), [])
+
+    def test_continuously_rate_limited_tier_is_flagged(self):
+        outcomes = {
+            "zai-alt": {
+                "attempts": 180,
+                "successes": 0,
+                "rate_limits": 133,
+                "failures": 0,
+                "last_success": None,
+                "outcomes_after_last_success": 133,
+                "all_rate_limited": True,
+            }
+        }
+        findings = ccr_anomaly.evaluate_capacity([], outcomes)
+        self.assertEqual(
+            [f["id"] for f in findings],
+            ["capacity_tier_continuously_rate_limited"],
+        )
+        self.assertEqual(findings[0]["capacity"], "unavailable")
+        self.assertEqual(findings[0]["provider"], "zai-alt")
+        self.assertIn("133 rate limits", findings[0]["detail"])
+
+    def test_tier_with_a_recent_success_is_quiet(self):
+        outcomes = {
+            "zai": {
+                "attempts": 5014,
+                "successes": 3639,
+                "rate_limits": 498,
+                "failures": 11,
+                "last_success": "2026-12-09T10:14:41.264872Z",
+                "outcomes_after_last_success": 0,
+                "all_rate_limited": False,
+            }
+        }
+        self.assertEqual(ccr_anomaly.evaluate_capacity([], outcomes), [])
+
+    def test_colored_router_log_yields_a_continuous_rate_limit(self):
+        # The router writes colored stderr and the SGR codes sit inside the
+        # line, around the tier name, so they have to be stripped before any
+        # line is matched.
+        lines = [
+            "\x1b[2m2026-12-09T09:58:52.100000Z\x1b[0m \x1b[32m INFO\x1b[0m "
+            "\x1b[2mccr_rust::router\x1b[0m\x1b[2m:\x1b[0m Trying "
+            "zai-alt,glm-5.4 (zai-alt), attempt 1/1 sweep=0",
+            "\x1b[2m2026-12-09T09:58:52.349258Z\x1b[0m \x1b[33m WARN\x1b[0m "
+            "\x1b[2mccr_rust::ratelimit\x1b[0m\x1b[2m:\x1b[0m Rate limited, "
+            "backing off tier=\x1b[2mzai-alt\x1b[0m,glm-5.4 backoff_secs=60 "
+            "consecutive=73 starved=true retry_after=None",
+            "\x1b[2m2026-12-09T09:58:52.355114Z\x1b[0m \x1b[33m WARN\x1b[0m "
+            "\x1b[2mccr_rust::router\x1b[0m\x1b[2m:\x1b[0m Rate limited on "
+            "zai-alt attempt 1 (retry-after: None)",
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "service.stderr.log"
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            with mock.patch.object(ccr_anomaly, "LANE_STDERR_LOGS", {"main": log}):
+                outcomes = ccr_anomaly.collect_provider_outcomes()
+        self.assertEqual(outcomes["zai-alt"]["attempts"], 1)
+        self.assertEqual(outcomes["zai-alt"]["rate_limits"], 1)
+        self.assertTrue(outcomes["zai-alt"]["all_rate_limited"])
+
+    def test_a_success_after_a_rate_limit_clears_the_continued_state(self):
+        lines = [
+            "2026-12-09T09:58:52.349258Z  WARN ccr_rust::ratelimit: Rate limited,"
+            " backing off tier=zai-alt,glm-5.4 backoff_secs=60 consecutive=73",
+            "2026-12-09T09:59:02.100000Z  INFO ccr_rust::router: Success on "
+            "zai-alt after 1.50s (attempt 1.504s)",
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "service.stderr.log"
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            with mock.patch.object(ccr_anomaly, "LANE_STDERR_LOGS", {"main": log}):
+                outcomes = ccr_anomaly.collect_provider_outcomes()
+        self.assertFalse(outcomes["zai-alt"]["all_rate_limited"])
+        self.assertEqual(outcomes["zai-alt"]["outcomes_after_last_success"], 0)
+
+    def test_a_refused_connection_is_classified_as_refused(self):
+        refused = urllib.error.URLError(ConnectionRefusedError(111, "refused"))
+        with mock.patch.object(
+            ccr_anomaly.urllib.request, "urlopen", side_effect=refused
+        ):
+            probe = ccr_anomaly.probe_endpoint("http://127.0.0.1:8082/v1")
+        self.assertFalse(probe["reachable"])
+        self.assertTrue(probe["refused"])
+
+    def test_an_answered_endpoint_is_not_a_refusal(self):
+        with mock.patch.object(
+            ccr_anomaly.urllib.request,
+            "urlopen",
+            side_effect=urllib.error.HTTPError(
+                "http://127.0.0.1:8082/v1", 404, "Not Found", Message(), None
+            ),
+        ):
+            probe = ccr_anomaly.probe_endpoint("http://127.0.0.1:8082/v1")
+        self.assertTrue(probe["reachable"])
+        self.assertFalse(probe["refused"])
 
 
 if __name__ == "__main__":

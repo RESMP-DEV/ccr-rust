@@ -53,7 +53,22 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # more tokens per unit of MiniMax quota than M4), ahead of GLM-5.4;
     # GLM-5.3-Flash sits ahead of M3.1-Flash for main/auth/OCR overflow and
     # right behind M3.1-Flash on workers; paid-per-query Gemini 4 Hydrogen is
-    # the last cloud fallback ahead of resident local35.
+    # the last cloud fallback.
+    # 2026-12-09: the two dead seats left the chain. `zai-alt,glm-5.4` and
+    # `local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4` are now
+    # registered-not-routed; MACHINE_REGISTERED_NOT_ROUTED records the exact
+    # restore condition of each. Measured in the router's own stderr logs
+    # over 2026-12-07 to 2026-12-09: local35 was attempted 1,099 times and
+    # failed all 1,099 with the connection refused, because the resident
+    # mlx_lm server cannot start while torch-guard raises
+    # LocalTorchBlockedError inside importlib.util.find_spec("torch") during
+    # the transformers import (that server's own log stops at 2026-12-07
+    # 18:22 local); zai-alt was attempted 669 times and took 466 rate-limit
+    # hits with no success after 2026-12-07 08:41 UTC, because the Z.AI weekly
+    # window behind that second key is exhausted until 2026-12-12 11:25.
+    # Neither seat could serve a request, so keeping them in the chain only
+    # produced capacity noise. The remaining tiers keep their order and their
+    # definitions.
     # 2026-12-04 user direction: GLM-5.3-Flash is a real cheap route. It is no
     # longer rewritten to glm-5.4 in the provider modelMap.
     # 2026-12-24 checkpoint: Z.AI publishes GLM-5.3-Flash at one quarter of
@@ -79,44 +94,52 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # 2026-12-04 user direction: a second named Z.AI key option for GLM.
     # zai-alt is a separate key and account, not another seat of the same
     # plan, and it is a lower-priority option rather than an equal lever: it
-    # sits behind the primary coding-plan key so the chain only reaches it
-    # after the zai tier fails, and it stays ahead of the paid-per-query
-    # cloud fallback.
-    "zai-alt,glm-5.4",
+    # sat behind the primary coding-plan key so the chain only reached it
+    # after the zai tier failed, and it stayed ahead of the paid-per-query
+    # cloud fallback. 2026-12-09: it left the chain because the Z.AI weekly
+    # window behind that second key is exhausted until 2026-12-12 11:25, so
+    # every attempt returned a rate limit instead of an answer. The provider
+    # stays registered so a dated re-approval restores it without rewiring
+    # credentials.
     # 2026-12-02 user direction: Gemini 4 Hydrogen is the cheap, high-context
     # cloud fallback. 2026-12-04 user direction: because Hydrogen is paid per
-    # query, it sits below all flat-rate cloud tiers as the last cloud fallback
-    # ahead of local35. Dynamic per-request reasoning_effort is left untouched;
+    # query, it sits below all flat-rate cloud tiers as the last cloud fallback.
+    # 2026-12-09: with the dead local35 crawl-back gone, it is now the final
+    # fallback tier. Dynamic per-request reasoning_effort is left untouched;
     # do not set force_reasoning_effort on this provider. The `gemini-4-neon`
     # model is deliberately excluded for now because existing Neon utilization
     # is already high. Evidence:
     # evidence/google-gemini-fallback-baseline-20261202.md.
     "gemini-api,gemini-4-hydrogen",
-    # 2026-12-04 user direction: `strata-b550,qwen3.8-flash-next-coder` left
-    # the automatic shared chain to uplift the sub-agent floor. Strata is a
-    # one-in-flight FIFO server with a 16384-token context and cannot hold the
-    # observed 77K-token worker shape; `local35` is the resident Qwen4-35B-A3B
-    # server and stays the free crawl-back. The provider definition remains
-    # registered below so
-    # an explicit pin still resolves.
-    # 2026-10-21 user direction: the resident local Qwen3.8-27B MXFP4 MLX
-    # server is the very last crawl-back tier for every consumer (standard,
-    # interactive/auth, workers), so a cloud-wide outage or exhausted windows
-    # still leave a serving model. It costs nothing and cannot 429, but it is
-    # the slowest and weakest tier, hence last.
-    # 2026-12-04 user direction: the resident Qwen4-35B-A3B MXFP4 MLX server
-    # replaces the 27B as the final tier. The 27B provider stays registered
-    # below so an explicit pin still resolves.
-    # 2026-12-06 user direction: the Qwen4-35B Strata path is a shared
-    # fallback ahead of the resident local35 MLX, indexed on the model's
-    # native 1,048,576-token context. Its server now advertises that window
-    # (measured: a 1,013,393-token prompt retrieved a needle with decode at
-    # 98.8 tok/s on one RTX 3090 Ti), so the gate is 1,048,576 - 4,096. It is
-    # the long-context tool-orchestration seat, not the knowledge frontier.
-    "strata-b550,qwen4-35b-a3b-strata",
-    "strata-b550-b,qwen4-35b-a3b-strata",
-    "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
 )
+
+# Providers that stay registered in MACHINE_SHARED_PROVIDERS but are not
+# routed by MACHINE_ROUTE_CHAIN. Each entry names the exact condition that
+# restores the provider to the shared chain, so a dated re-approval needs no
+# credential rewiring and no provider definition change. The anomaly monitor
+# reads this map to report a capacity-unavailable seat instead of letting a
+# dead provider look like a healthy one.
+MACHINE_REGISTERED_NOT_ROUTED: dict[str, str] = {
+    # The resident MLX server is the free crawl-back tier: it ignores the
+    # request model name, needs no auth, and cannot 429. Its server log
+    # (~/.local/state/local35-mxfp4/logs/server.log) stops at 2026-12-07
+    # 18:22 local with LocalTorchBlockedError raised inside
+    # importlib.util.find_spec("torch") during the transformers import, so
+    # every request to 127.0.0.1:8082 was refused for 1,099 consecutive
+    # attempts through 2026-12-09.
+    "local35": (
+        "restore once the mlx-lm torch-guard find_spec probe is fixed and the"
+        " service answers on :8082"
+    ),
+    # The second named Z.AI key is a separate account whose weekly window is
+    # exhausted until 2026-12-12 11:25, so all 669 attempts between
+    # 2026-12-07 and 2026-12-09 took a rate limit and none succeeded.
+    "zai-alt": (
+        "restore after the Z.AI weekly window resets on 2026-12-12 11:25 and a"
+        " live probe returns 200"
+    ),
+}
+
 MACHINE_CONSUMERS: dict[str, str] = {
     # 2026-12-04 user direction: main, auth, and OCR keep GLM-5.4 as the
     # primary driver. Parallelizable task workers start on MiniMax-M3.1-Flash
@@ -128,7 +151,7 @@ MACHINE_CONSUMERS: dict[str, str] = {
     # 2026-12-06 user direction: the task-worker lane is local-first. The two
     # B550 lanes are free, hold 1M context each, and were measured serving
     # concurrently, so the paid cloud tiers move behind them as overflow.
-    "glm-workers.json": "strata-b550,qwen4-35b-a3b-strata",
+    "glm-workers.json": "minimax,MiniMax-M3.1-Flash",
     # OCR keeps its distinct code-review route, but that route is no longer the
     # default: the lane now defaults to GLM-5.4 and the OpenRouter pin moves
     # to a direct-only seat below. SenseNova is not inserted: that consumer is
@@ -143,10 +166,7 @@ MACHINE_CONSUMERS: dict[str, str] = {
 MACHINE_CONSUMER_ADDITIONAL_ROUTES: dict[str, tuple[str, ...]] = {
     "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
     "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
-    "glm-workers.json": (
-        "strata-b550-b,qwen4-35b-a3b-strata",
-        "minimax,MiniMax-M3.1-Flash",
-    ),
+    "glm-workers.json": (),
 }
 MACHINE_QUOTA_SOURCES: dict[str, dict[str, Any]] = {
     "minimax": {
@@ -175,6 +195,20 @@ _M4_MAIN_TIER_GATE: dict[str, Any] = {
     "bypassOnDirect": True,
     "bypassOnStrict": True,
     "promoteToFront": True,
+}
+# 2026-12-07: MiniMax M3.1-Flash is the pinned task-worker primary, but its
+# 5-hour window can read 0% remaining while the weekly window still has headroom
+# (observed 0% interval, 69% weekly, resetting 21:00 Pacific). The worker lane
+# therefore carries a measured interval floor: an exhausted window skips the
+# tier instead of emitting truncated tool calls, traffic falls through to the
+# next approved tier, and the tier returns automatically when the window
+# resets. Explicit and strict pins still bypass the gate.
+_M31_WORKER_TIER_GATE: dict[str, Any] = {
+    "quotaSource": "minimax",
+    "minIntervalRemainingPct": 10.0,
+    "minWeeklyRemainingPct": 10.0,
+    "bypassOnDirect": True,
+    "bypassOnStrict": True,
 }
 # The Strata Qwen4-35B server on B550 is raised to its native 1,048,576-token
 # context (model max_position_embeddings, rope_scaling null, so 1M is native
@@ -205,13 +239,19 @@ MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
     }
     for name in ("config.json", "config-auth.json")
 }
-# Every consumer's tier list contains the whole shared chain, so every
-# consumer can reach the Strata route and every consumer needs the context
-# gate. The MiniMax M4 quota gate stays main/auth only.
+# The Strata context gates are retained so an explicit direct pin still
+# carries its context gate even though no consumer reaches a Strata tier
+# through the automatic chains any more. The MiniMax M4 quota gate stays
+# main/auth only.
 MACHINE_CONSUMER_TIER_GATES.update(
     {
-        name: {route: dict(gate) for route, gate in _STRATA_QWEN4_35B_GATES.items()}
-        for name in ("glm-workers.json", "ocr-reviewers.json")
+        "glm-workers.json": {
+            **{route: dict(gate) for route, gate in _STRATA_QWEN4_35B_GATES.items()},
+            "minimax,MiniMax-M3.1-Flash": dict(_M31_WORKER_TIER_GATE),
+        },
+        "ocr-reviewers.json": {
+            route: dict(gate) for route, gate in _STRATA_QWEN4_35B_GATES.items()
+        },
     }
 )
 # Direct-only seats are configured in consumer JSON but never inserted into
@@ -224,16 +264,13 @@ MACHINE_CONSUMER_DIRECT_ROUTES: dict[str, tuple[str, ...]] = {
     # On config.json and config-auth.json, M4 sits in additional_routes behind
     # both Z.AI tiers so it triggers automatically only when GLM-5.4 and
     # GLM-5.3-Flash are both out (and explicit/strict M4 pins still work).
-    # 2026-10-23 user direction: the local Holo4 vision model is a
-    # computer-use specialist, not a general chat fallback. It is pinned per
-    # consumer so an agent can request it explicitly and CCR serves it as a
-    # one-tier request, while normal failures keep using the shared chain.
-    "config.json": ("holo4,holo4-35b-a3b",),
-    "config-auth.json": ("holo4,holo4-35b-a3b",),
+    # 2026-12-09 user direction: the local Holo4 direct route is removed with
+    # the deleted model; the LM Studio endpoint on 127.0.0.1:1234 is gone.
+    "config.json": (),
+    "config-auth.json": (),
     "glm-workers.json": (
         "minimax,MiniMax-M4",
         "sensenova-vision,sensenova-6.8-flash-lite",
-        "holo4,holo4-35b-a3b",
     ),
     # 2026-11-23 user direction: the OCR lane's former primary keeps a
     # direct-only seat so an explicit OpenRouter pin still resolves as a
@@ -275,9 +312,15 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
     # different key source can serve the same GLM models. This is a separate
     # key and account, registered immediately after the primary coding-plan
     # key so the shared provider list reads primary-first. It is a
-    # lower-priority option, not an equal lever: the chain reaches it only
-    # after the zai tier fails, and the canonical bare "glm-5.4" alias stays
+    # lower-priority option, not an equal lever: the chain reached it only
+    # after the zai tier failed, and the canonical bare "glm-5.4" alias stays
     # on the primary key.
+    # 2026-12-09: registered-not-routed. The Z.AI weekly window behind this
+    # second key is exhausted until 2026-12-12 11:25, so every attempt
+    # returned a rate limit instead of an answer and the seat was pure
+    # capacity noise. The definition stays registered so a dated re-approval
+    # restores the tier without rewiring credentials. Restore condition: see
+    # MACHINE_REGISTERED_NOT_ROUTED["zai-alt"].
     "zai-alt": {
         "name": "zai-alt",
         "api_base_url": "https://api.z.ai/api/v1",
@@ -422,6 +465,28 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
     # Mac. It replaces the 27B as the free crawl-back tier. The server ignores
     # the request model name and needs no auth; the credential reference exists
     # only because shared providers require one.
+    # 2026-10-21 user direction: the resident local Qwen3.8-27B MXFP4 MLX
+    # server was the very last crawl-back tier for every consumer (standard,
+    # interactive/auth, workers), so a cloud-wide outage or exhausted windows
+    # still left a serving model. It costs nothing and cannot 429, but it is
+    # the slowest and weakest tier, hence last.
+    # 2026-12-04 user direction: the resident Qwen4-35B-A3B MXFP4 MLX server
+    # replaces the 27B as the final tier. The 27B provider stays registered
+    # below so an explicit pin still resolves.
+    # 2026-12-06 user direction: the Qwen4-35B Strata path is a shared
+    # fallback ahead of the resident local35 MLX, indexed on the model's
+    # native 1,048,576-token context. Its server now advertises that window
+    # (measured: a 1,013,393-token prompt retrieved a needle with decode at
+    # 98.8 tok/s on one RTX 3090 Ti), so the gate is 1,048,576 - 4,096. It is
+    # the long-context tool-orchestration seat, not the knowledge frontier.
+    # 2026-12-09: registered-not-routed. The server cannot start while
+    # torch-guard raises LocalTorchBlockedError inside
+    # importlib.util.find_spec("torch") during the transformers import, so
+    # 127.0.0.1:8082 refused every connection for 1,099 consecutive attempts
+    # through 2026-12-09 and the crawl-back seat served nothing. The
+    # definition stays registered so a dated re-approval restores the tier
+    # without rewiring credentials. Restore condition: see
+    # MACHINE_REGISTERED_NOT_ROUTED["local35"].
     "local35": {
         "name": "local35",
         "api_base_url": "http://127.0.0.1:8082/v1",
@@ -467,24 +532,8 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
             "use": [["maxtoken", {"max_tokens": 4096, "only_if_missing": True}]]
         },
     },
-    # Local Holo4-35B-A3B (Apache-2.0, H Company) served on this Mac by the
-    # LM Studio llama.cpp runtime. It is a vision grounding model: it reads a
-    # screenshot and returns an element location, which is what the native
-    # computer-use client needs. The endpoint needs no credential; the
-    # reference exists because shared providers require one. maxInflight 1
-    # matches the single resident model instance, and the maxtoken default
-    # leaves room for the model's own reasoning before it answers.
-    "holo4": {
-        "name": "holo4",
-        "api_base_url": "http://127.0.0.1:1234/v1",
-        "api_key": "${CCR_HOLO4_API_KEY}",
-        "protocol": "openai",
-        "models": ["holo4-35b-a3b"],
-        "maxInflight": 1,
-        "transformer": {
-            "use": [["maxtoken", {"max_tokens": 4096, "only_if_missing": True}]]
-        },
-    },
+    # 2026-12-09: the local Holo4 provider at 127.0.0.1:1234 is removed with
+    # the deleted model. Nothing serves that port and no route names it.
     # Elliot's Tetra vLLM service, kept registered but unrouted on 2026-11-23
     # until live host authorization, the SSH tunnel, its credential reference,
     # and endpoint health are restored together. The prepared endpoint is
@@ -556,7 +605,17 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # 2026-12-04: register a second named Z.AI key option ("zai-alt",
     # ${CCR_ZAI_ALT_API_KEY}) and route it behind the primary coding-plan
     # key as a lower-priority fallback seat for the same GLM models.
-    "97c14828cb728858b726bcecafb66ba449aa7a2901cf79067e3e2f38ca98222e"
+    # 2026-12-09: remove the dead local Holo4 provider (127.0.0.1:1234) and
+    # its three consumer direct routes along with the deleted model.
+    # 2026-12-09: remove the two dead seats from the shared chain,
+    # `zai-alt,glm-5.4` and
+    # `local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4`. Both
+    # providers stay registered and unrouted, so the policy body changes only
+    # in its routes list: version, providers, quota_sources, and consumers
+    # are byte-identical to the previous body. Recomputed with the same
+    # hashing load_policy applies to the machine policy body,
+    # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "3931d619190962dff79aa7111db3ec55a6a7374d37f9cd92fcdfaadd155b020f"
 )
 
 
@@ -679,6 +738,18 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
             raise ValueError(
                 "Machine fallback routes do not match the approved source policy:"
                 f" expected {list(MACHINE_ROUTE_CHAIN)}"
+            )
+        # A provider listed as registered-not-routed must stay out of the
+        # chain: routing it again without a dated re-approval would put the
+        # dead seat back into the automatic cascade and reproduce the capacity
+        # noise this map exists to keep out.
+        routed_providers = {route.split(",", 1)[0] for route in MACHINE_ROUTE_CHAIN}
+        conflict = sorted(routed_providers & set(MACHINE_REGISTERED_NOT_ROUTED))
+        if conflict:
+            raise ValueError(
+                "Registered-not-routed providers must not be routed:"
+                f" {conflict}. Restore condition: "
+                f" { {name: MACHINE_REGISTERED_NOT_ROUTED[name] for name in conflict} }"
             )
         if set(consumers) != set(MACHINE_CONSUMERS):
             missing = sorted(set(MACHINE_CONSUMERS) - set(consumers))
