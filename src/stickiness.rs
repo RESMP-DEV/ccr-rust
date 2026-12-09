@@ -14,17 +14,25 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::router::AnthropicRequest;
-
 /// Hard bound on locally retained conversation preferences.
 const MAX_ENTRIES: usize = 10_000;
+
+/// Borrowed message view for conversation stickiness hashing without tying
+/// the tracker to a specific request struct.
+#[derive(serde::Serialize)]
+pub struct ConversationMessageRef<'a> {
+    pub role: &'a str,
+    pub content: &'a serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<&'a str>,
+}
 
 /// Hash payload for the conversation fallback key. Derived from request
 /// content that already exists; no unavailable identity is assumed.
 #[derive(Serialize)]
 struct ConversationKeyInput<'a> {
     system: &'a serde_json::Value,
-    first_user_message: &'a crate::router::Message,
+    first_user_message: &'a ConversationMessageRef<'a>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,18 +62,17 @@ impl StickySessionTracker {
         }
     }
 
-    /// Extract a stable conversation key. No key means keep today's routing.
-    pub fn conversation_key(request: &AnthropicRequest) -> Option<String> {
-        // The normalized Anthropic request has no conversation-id metadata.
+    /// Extract a stable conversation key from parts. No key means keep today's routing.
+    pub fn conversation_key_from_parts(
+        system: Option<&serde_json::Value>,
+        first_user_message: Option<&ConversationMessageRef<'_>>,
+    ) -> Option<String> {
         // Combine the system prompt with the complete first user message so
         // unrelated conversations sharing a common system prompt do not
         // collide. Hash the payload so private prompt text never becomes a
         // cache key in logs or metrics.
-        let system = request.system.as_ref()?;
-        let first_user_message = request
-            .messages
-            .iter()
-            .find(|message| message.role == "user")?;
+        let system = system?;
+        let first_user_message = first_user_message?;
         let key_input = ConversationKeyInput {
             system,
             first_user_message,
@@ -143,30 +150,22 @@ impl StickySessionTracker {
 mod tests {
     use super::*;
 
-    fn request_with_system(system: &str) -> AnthropicRequest {
-        serde_json::from_value(serde_json::json!({
-            "model": "p,m",
-            "messages": [{"role":"user","content":"hi"}],
-            "system": system
-        }))
-        .unwrap()
-    }
-
-    fn request_with_system_and_user(system: &str, user: &str) -> AnthropicRequest {
-        serde_json::from_value(serde_json::json!({
-            "model": "p,m",
-            "messages": [{"role":"user","content":user}],
-            "system": system
-        }))
-        .unwrap()
+    fn key_for_system_and_user(system: &str, user: &str) -> String {
+        let system_val = serde_json::Value::String(system.to_string());
+        let user_val = serde_json::Value::String(user.to_string());
+        let msg = ConversationMessageRef {
+            role: "user",
+            content: &user_val,
+            tool_call_id: None,
+        };
+        StickySessionTracker::conversation_key_from_parts(Some(&system_val), Some(&msg)).unwrap()
     }
 
     #[test]
     fn system_prompt_keys_are_stable_and_hashed() {
-        let one = StickySessionTracker::conversation_key(&request_with_system("stable")).unwrap();
-        let two = StickySessionTracker::conversation_key(&request_with_system("stable")).unwrap();
-        let other =
-            StickySessionTracker::conversation_key(&request_with_system("different")).unwrap();
+        let one = key_for_system_and_user("stable", "hi");
+        let two = key_for_system_and_user("stable", "hi");
+        let other = key_for_system_and_user("different", "hi");
         assert_eq!(one, two);
         assert_ne!(one, other);
         assert!(!one.contains("stable"));
@@ -175,21 +174,9 @@ mod tests {
     #[test]
     fn common_system_prompts_do_not_collide_across_conversations() {
         let shared = "shared default system prompt";
-        let one = StickySessionTracker::conversation_key(&request_with_system_and_user(
-            shared,
-            "first task",
-        ))
-        .unwrap();
-        let two = StickySessionTracker::conversation_key(&request_with_system_and_user(
-            shared,
-            "second task",
-        ))
-        .unwrap();
-        let repeat = StickySessionTracker::conversation_key(&request_with_system_and_user(
-            shared,
-            "first task",
-        ))
-        .unwrap();
+        let one = key_for_system_and_user(shared, "first task");
+        let two = key_for_system_and_user(shared, "second task");
+        let repeat = key_for_system_and_user(shared, "first task");
         assert_ne!(one, two);
         assert_eq!(one, repeat);
         assert!(!one.contains(shared));
@@ -244,5 +231,47 @@ mod tests {
         let tracker = StickySessionTracker::new(Duration::from_secs(0));
         tracker.remember("conversation", "preferred");
         assert!(tracker.preferred_provider("conversation").is_none());
+    }
+
+    #[test]
+    fn conversation_key_from_parts_matches_expected_sha256_digest() {
+        let content = serde_json::Value::String("hello world".to_string());
+        let msg_ref = ConversationMessageRef {
+            role: "user",
+            content: &content,
+            tool_call_id: None,
+        };
+        let system = serde_json::Value::String("sys-prompt".to_string());
+
+        let from_parts =
+            StickySessionTracker::conversation_key_from_parts(Some(&system), Some(&msg_ref))
+                .unwrap();
+
+        let expected_json = br#"{"system":"sys-prompt","first_user_message":{"role":"user","content":"hello world"}}"#;
+        let expected_digest = format!("conversation:{:x}", Sha256::digest(expected_json));
+        assert_eq!(from_parts, expected_digest);
+
+        let with_tool_id_ref = ConversationMessageRef {
+            role: "user",
+            content: &content,
+            tool_call_id: Some("call_1"),
+        };
+        let with_tool_id = StickySessionTracker::conversation_key_from_parts(
+            Some(&system),
+            Some(&with_tool_id_ref),
+        )
+        .unwrap();
+        let expected_with_tool_id_json = br#"{"system":"sys-prompt","first_user_message":{"role":"user","content":"hello world","tool_call_id":"call_1"}}"#;
+        assert_eq!(
+            with_tool_id,
+            format!(
+                "conversation:{:x}",
+                Sha256::digest(expected_with_tool_id_json)
+            )
+        );
+
+        assert!(StickySessionTracker::conversation_key_from_parts(None, None).is_none());
+        assert!(StickySessionTracker::conversation_key_from_parts(Some(&system), None).is_none());
+        assert!(StickySessionTracker::conversation_key_from_parts(None, Some(&msg_ref)).is_none());
     }
 }

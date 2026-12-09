@@ -7,8 +7,9 @@
 
 use anyhow::Result;
 
+use super::model_map;
 use super::plugins::{PluginOnError, PluginStages, PluginsConfig};
-use super::types::{ModelAliasTarget, Provider, ProviderProtocol, RouterConfig};
+use super::types::{ModelAliasTarget, Provider, ProviderProtocol, QuotaSourceKind, RouterConfig};
 use super::ConfigFile;
 
 pub(super) const REASONING_EFFORT_VALUES: &[&str] =
@@ -143,6 +144,131 @@ pub(super) fn validate_client_listener(file: &ConfigFile) -> Result<()> {
         file.auth_host.parse::<std::net::IpAddr>().is_ok(),
         "AUTH_HOST must be an IP address"
     );
+    validate_quota_and_tier_gates(file)?;
+    Ok(())
+}
+
+fn contains_unexpanded_env_ref(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            if end > 0 {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+pub(super) fn validate_quota_and_tier_gates(config: &ConfigFile) -> Result<()> {
+    validate_quota_and_tier_gates_with_override(
+        config,
+        super::allow_unexpanded_credentials_override(),
+    )
+}
+
+fn validate_quota_and_tier_gates_with_override(
+    config: &ConfigFile,
+    allow_unexpanded: bool,
+) -> Result<()> {
+    let router = &config.router;
+    for (name, src) in &router.quota_sources {
+        anyhow::ensure!(
+            !name.trim().is_empty(),
+            "Router.quotaSources source name must be non-empty"
+        );
+        anyhow::ensure!(
+            src.poll_interval_ms > 0,
+            "Router.quotaSources '{name}' pollIntervalMs must be > 0"
+        );
+        anyhow::ensure!(
+            src.stale_after_ms >= src.poll_interval_ms,
+            "Router.quotaSources '{name}' staleAfterMs ({}) must be >= pollIntervalMs ({})",
+            src.stale_after_ms,
+            src.poll_interval_ms
+        );
+        anyhow::ensure!(
+            src.request_timeout_ms > 0,
+            "Router.quotaSources '{name}' requestTimeoutMs must be > 0"
+        );
+        match src.kind {
+            QuotaSourceKind::MinimaxRemainsPercent => {
+                let has_url = src
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|url| !url.is_empty());
+                anyhow::ensure!(
+                    has_url,
+                    "Router.quotaSources '{name}' (minimax_remains_percent) requires a non-empty url"
+                );
+            }
+            QuotaSourceKind::FileSnapshot => {
+                let has_file = src
+                    .snapshot_file
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|path| !path.is_empty());
+                anyhow::ensure!(
+                    has_file,
+                    "Router.quotaSources '{name}' (file_snapshot) requires a non-empty snapshotFile"
+                );
+            }
+        }
+        if !allow_unexpanded {
+            if let Some(api_key) = src.api_key.as_deref() {
+                if contains_unexpanded_env_ref(api_key) {
+                    anyhow::bail!(
+                        "unexpanded credential reference in Router.quotaSources '{name}' apiKey. \
+                         Start via the credential launcher or export the referenced variable. \
+                         Set CCR_ALLOW_UNEXPANDED_CREDENTIALS=true to override."
+                    );
+                }
+            }
+        }
+    }
+
+    for (tier_key, gate) in &router.tier_gates {
+        anyhow::ensure!(
+            !tier_key.trim().is_empty() && tier_key == tier_key.trim(),
+            "Router.tierGates key '{tier_key}' must be non-empty without surrounding whitespace"
+        );
+        let Some((provider, model)) = tier_key.split_once(',') else {
+            anyhow::bail!("Router.tierGates key '{tier_key}' must be in 'provider,model' format");
+        };
+        anyhow::ensure!(
+            !provider.is_empty()
+                && !model.is_empty()
+                && provider == provider.trim()
+                && model == model.trim(),
+            "Router.tierGates key '{tier_key}' must specify non-empty 'provider,model'"
+        );
+        if let Some(max_tokens) = gate.max_prompt_tokens {
+            anyhow::ensure!(
+                max_tokens > 0,
+                "Router.tierGates '{tier_key}' maxPromptTokens must be > 0"
+            );
+        }
+        if let Some(src_name) = gate.quota_source.as_deref() {
+            anyhow::ensure!(
+                router.quota_sources.contains_key(src_name),
+                "Router.tierGates '{tier_key}' references unknown quotaSource '{src_name}'"
+            );
+        }
+        for (field, value) in [
+            ("minIntervalRemainingPct", gate.min_interval_remaining_pct),
+            ("minWeeklyRemainingPct", gate.min_weekly_remaining_pct),
+        ] {
+            if let Some(pct) = value {
+                anyhow::ensure!(
+                    pct.is_finite() && (0.0..=100.0).contains(&pct),
+                    "Router.tierGates '{tier_key}' {field} must be finite and within 0.0..=100.0, got {pct}"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -165,6 +291,7 @@ pub(super) fn validate_provider_contracts(providers: &[Provider]) -> Result<()> 
                 max_inflight_tokens
             );
         }
+        model_map::validate(provider)?;
         let Some(reasoning_effort) = provider.force_reasoning_effort.as_deref() else {
             continue;
         };
@@ -205,6 +332,29 @@ pub(super) fn validate_retry_budget(router: &RouterConfig) -> Result<()> {
         router.retry_budget_percent <= 100,
         "Router.retryBudgetPercent must be between 0 and 100, got {}",
         router.retry_budget_percent
+    );
+    Ok(())
+}
+
+/// Enforced in `Config::from_file` alongside the other router invariants: a
+/// deadline shorter than a tier's own first-event budget would truncate the
+/// very prefill that budget exists to allow, so the deadline must clear the
+/// largest configured per-tier first-event budget whenever it is enabled.
+pub(super) fn validate_request_deadline(router: &RouterConfig) -> Result<()> {
+    if router.request_deadline_ms == 0 {
+        return Ok(());
+    }
+    let max_tier_first_event = router
+        .tier_retries
+        .values()
+        .map(|tier| tier.stream_first_event_timeout_ms)
+        .max()
+        .unwrap_or(0);
+    anyhow::ensure!(
+        router.request_deadline_ms >= max_tier_first_event,
+        "Router.requestDeadlineMs ({}) must be >= maximum tierRetries.streamFirstEventTimeoutMs ({})",
+        router.request_deadline_ms,
+        max_tier_first_event
     );
     Ok(())
 }
@@ -254,6 +404,19 @@ pub(super) fn validate_tier_order_conflicts(router: &RouterConfig) -> Result<()>
         !(router.strict_tier_order && router.top_k.is_some()),
         "Router.strictTierOrder and Router.topK cannot be combined: strict ordering \
          serves the full configured tier chain, so topK would be silently ignored"
+    );
+    Ok(())
+}
+
+/// strictDirect makes an explicit provider,model route the only candidate.
+/// ignoreDirect disables those explicit routes entirely, so the two settings
+/// cannot both be meaningful: reject the combination instead of letting one
+/// silently win.
+pub(super) fn validate_direct_routing_conflicts(router: &RouterConfig) -> Result<()> {
+    anyhow::ensure!(
+        !(router.strict_direct && router.ignore_direct),
+        "Router.strictDirect and Router.ignoreDirect cannot be combined: strictDirect \
+         requires explicit provider,model routes, which ignoreDirect disables"
     );
     Ok(())
 }
@@ -326,5 +489,174 @@ mod tests {
         let mut names = fail_mode_request_plugins(&config);
         names.sort();
         assert_eq!(names, vec!["redact".to_string()]);
+    }
+
+    fn config_file(router: serde_json::Value) -> ConfigFile {
+        serde_json::from_value(serde_json::json!({
+            "Providers": [],
+            "Router": router
+        }))
+        .expect("parse ConfigFile")
+    }
+
+    #[test]
+    fn quota_and_tier_gates_valid_config_passes() {
+        let cfg = config_file(serde_json::json!({
+            "default": "minimax,MiniMax-M4",
+            "quotaSources": {
+                "minimax_plan": {
+                    "kind": "minimax_remains_percent",
+                    "url": "https://platform.minimax.io/backend/account/token_plan/remains_percent",
+                    "apiKey": "literal-test-key",
+                    "pollIntervalMs": 60000,
+                    "staleAfterMs": 300000,
+                    "requestTimeoutMs": 5000
+                },
+                "local_snap": {
+                    "kind": "file_snapshot",
+                    "snapshotFile": "~/.cache/quota.json"
+                }
+            },
+            "tierGates": {
+                "minimax,MiniMax-M4": {
+                    "maxPromptTokens": 24000,
+                    "quotaSource": "minimax_plan",
+                    "minIntervalRemainingPct": 50.0,
+                    "minWeeklyRemainingPct": 10.0,
+                    "bypassOnDirect": true,
+                    "bypassOnStrict": true,
+                    "promoteToFront": false
+                }
+            }
+        }));
+        validate_quota_and_tier_gates_with_override(&cfg, false).unwrap();
+    }
+
+    #[test]
+    fn request_deadline_clearing_the_tier_budget_passes() {
+        let cfg = config_file(serde_json::json!({
+            "default": "p,m",
+            "requestDeadlineMs": 1_800_000,
+            "tierRetries": {"m": {"streamFirstEventTimeoutMs": 600_000}}
+        }));
+        validate_request_deadline(&cfg.router).unwrap();
+    }
+
+    #[test]
+    fn request_deadline_below_the_tier_budget_is_rejected() {
+        let cfg = config_file(serde_json::json!({
+            "default": "p,m",
+            "requestDeadlineMs": 100_000,
+            "tierRetries": {"m": {"streamFirstEventTimeoutMs": 600_000}}
+        }));
+        let error = validate_request_deadline(&cfg.router).unwrap_err();
+        assert!(
+            error.to_string().contains("requestDeadlineMs"),
+            "error should name the offending field: {error}"
+        );
+    }
+
+    #[test]
+    fn request_deadline_disabled_accepts_any_tier_budget() {
+        let cfg = config_file(serde_json::json!({
+            "default": "p,m",
+            "requestDeadlineMs": 0,
+            "tierRetries": {"m": {"streamFirstEventTimeoutMs": 600_000}}
+        }));
+        validate_request_deadline(&cfg.router).unwrap();
+    }
+
+    #[test]
+    fn quota_source_validation_rejects_invalid_fields() {
+        let zero_poll = config_file(serde_json::json!({
+            "default": "p,m",
+            "quotaSources": {
+                "q": {"kind": "file_snapshot", "snapshotFile": "/tmp/q.json", "pollIntervalMs": 0}
+            }
+        }));
+        assert!(validate_quota_and_tier_gates_with_override(&zero_poll, false).is_err());
+
+        let stale_lt_poll = config_file(serde_json::json!({
+            "default": "p,m",
+            "quotaSources": {
+                "q": {
+                    "kind": "file_snapshot",
+                    "snapshotFile": "/tmp/q.json",
+                    "pollIntervalMs": 5000,
+                    "staleAfterMs": 4000
+                }
+            }
+        }));
+        assert!(validate_quota_and_tier_gates_with_override(&stale_lt_poll, false).is_err());
+
+        let zero_timeout = config_file(serde_json::json!({
+            "default": "p,m",
+            "quotaSources": {
+                "q": {"kind": "file_snapshot", "snapshotFile": "/tmp/q.json", "requestTimeoutMs": 0}
+            }
+        }));
+        assert!(validate_quota_and_tier_gates_with_override(&zero_timeout, false).is_err());
+
+        let missing_url = config_file(serde_json::json!({
+            "default": "p,m",
+            "quotaSources": {
+                "q": {"kind": "minimax_remains_percent", "url": "   "}
+            }
+        }));
+        assert!(validate_quota_and_tier_gates_with_override(&missing_url, false).is_err());
+
+        let missing_file = config_file(serde_json::json!({
+            "default": "p,m",
+            "quotaSources": {
+                "q": {"kind": "file_snapshot"}
+            }
+        }));
+        assert!(validate_quota_and_tier_gates_with_override(&missing_file, false).is_err());
+
+        let unexpanded_key = config_file(serde_json::json!({
+            "default": "p,m",
+            "quotaSources": {
+                "q": {
+                    "kind": "minimax_remains_percent",
+                    "url": "https://example.test/remains",
+                    "apiKey": "${UNSET_MINIMAX_KEY}"
+                }
+            }
+        }));
+        assert!(validate_quota_and_tier_gates_with_override(&unexpanded_key, false).is_err());
+        assert!(validate_quota_and_tier_gates_with_override(&unexpanded_key, true).is_ok());
+    }
+
+    #[test]
+    fn tier_gate_validation_rejects_invalid_entries() {
+        let no_comma = config_file(serde_json::json!({
+            "default": "p,m",
+            "tierGates": {"minimax": {"maxPromptTokens": 1000}}
+        }));
+        assert!(validate_quota_and_tier_gates_with_override(&no_comma, false).is_err());
+
+        let zero_tokens = config_file(serde_json::json!({
+            "default": "p,m",
+            "tierGates": {"minimax,MiniMax-M4": {"maxPromptTokens": 0}}
+        }));
+        assert!(validate_quota_and_tier_gates_with_override(&zero_tokens, false).is_err());
+
+        let unknown_source = config_file(serde_json::json!({
+            "default": "p,m",
+            "tierGates": {"minimax,MiniMax-M4": {"quotaSource": "missing"}}
+        }));
+        assert!(validate_quota_and_tier_gates_with_override(&unknown_source, false).is_err());
+
+        let bad_pct_high = config_file(serde_json::json!({
+            "default": "p,m",
+            "tierGates": {"minimax,MiniMax-M4": {"minIntervalRemainingPct": 101.0}}
+        }));
+        assert!(validate_quota_and_tier_gates_with_override(&bad_pct_high, false).is_err());
+
+        let bad_pct_neg = config_file(serde_json::json!({
+            "default": "p,m",
+            "tierGates": {"minimax,MiniMax-M4": {"minWeeklyRemainingPct": -0.1}}
+        }));
+        assert!(validate_quota_and_tier_gates_with_override(&bad_pct_neg, false).is_err());
     }
 }

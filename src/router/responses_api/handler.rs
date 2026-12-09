@@ -36,6 +36,99 @@ fn decode_error_status(error: &DecodeRequestBodyError) -> StatusCode {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct ResponsesCustomToolNames(pub(super) std::collections::HashSet<String>);
+
+pub(super) fn responses_custom_tool_names(
+    parts: &axum::http::response::Parts,
+) -> std::collections::HashSet<String> {
+    parts
+        .extensions
+        .get::<ResponsesCustomToolNames>()
+        .map(|names| names.0.clone())
+        .unwrap_or_default()
+}
+
+fn collect_custom_tool_names(
+    tools: Option<&serde_json::Value>,
+    names: &mut std::collections::HashSet<String>,
+) {
+    let Some(items) = tools.and_then(|value| value.as_array()) else {
+        return;
+    };
+    for tool in items {
+        let tool_type = tool.get("type").and_then(|value| value.as_str());
+        if tool_type == Some("custom") {
+            if let Some(name) = tool
+                .get("name")
+                .and_then(|value| value.as_str())
+                .filter(|name| !name.is_empty())
+            {
+                names.insert(name.to_string());
+            }
+        } else if tool_type == Some("namespace") {
+            collect_custom_tool_names(tool.get("tools"), names);
+        }
+    }
+}
+
+pub(super) fn extract_custom_tool_names(
+    request_body: &serde_json::Value,
+) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    collect_custom_tool_names(request_body.get("tools"), &mut names);
+    names
+}
+
+pub(super) fn unwrap_custom_tool_input(arguments: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(arguments) {
+        Ok(serde_json::Value::Object(map)) => {
+            if let Some(value) = map.get("input") {
+                if let Some(s) = value.as_str() {
+                    return s.to_string();
+                }
+                if !value.is_null() {
+                    return value.to_string();
+                }
+            }
+            if map.len() == 1 {
+                if let Some(serde_json::Value::String(s)) = map.values().next() {
+                    return s.clone();
+                }
+            }
+            arguments.to_string()
+        }
+        Ok(serde_json::Value::String(s)) => s,
+        _ => arguments.to_string(),
+    }
+}
+
+pub(super) fn openai_tool_call_to_responses_item(
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    custom_tool_names: &std::collections::HashSet<String>,
+) -> serde_json::Value {
+    if !name.is_empty() && custom_tool_names.contains(name) {
+        serde_json::json!({
+            "id": call_id,
+            "type": "custom_tool_call",
+            "status": "completed",
+            "call_id": call_id,
+            "name": name,
+            "input": unwrap_custom_tool_input(arguments)
+        })
+    } else {
+        serde_json::json!({
+            "id": call_id,
+            "type": "function_call",
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments
+        })
+    }
+}
+
 /// Handle OpenAI Responses API requests.
 pub async fn handle_responses(
     State(state): State<AppState>,
@@ -100,6 +193,8 @@ pub async fn handle_responses(
         }
     };
 
+    let custom_tool_names = extract_custom_tool_names(&request_body);
+
     let mut openai_response = handle_responses_chat_completions(
         State(state),
         headers,
@@ -110,6 +205,9 @@ pub async fn handle_responses(
     openai_response
         .extensions_mut()
         .insert(ResponsesBodyBudget(max_body_bytes));
+    openai_response
+        .extensions_mut()
+        .insert(ResponsesCustomToolNames(custom_tool_names));
 
     if stream_requested {
         convert_openai_stream_response_to_responses(openai_response).await
@@ -291,5 +389,50 @@ mod tests {
             body_read_error_status(&error),
             StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+
+    #[test]
+    fn extract_custom_tool_names_collects_top_level_and_namespaced_custom_tools() {
+        let body = json!({
+            "tools": [
+                {"type": "function", "name": "exec_command"},
+                {"type": "custom", "name": "apply_patch"},
+                {"type": "custom", "name": ""},
+                {
+                    "type": "namespace",
+                    "name": "editing",
+                    "tools": [
+                        {"type": "custom", "name": "ns_patch"},
+                        {"type": "function", "name": "ns_fn"}
+                    ]
+                }
+            ]
+        });
+
+        let names = extract_custom_tool_names(&body);
+        assert_eq!(names.len(), 2);
+        assert!(names.contains("apply_patch"));
+        assert!(names.contains("ns_patch"));
+        assert!(!names.contains("exec_command"));
+        assert!(!names.contains("ns_fn"));
+    }
+
+    #[test]
+    fn unwrap_custom_tool_input_handles_expected_shapes() {
+        assert_eq!(
+            unwrap_custom_tool_input(r#"{"input":"*** Begin Patch\n*** End Patch"}"#),
+            "*** Begin Patch\n*** End Patch"
+        );
+        assert_eq!(unwrap_custom_tool_input(r#"{"input":42}"#), "42");
+        assert_eq!(
+            unwrap_custom_tool_input(r#"{"patch":"diff --git a b"}"#),
+            "diff --git a b"
+        );
+        assert_eq!(unwrap_custom_tool_input(r#""raw string""#), "raw string");
+        assert_eq!(
+            unwrap_custom_tool_input(r#"{"a":"1","b":"2"}"#),
+            r#"{"a":"1","b":"2"}"#
+        );
+        assert_eq!(unwrap_custom_tool_input("raw text"), "raw text");
     }
 }

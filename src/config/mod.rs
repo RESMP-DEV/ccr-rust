@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+pub(crate) mod model_map;
 mod types;
 pub use types::*;
 
@@ -98,7 +99,7 @@ pub struct PresetConfig {
 
     /// Optional temperature override
     #[serde(default)]
-    pub temperature: Option<f32>,
+    pub temperature: Option<f64>,
 }
 
 /// Default maximum accepted request body size (64 MiB), applied to wire
@@ -368,8 +369,10 @@ impl Config {
         validate_model_aliases(&file.router, &file.providers)?;
         validate_retry_sweeps(&file.router)?;
         validate_retry_budget(&file.router)?;
+        validate_request_deadline(&file.router)?;
         validate_hedging(&file.router, &file.plugins)?;
         validate_tier_order_conflicts(&file.router)?;
+        validate_direct_routing_conflicts(&file.router)?;
         file.plugins.validate()?;
 
         // Build a single shared reqwest::Client with a properly-sized connection pool.
@@ -537,6 +540,10 @@ fn compute_max_request_body_bytes(requested: usize) -> usize {
         requested
     }
 }
+
+#[cfg(test)]
+#[path = "model_map_tests.rs"]
+mod model_map_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1274,57 +1281,5 @@ mod env_expansion_tests {
 }
 
 #[cfg(test)]
-mod example_config_tests {
-    use super::*;
-
-    /// Every shipped example config must stay loadable by the real
-    /// `Config::from_file` path (env expansion, credential gate, provider
-    /// contracts, model aliases, retry-sweeps validation), so a field rename
-    /// or loader change cannot silently rot the templates. Each `${VAR}`
-    /// placeholder found in the file is set to a dummy value for the load
-    /// and removed afterward; names are real-world (ZAI_API_KEY, ...) so the
-    /// test deliberately does not run concurrently with other env-touching
-    /// configs, matching the precedent modules above.
-    #[test]
-    fn examples_configs_load_with_placeholder_env() {
-        let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-        let entries =
-            std::fs::read_dir(&examples_dir).expect("examples/ directory must exist in the repo");
-        let mut checked = 0usize;
-        for entry in entries {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let raw = std::fs::read_to_string(&path).unwrap();
-            let mut vars: Vec<String> = Vec::new();
-            let mut rest = raw.as_str();
-            while let Some(start) = rest.find("${") {
-                rest = &rest[start + 2..];
-                if let Some(end) = rest.find('}') {
-                    vars.push(rest[..end].to_string());
-                    rest = &rest[end + 1..];
-                }
-            }
-            for var in &vars {
-                std::env::set_var(var, "sk-example-placeholder");
-            }
-            let loaded = Config::from_file(path.to_str().unwrap());
-            for var in &vars {
-                std::env::remove_var(var);
-            }
-            let config =
-                loaded.unwrap_or_else(|e| panic!("example {} must load: {:#}", path.display(), e));
-            assert!(
-                !config.providers().is_empty(),
-                "example {} must declare providers",
-                path.display()
-            );
-            checked += 1;
-        }
-        assert!(
-            checked >= 4,
-            "expected the shipped example configs under examples/, found {checked}"
-        );
-    }
-}
+#[path = "example_config_tests.rs"]
+mod example_config_tests;

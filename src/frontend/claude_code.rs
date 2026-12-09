@@ -108,10 +108,7 @@ impl Frontend for ClaudeCodeFrontend {
             .and_then(|v| v.as_u64())
             .map(|v| v as u32);
 
-        let temperature = body
-            .get("temperature")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32);
+        let temperature = body.get("temperature").and_then(|v| v.as_f64());
 
         let stream = body.get("stream").and_then(|v| v.as_bool());
 

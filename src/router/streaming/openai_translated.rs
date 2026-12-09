@@ -72,11 +72,7 @@ async fn send_translated_terminal_events(
     let has_invalid_arguments = close_translated_blocks(tx, state).await;
     // Tool arguments that never formed valid JSON mean the message did not
     // complete normally, so the terminal never reports a mapped stop reason.
-    let finish_reason = if has_invalid_arguments {
-        None
-    } else {
-        state.finish_reason.as_deref()
-    };
+    let finish_reason = state.effective_finish_reason(has_invalid_arguments);
 
     for event in create_stream_stop_events(Some(usage), finish_reason) {
         let event_json = serde_json::to_string(&event).unwrap_or_default();
@@ -104,7 +100,7 @@ pub async fn stream_response_translated(
         let mut translation_state = StreamTranslationState::new();
         let mut accumulated_content = String::new();
         let mut accumulated_reasoning = String::new();
-        let mut _has_reasoning = false;
+        let mut trace_tool_slots = OpenAiToolSlotTracker::default();
         let mut accumulated_tool_calls: Vec<(String, String, String)> = Vec::new();
         let mut input_tokens: u64 = 0;
         let mut output_tokens: u64 = 0;
@@ -189,11 +185,10 @@ pub async fn stream_response_translated(
                         }
                         if let Some(ref reasoning) = choice.delta.reasoning_content {
                             accumulated_reasoning.push_str(reasoning);
-                            _has_reasoning = true;
                         }
                         if let Some(ref tool_calls) = choice.delta.tool_calls {
                             for tc in tool_calls {
-                                let idx = tc.index;
+                                let idx = trace_tool_slots.resolve(tc.index, tc.id.as_deref());
                                 while accumulated_tool_calls.len() <= idx {
                                     accumulated_tool_calls.push((
                                         String::new(),
@@ -405,6 +400,8 @@ pub async fn stream_response_translated(
                     usage.output_tokens,
                     cache_read,
                     0,
+                    Some(ctx.served_model.as_str()),
+                    usage.reasoning_tokens.unwrap_or(0),
                 );
                 verify_token_usage(&ctx.tier_name, ctx.local_estimate, input_tokens);
                 if let Some(cost) = ctx.pricing.and_then(|p| {

@@ -461,12 +461,28 @@ mod tests {
             "name": "minimax",
             "api_base_url": "https://api.minimax.chat/v1",
             "api_key": "k",
-            "models": ["MiniMax-M3"],
+            "models": ["MiniMax-M3.1-Flash"],
         }))
         .unwrap();
         let catalog = vec!["MiniMax-M3.1-Flash".to_string()];
         assert!(model_is_live(&minimax, &p.models[0], &catalog));
         assert!(!model_is_live(&p, &p.models[0], &catalog));
+    }
+
+    #[test]
+    fn minimax_alias_on_retired_m31_provider_resolves_to_first_model() {
+        let minimax: Provider = serde_json::from_value(json!({
+            "name": "minimax",
+            "api_base_url": "https://api.minimax.chat/v1",
+            "api_key": "k",
+            "models": ["MiniMax-M4"],
+        }))
+        .unwrap();
+        let request = "MiniMax-M3";
+        let live_catalog = vec!["MiniMax-M4".to_string()];
+        let retired_catalog = vec!["MiniMax-M3.1-Flash".to_string()];
+        assert!(model_is_live(&minimax, request, &live_catalog));
+        assert!(!model_is_live(&minimax, request, &retired_catalog));
     }
 
     #[tokio::test]

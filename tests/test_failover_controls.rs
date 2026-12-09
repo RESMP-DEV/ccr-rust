@@ -83,6 +83,8 @@ fn build_app_with_retry_budget(
         sticky_sessions: Arc::new(ccr_rust::stickiness::StickySessionTracker::new(
             std::time::Duration::from_secs(3600),
         )),
+        thought_signatures: Arc::new(ccr_rust::router::ThoughtSignatureCache::new()),
+        quota_tracker: Arc::new(ccr_rust::quota::QuotaTracker::new()),
         shutdown_timeout: 30,
         debug_capture: None,
     };

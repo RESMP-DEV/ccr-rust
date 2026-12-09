@@ -63,6 +63,8 @@ fn build_app_with_capture(
         sticky_sessions: std::sync::Arc::new(ccr_rust::stickiness::StickySessionTracker::new(
             std::time::Duration::from_secs(3600),
         )),
+        thought_signatures: std::sync::Arc::new(ccr_rust::router::ThoughtSignatureCache::new()),
+        quota_tracker: std::sync::Arc::new(ccr_rust::quota::QuotaTracker::new()),
         shutdown_timeout: 30,
         debug_capture,
     };

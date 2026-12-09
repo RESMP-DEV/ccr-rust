@@ -300,6 +300,16 @@ pub struct Provider {
     #[serde(default, alias = "modelPricing")]
     pub model_pricing: HashMap<String, ModelPricing>,
 
+    /// Provider-level model alias map.
+    ///
+    /// Maps a requested model id to the upstream model id this provider
+    /// actually serves, so a retired model name can be aliased onto its
+    /// successor without changing client pins. The lookup happens at
+    /// dispatch time and takes precedence over the built-in canonicalization
+    /// rules. Every target must be listed in this provider's `models` list.
+    #[serde(default, rename = "modelMap", alias = "model_map")]
+    pub model_map: HashMap<String, String>,
+
     /// Upstream API protocol for this provider.
     ///
     /// - `openai` (default): send OpenAI-compatible `/chat/completions` requests.
@@ -619,6 +629,17 @@ pub struct RouterConfig {
     #[serde(rename = "ignoreDirect")]
     pub ignore_direct: bool,
 
+    /// Make explicit `provider,model` requests strict: only the requested
+    /// route is attempted, and no fallback tier can serve the request. The
+    /// caller can also opt in per request with the `x-ccr-strict-model` header
+    /// or the `strict:` model prefix. Unpinned requests still use the normal
+    /// tier chain. Cannot be combined with `ignoreDirect` (rejected at config
+    /// load): `ignoreDirect` disables the explicit routes this requires.
+    /// Default: false.
+    #[serde(default)]
+    #[serde(rename = "strictDirect")]
+    pub strict_direct: bool,
+
     /// Explicit tier ordering for cascading fallback.
     /// If present, overrides automatic tier construction from default/background/think.
     #[serde(default)]
@@ -658,6 +679,17 @@ pub struct RouterConfig {
     #[serde(rename = "retryBudgetPercent")]
     pub retry_budget_percent: u8,
 
+    /// Wall-clock cap on the whole per-request tier cascade, in milliseconds.
+    /// Unlike `retrySweeps.maxHoldMs`, which only governs re-sweeps and
+    /// exempts the first cascade, this bounds the first cascade too: once the
+    /// deadline passes the cascade stops starting new tiers, and each
+    /// attempt's first-event budget is clamped to the time remaining. It
+    /// bounds time-to-acquired-response, never an already-committed client
+    /// stream, which stays governed by `streamIdleTimeoutMs`. 0 disables it.
+    #[serde(default)]
+    #[serde(rename = "requestDeadlineMs")]
+    pub request_deadline_ms: u64,
+
     /// Conversation-provider stickiness. Disabled by default.
     #[serde(default)]
     #[serde(rename = "stickySessions")]
@@ -691,6 +723,159 @@ pub struct RouterConfig {
     #[serde(default)]
     #[serde(rename = "gpRouting")]
     pub gp_routing: GpRoutingRuntimeConfig,
+
+    /// Named external quota headroom sources polled in the background.
+    #[serde(default, rename = "quotaSources")]
+    pub quota_sources: HashMap<String, QuotaSourceConfig>,
+
+    /// Per-tier context and quota-reserve gates applied during candidate selection.
+    #[serde(default, rename = "tierGates")]
+    pub tier_gates: HashMap<String, TierGateConfig>,
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            default: String::new(),
+            background: None,
+            think: None,
+            model_aliases: HashMap::new(),
+            force_non_streaming: false,
+            ignore_direct: false,
+            strict_direct: false,
+            tiers: None,
+            strict_tier_order: false,
+            web_search: WebSearchConfig::default(),
+            tier_retries: HashMap::new(),
+            retry_sweeps: RetrySweepConfig::default(),
+            retry_budget_percent: default_retry_budget_percent(),
+            request_deadline_ms: 0,
+            sticky_sessions: StickySessionsConfig::default(),
+            hedging: HedgingConfig::default(),
+            presets: HashMap::new(),
+            batching: None,
+            top_k: None,
+            routing_temperature: None,
+            gp_routing: GpRoutingRuntimeConfig::default(),
+            quota_sources: HashMap::new(),
+            tier_gates: HashMap::new(),
+        }
+    }
+}
+
+/// Kind of external quota headroom source.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaSourceKind {
+    MinimaxRemainsPercent,
+    FileSnapshot,
+}
+
+/// Configuration for a single external quota headroom source.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaSourceConfig {
+    pub kind: QuotaSourceKind,
+
+    #[serde(default)]
+    pub url: Option<String>,
+
+    #[serde(default, rename = "apiKey", alias = "api_key")]
+    pub api_key: Option<String>,
+
+    #[serde(
+        default = "default_quota_poll_interval_ms",
+        rename = "pollIntervalMs",
+        alias = "poll_interval_ms"
+    )]
+    pub poll_interval_ms: u64,
+
+    #[serde(
+        default = "default_quota_stale_after_ms",
+        rename = "staleAfterMs",
+        alias = "stale_after_ms"
+    )]
+    pub stale_after_ms: u64,
+
+    #[serde(
+        default = "default_quota_request_timeout_ms",
+        rename = "requestTimeoutMs",
+        alias = "request_timeout_ms"
+    )]
+    pub request_timeout_ms: u64,
+
+    #[serde(default, rename = "snapshotFile", alias = "snapshot_file")]
+    pub snapshot_file: Option<String>,
+}
+
+/// Per-tier context and quota-reserve gate evaluated during candidate selection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TierGateConfig {
+    #[serde(default, rename = "maxPromptTokens", alias = "max_prompt_tokens")]
+    pub max_prompt_tokens: Option<u64>,
+
+    #[serde(default, rename = "quotaSource", alias = "quota_source")]
+    pub quota_source: Option<String>,
+
+    #[serde(
+        default,
+        rename = "minIntervalRemainingPct",
+        alias = "min_interval_remaining_pct"
+    )]
+    pub min_interval_remaining_pct: Option<f64>,
+
+    #[serde(
+        default,
+        rename = "minWeeklyRemainingPct",
+        alias = "min_weekly_remaining_pct"
+    )]
+    pub min_weekly_remaining_pct: Option<f64>,
+
+    #[serde(
+        default = "default_true",
+        rename = "bypassOnDirect",
+        alias = "bypass_on_direct"
+    )]
+    pub bypass_on_direct: bool,
+
+    #[serde(
+        default = "default_true",
+        rename = "bypassOnStrict",
+        alias = "bypass_on_strict"
+    )]
+    pub bypass_on_strict: bool,
+
+    #[serde(default, rename = "promoteToFront", alias = "promote_to_front")]
+    pub promote_to_front: bool,
+}
+
+impl Default for TierGateConfig {
+    fn default() -> Self {
+        Self {
+            max_prompt_tokens: None,
+            quota_source: None,
+            min_interval_remaining_pct: None,
+            min_weekly_remaining_pct: None,
+            bypass_on_direct: default_true(),
+            bypass_on_strict: default_true(),
+            promote_to_front: false,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_quota_poll_interval_ms() -> u64 {
+    60_000
+}
+
+fn default_quota_stale_after_ms() -> u64 {
+    300_000
+}
+
+fn default_quota_request_timeout_ms() -> u64 {
+    5_000
 }
 
 /// Per-tier retry limits and backoff configuration.
@@ -1084,6 +1269,26 @@ mod backoff_tests {
         )
         .unwrap();
         assert_eq!(router.retry_sweeps.max_hold_ms, 0);
+    }
+
+    #[test]
+    fn request_deadline_absent_means_disabled() {
+        let router: RouterConfig = serde_json::from_str(r#"{"default": "p,m"}"#).unwrap();
+        assert_eq!(router.request_deadline_ms, 0);
+    }
+
+    #[test]
+    fn request_deadline_parses_camel_case_field() {
+        let router: RouterConfig =
+            serde_json::from_str(r#"{"default": "p,m", "requestDeadlineMs": 1800000}"#).unwrap();
+        assert_eq!(router.request_deadline_ms, 1_800_000);
+    }
+
+    #[test]
+    fn request_deadline_zero_is_explicit_disabled() {
+        let router: RouterConfig =
+            serde_json::from_str(r#"{"default": "p,m", "requestDeadlineMs": 0}"#).unwrap();
+        assert_eq!(router.request_deadline_ms, 0);
     }
 
     #[test]
