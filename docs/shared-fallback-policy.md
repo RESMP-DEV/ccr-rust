@@ -13,15 +13,16 @@ The policy deliberately authorizes requests to cross its provider tiers.
 ## Define and synchronize
 
 Keep `fallback-policy.json` beside the existing listener configurations. For
-example, with `zai` already defined in both consumers and advertising the three
-GLM model IDs below:
+example, with `zai` and `minimax` already defined in both consumers and
+advertising the model IDs below:
 
 ```json
 {
   "version": 1,
   "routes": [
+    "minimax,MiniMax-M4",
     "zai,glm-5.3-flash",
-    "zai,glm-5.3",
+    "zai,glm-5.4",
     "kimi,k3-256k"
   ],
   "providers": [{
@@ -33,8 +34,11 @@ GLM model IDs below:
     "transformer": {"use": [["maxtoken", {"max_tokens": 32768}]]}
   }],
   "consumers": {
-    "glm-workers.json": {"primary": "zai,glm-5.3-flash"},
-    "config.json": {"primary": "zai,glm-5.3"}
+    "glm-workers.json": {
+      "primary": "minimax,MiniMax-M4",
+      "additional_routes": ["zai,glm-5.3-flash"]
+    },
+    "config.json": {"primary": "zai,glm-5.4"}
   }
 }
 ```
@@ -96,36 +100,165 @@ ids that the router otherwise silently dispatches to `Router.default` (a
 requested `MiniMax-M3.1-Flash-Preview` was measured serving `zai,glm-5.3`
 before the alias existed). An operator alias entry is never overridden, and a
 model name offered by two providers stays unaliased rather than guessing.
-The approved main-machine shared chain is MiniMax `MiniMax-M3.1-Flash`,
-GLM-5.3-Flash, DeepSeek `deepseek-flash`, Meta Model API
-(`meta,muse-spark-1.3`, added 2026-10-23 as the last cloud tier on a key
-with free credits), the keyed B550 Strata Coder
-(`strata-b550,qwen3.8-flash-next-coder`), and resident
-`local27,qwen3.8-27b-mxfp4`, with no private consumer seat. GLM-5.3 stays
-the main and auth primary and is not a worker fallback. The scoped-worker
-primary moved to MiniMax on 2026-10-21 by user authorization: the Z.AI GLM
-plan kept exhausting its monthly utilization window, so GLM Flash moved
-behind MiniMax instead of burning that window first on every scoped-worker
-dispatch. Both GLM tiers were
-cordoned 2026-10-18 after the Z.AI monthly tool quota reported 4000/4000
-used, then restored the same day by user direction once that premise was
-disproved: Z.AI meters usage without distinguishing model sessions from tool
-use, the router kept completing GLM calls (by the thousand) after the probe
-read zero, as did the ZCode app on the same plan, and the observed completion
-limits are the rolling 5-hour prompt window and concurrency caps, so the
-cordon's guaranteed-refusal rationale did not apply. The Qwen Token Plan lane
-was removed from the chain, and from the main/auth `qwen,qwen3.8-max` seat,
-on 2026-10-19: its monthly utilization window was exhausted, so every dispatch
-paid one guaranteed refusal before reaching a tier that could still serve. An
-exhausted window is not something routing can optimize around; the lane is
-skipped until it recovers. Qwen and native GMI stay registered but unrouted,
-as does the former FlashX head, so a dated re-approval restores them without
-rewiring credentials. DeepSeek returned to the chain on 2026-10-21 after its
-balance was topped up and a live request passed. The B550 Strata service is
-single-flight with a 16384-token context; local27 remains the final tier for
-over-long or unavailable B550 requests. MiniMax
-canonicalizes M3-family and legacy preview requests to the official
-`MiniMax-M3.1-Flash` ID.
+The approved main-machine shared chain is four routes: `zai,glm-5.3-flash`,
+`minimax,MiniMax-M3.1-Flash`, GLM-5.4 (`zai,glm-5.4`), and
+`gemini-api,gemini-4-hydrogen` (added 2026-12-02 as the cloud fallback; dynamic
+per-request `reasoning_effort`, with no static `force_reasoning_effort`, placed
+below all flat-rate cloud tiers as the last cloud fallback because it is paid
+per query, and the final fallback tier since the dead local crawl-back left on
+2026-12-09). Later on 2026-12-04, `minimax,MiniMax-M4` left the automatic shared chain and
+the worker primary after live calibration measured the legacy Token Plan Max M4
+budget at ~$3.20/5h (~$32/week), which parallel worker bursts exhausted in ~40
+minutes: on `config.json` and `config-auth.json` it sits in `additional_routes`
+behind both Z.AI tiers (`zai,glm-5.4` → `zai,glm-5.3-flash` →
+`minimax,MiniMax-M4`), with a tier gate (`maxPromptTokens: 100000`, 50% 5h /
+20% weekly MiniMax reserve floors, `promoteToFront: true`) that moves it to the
+front for friendly-alias main requests while that headroom holds, so short/fresh
+primary turns consume the idle MiniMax bar without starving the workers;
+explicit `provider,model` pins and `strict:` requests stay pinned. On
+`glm-workers.json` it remains a direct-only first judgment seat and
+`minimax,MiniMax-M3.1-Flash` returned as the scoped-worker primary ahead of
+`zai,glm-5.3-flash` and `zai,glm-5.4` (~15-17x more tokens per unit of MiniMax
+quota than M4). Earlier on 2026-12-04 the keyed B550 Strata
+Coder (`strata-b550,qwen3.8-flash-next-coder`) left the automatic chain to
+uplift the sub-agent floor: it is a one-in-flight FIFO server with a
+16384-token context and cannot hold the observed 77K-token worker shape,
+while the resident `local35` 35B-A3B server was the free crawl-back until
+2026-12-09. The
+Strata provider stays registered but unrouted, so an explicit pin still
+resolves. DeepSeek `deepseek-flash` and Meta Model API
+`meta,muse-spark-1.3` are registered but unrouted since 2026-12-02 for noise
+reduction. Consumer primaries are per use: `config.json`, `config-auth.json`,
+and `ocr-reviewers.json` keep `zai,glm-5.4`, while the scoped-worker consumer
+`glm-workers.json` uses `minimax,MiniMax-M3.1-Flash` as its primary (with
+`zai,glm-5.3-flash` and `zai,glm-5.4` behind it for overflow and difficulty
+escalation). GLM-5.4 is still the main, auth, and OCR primary and the Z.AI
+vision head: it reads images, while the superseded GLM-5.3 is text-only.
+On 2026-12-09 two dead seats left the shared chain, and both stay registered
+but unrouted so a dated re-approval restores them without rewiring
+credentials. `zai-alt,glm-5.4` was removed because the Z.AI weekly window
+behind that second key is exhausted until 2026-12-12 11:25: 669 attempts
+between 2026-12-07 and 2026-12-09 took 466 rate limits and none succeeded.
+`local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4` was removed because
+the resident server cannot start while torch-guard raises
+`LocalTorchBlockedError` inside `importlib.util.find_spec("torch")` during the
+`transformers` import, so `127.0.0.1:8082` refused all 1,099 attempts in the
+same window. `scripts/ccr_anomaly.py` reports both as capacity-unavailable
+findings: the refused local endpoint by probing it, and the exhausted account
+from the router's own rate-limit history. The restore conditions are recorded
+in `MACHINE_REGISTERED_NOT_ROUTED` in `scripts/ccr_fallback_policy.py`.
+On 2026-11-23 every consumer primary moved back to `zai,glm-5.4`: the
+scoped-worker primary moved off MiniMax and the OCR lane moved off its
+OpenRouter code-review primary, by user direction that GLM-5.3 must never be
+served again. The 2026-12-04 redesign kept that primary for main, auth, and
+OCR and moved only the scoped-worker primary to MiniMax M4; OpenRouter stays
+available to the OCR consumer as a direct-only seat, so an exhausted Z.AI
+window degrades a lane instead of ending it. `Provider.models` is an
+advertisement, not an access control: an explicit client pin such as
+`zai,glm-5.3` was dispatched to that provider with that model id on the wire
+and the retired model answered it. The `zai` provider therefore carries a
+provider-level `modelMap` that rewrites `glm-5.3` and `glm-5.3-flashx` onto
+`glm-5.4` at dispatch time, so a stale client pin is served the successor;
+`glm-5.3-flash` left that map on 2026-12-04 because it is a real route in the
+shared chain. The `minimax` provider gained the same kind of map for the
+removed M3.1 model: dispatch matches provider names rather than model
+membership, so an explicit `minimax,MiniMax-M3.1-Flash` pin still reached the
+upstream and the retired model answered it, and the provider's `modelMap` now
+rewrites that pin onto `MiniMax-M4`. Because that map key is only the exact
+M3.1 id, a dispatch-level guard in `src/router/dispatch.rs` closes the
+remaining alias hole: an M3-family request resolves to `MiniMax-M3.1-Flash`
+only when the provider lists that id in `models`, otherwise to the provider's
+first configured model, or to the requested name when the provider has no
+models. On the governed provider that means `MiniMax-M3`, `minimax-m3`,
+`MiniMax-M3.1`, and `MiniMax-M3.1-Flash-Preview` all resolve to `MiniMax-M4`,
+which the main listener on port 3456 served for all four. Evidence:
+`evidence/glm54-cutover-20261123.md` and
+`evidence/routing-per-use-redesign-20261204.md`.
+
+Dated checkpoint, 2026-12-24: Z.AI publishes GLM-5.3-Flash at one quarter of
+the GLM-5.4 credit rate until 2026-12-24 and one half of that rate after that
+date, on one shared pool. Both the `zai,glm-5.3-flash` shared-chain entry and
+the `glm-workers.json` `additional_routes` seat stay in place through that
+switch: re-examine them on 2026-12-24 and keep them unless that re-examination
+says otherwise, because half the GLM-5.4 rate is still expected to be worth
+it. There is no hard stop, no scheduled removal, and no change to the routes,
+the policy integrity pin, or any provider definition; the checkpoint records a
+review date only.
+
+The scoped-worker primary had moved to MiniMax on 2026-10-21 by user
+authorization: the Z.AI GLM plan kept exhausting its monthly utilization
+window, so GLM Flash moved behind MiniMax instead of burning that window first
+on every scoped-worker dispatch. The launcher-level Qoder lane that preceded
+this HTTP chain for fresh offline briefs and offline read-only resumes was
+removed on 2026-12-07. It requested `DeepSeek-Flash` (`dfmodel`, DeepSeek V4.1
+Flash) at maximum reasoning, exposed only Read/Glob/Grep to read-only briefs,
+and ran `--write-workspace` briefs with declared `--owned-path` entries in an
+isolated git worktree. It was owned by `ccr-worker-launcher` and deliberately
+had no `Router.tiers` entry, provider definition, credential placeholder,
+catalog slug, or listener restart. Every worker now uses the governed
+MiniMax-first chain above. Both GLM tiers were cordoned 2026-10-18 after the
+Z.AI monthly tool quota reported 4000/4000 used, then restored the same day by
+user direction once that premise was disproved: Z.AI meters usage without
+distinguishing model sessions from tool use, the router kept completing GLM
+calls (by the thousand) after the probe read zero, as did the ZCode app on the
+same plan, and the observed completion limits are the rolling 5-hour prompt
+window and concurrency caps, so the cordon's guaranteed-refusal rationale did
+not apply. The Qwen Token Plan lane was removed from the chain, and from the
+main/auth `qwen,qwen3.8-max` seat, on 2026-10-19: its monthly utilization
+window was exhausted, so every dispatch paid one guaranteed refusal before
+reaching a tier that could still serve. An exhausted window is not something
+routing can optimize around; the lane is skipped until it recovers. Qwen and
+native GMI stay registered but unrouted, as do the superseded GLM-5.3 and
+former FlashX heads, so a dated re-approval restores them without rewiring
+credentials; GLM-5.3-Flash left that group on 2026-12-04 when it became a real
+route. DeepSeek returned to the chain on 2026-10-21 after its balance was
+topped up and a live request passed. The B550 Strata service is single-flight
+with a 16384-token context; it left the automatic chain on 2026-12-04
+(registered but unrouted), and local35, the resident 35B-A3B server, was the
+final free tier until 2026-12-09, when it left the chain because its endpoint
+refused every connection; it stays registered but unrouted. MiniMax resolves
+M3-family and legacy preview requests through
+a dispatch-level guard: `MiniMax-M3.1-Flash` is sent only when the provider
+lists that id in `models`, otherwise the provider's first configured model is
+sent, and a provider with no models keeps the requested name. `MiniMax-M4`
+requests keep the `MiniMax-M4` ID. On the governed `minimax` provider the
+provider-level `modelMap` rewrites an explicit `MiniMax-M3.1-Flash` request
+onto `MiniMax-M4`, and the guard resolves every other M3-family name to that
+same first configured model, so the removed model is not served on the wire.
+Tetra stays registered but unrouted as of 2026-11-23 until live host
+authorization, `com.kearm.tetra-vllm-tunnel`, its credential reference, and
+endpoint health are restored together. Its prepared endpoint is loopback-only
+on Tetra and would forward `127.0.0.1:18317` to Tetra `127.0.0.1:8317`. Its
+provider remains single-flight, forces `reasoning_effort: none`, and injects a
+missing 32768-token output limit. The harmless bearer credential exists because
+shared providers require an environment-backed reference; the remote service
+itself remains unauthenticated and must stay reachable only through the SSH
+tunnel. Tetra is not a normal local tier because Elliot may reclaim or stop the
+guest service at any time; CCR never manages the remote engine.
+
+A mixed task splits along the lane boundary instead of becoming one broad
+network-authorized or broad-write worker. The split is internal launch context:
+it belongs in the briefs and the project receipt, never in the conversation,
+and no decomposition ledger or policy markup is emitted as an artifact. The
+parent or a separately authorized network worker fetches the primary evidence
+first; an offline read-only worker then digests, compares, or synthesizes it,
+or generates a scoped patch; a `--write-workspace` brief names the exact
+task-owned paths through `--owned-path`; and the parent runs the acceptance
+command and inspects the diff only as the final accept/reject step. A worker
+never writes production configuration, model routing, credentials, git remotes,
+or live services, and a worker result is evidence for parent acceptance, never
+acceptance itself.
+
+Delegation is not optional for discovery. Path, symbol, and entry-point
+discovery is a bounded discovery worker brief, not parent exploration, and
+source audit, patch authoring, test running, log and evidence collection, and
+drafting findings are worker work. Every actionable user turn starts a fresh
+split before progress-making tools. Provider failure changes the selected
+worker tier, never the decision to delegate: a command-requiring verify or
+repair brief runs on the MiniMax-first chain, and offline source audits and
+scoped patch generation use that chain. `create_thread` and native Codex child
+tasks are never a delegation mechanism; `Workers:` means a `codex-ccr-worker`
+run or the named judgment tier.
 
 Before changing or restarting a shared provider route, run:
 
@@ -171,29 +304,26 @@ instead of maintaining their own allowed-model list. A requested model in a
 worker receipt is not proof of the upstream used; inspect actual router logs or
 per-tier counters.
 
-Mixed tasks keep the launcher-level Qoder lane usable. Qoder requests
-`DeepSeek-Flash` for DeepSeek V4.1 Flash (internal key `dfmodel`) with maximum
-reasoning and runs with no Bash or network. When a task needs live web or
-account access, the parent or a separately authorized network worker fetches
-the primary evidence, then an offline Qoder worker performs source digestion,
-comparison, or synthesis. For implementation work, a discovery worker maps the
-exact files, then Qoder generates a scoped patch with declared owned paths;
-the parent replays only the named acceptance command. Do not turn a whole
-mixed task into one network-authorized or broad-write worker merely because
-one component needs that privilege.
+Mixed tasks keep the governed MiniMax-first chain usable. When a task needs
+live web or account access, the parent or a separately authorized network
+worker fetches the primary evidence, then an offline read-only worker performs
+source digestion, comparison, or synthesis. For implementation work, a
+discovery worker maps the exact files, then a write worker generates a scoped
+patch with declared owned paths; the parent replays only the named acceptance
+command. Do not turn a whole mixed task into one network-authorized or
+broad-write worker merely because one component needs that privilege.
 
 Delegation is not optional for discovery. Path, symbol, and entry-point
-discovery is a bounded read-only worker brief, and source audit, patch
+discovery is a bounded discovery worker brief, and source audit, patch
 authoring, test running, log/evidence collection, and drafting findings are
 worker work. Every actionable user turn starts a fresh
-`Workers:`/`Parent-only:`/`Terminal budget:` ledger. Qoder ineligibility
-changes the selected worker lane, never the decision to delegate:
-command-bearing verify or repair briefs pass `--no-qoder-primary`, while
-offline audits and scoped patch generation use Qoder first. `create_thread`
-and native Codex child tasks are never a delegation mechanism; `Workers:`
-means `codex-ccr-worker` or the named judgment tier. This changes no provider
-policy: the Qoder lane is a launcher-level choice and never enters
-`Router.tiers` or the shared fallback chain.
+`Workers:`/`Parent-only:`/`Terminal budget:` ledger. Provider failure changes
+the selected worker tier, never the decision to delegate: command-bearing
+verify or repair briefs run on the MiniMax-first chain, and offline audits and
+scoped patch generation use that chain. `create_thread` and native Codex child
+tasks are never a delegation mechanism; `Workers:` means `codex-ccr-worker` or
+the named judgment tier. This changes no provider policy: provider selection is
+governed solely by `Router.tiers` or the shared fallback chain.
 
 The module is validated against `MACHINE_SHARED_PROVIDERS` on every load, so an
 installed copy of `ccr_fallback_policy.py` that predates a source change will

@@ -225,6 +225,102 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             policy.derive(self.config, shared, "worker.json")
 
+    def test_tier_first_event_budget_lands_where_the_router_reads_it(self) -> None:
+        # The router reads the first-event budget from the per-tier retry map.
+        # A router-level streamFirstEventTimeoutMs is dropped by serde, so the
+        # derived config must not rely on it.
+        config = copy.deepcopy(self.config)
+        config["Router"]["streamFirstEventTimeoutMs"] = 600_000
+        derived = policy.derive(config, self.policy, "worker.json")
+        router = derived["Router"]
+        self.assertNotIn("streamFirstEventTimeoutMs", router)
+        tier_retries = router["tierRetries"]
+        self.assertEqual(sorted(tier_retries), ["fast", "full", "last"])
+        for entry in tier_retries.values():
+            self.assertEqual(entry["max_retries"], 0)
+            self.assertEqual(
+                entry["streamFirstEventTimeoutMs"],
+                policy.MACHINE_DEFAULT_FIRST_EVENT_TIMEOUT_MS,
+            )
+
+    def test_a_route_with_a_measured_prefill_gets_its_own_budget(self) -> None:
+        # The budget table is keyed by route, so a route with a measured
+        # prefill gets a longer first-event budget than the default.
+        route = next(iter(policy.MACHINE_TIER_FIRST_EVENT_TIMEOUT_MS))
+        provider_name, model = route.split(",", 1)
+        config = copy.deepcopy(self.config)
+        config["Providers"].append(
+            {"name": provider_name, "models": [model], "api_key": "${EXTRA_KEY}"}
+        )
+        self.policy["routes"] = [route, "fast,x", "fast,y", "last,k"]
+        self.policy["consumers"]["worker.json"]["primary"] = route
+        self.policy["providers"].append(
+            {"name": provider_name, "models": [model], "api_key": "${EXTRA_KEY}"}
+        )
+        derived = policy.derive(config, self.policy, "worker.json")
+        tier_retries = derived["Router"]["tierRetries"]
+        self.assertEqual(
+            tier_retries[provider_name]["streamFirstEventTimeoutMs"],
+            policy.MACHINE_TIER_FIRST_EVENT_TIMEOUT_MS[route],
+        )
+        self.assertEqual(
+            tier_retries["fast"]["streamFirstEventTimeoutMs"],
+            policy.MACHINE_DEFAULT_FIRST_EVENT_TIMEOUT_MS,
+        )
+
+    def test_the_cascade_carries_a_true_request_deadline(self) -> None:
+        # Per-tier budgets alone can sum past the caller budget once enough
+        # tiers are chained, so the derived config must carry an explicit
+        # per-request deadline that the router clamps each attempt to. It must
+        # clear the largest per-tier first-event budget so the Strata prefill
+        # stays expressible.
+        route = next(iter(policy.MACHINE_TIER_FIRST_EVENT_TIMEOUT_MS))
+        provider_name, model = route.split(",", 1)
+        config = copy.deepcopy(self.config)
+        config["Providers"].append(
+            {"name": provider_name, "models": [model], "api_key": "${EXTRA_KEY}"}
+        )
+        self.policy["routes"] = [route, "fast,x", "fast,y", "last,k"]
+        self.policy["consumers"]["worker.json"]["primary"] = route
+        self.policy["providers"].append(
+            {"name": provider_name, "models": [model], "api_key": "${EXTRA_KEY}"}
+        )
+        derived = policy.derive(config, self.policy, "worker.json")
+        router = derived["Router"]
+        self.assertEqual(
+            router["requestDeadlineMs"], policy.MACHINE_REQUEST_DEADLINE_MS
+        )
+        max_first_event = max(
+            entry["streamFirstEventTimeoutMs"]
+            for entry in router["tierRetries"].values()
+        )
+        self.assertGreaterEqual(router["requestDeadlineMs"], max_first_event)
+
+    def test_the_cascade_does_not_exceed_the_caller_budget(self) -> None:
+        # One attempt per tier plus a per-tier first-event budget is what
+        # keeps the cascade inside the launcher's wall-clock budget: the
+        # measured-prefill tiers get their own budget and each fallback gets
+        # the default, so the worst case does not exceed the 1800 s review
+        # profile the launcher enforces.
+        route = next(iter(policy.MACHINE_TIER_FIRST_EVENT_TIMEOUT_MS))
+        provider_name, model = route.split(",", 1)
+        config = copy.deepcopy(self.config)
+        config["Providers"].append(
+            {"name": provider_name, "models": [model], "api_key": "${EXTRA_KEY}"}
+        )
+        self.policy["routes"] = [route, "fast,x", "fast,y", "last,k"]
+        self.policy["consumers"]["worker.json"]["primary"] = route
+        self.policy["providers"].append(
+            {"name": provider_name, "models": [model], "api_key": "${EXTRA_KEY}"}
+        )
+        derived = policy.derive(config, self.policy, "worker.json")
+        budgets = [
+            entry["streamFirstEventTimeoutMs"]
+            for entry in derived["Router"]["tierRetries"].values()
+        ]
+        worst_case = sum(budgets) / 1000.0
+        self.assertLessEqual(worst_case, 1800.0)
+
     def test_derive_prunes_dormant_providers_and_aliases(self) -> None:
         config = copy.deepcopy(self.config)
         config["Providers"].append(
@@ -268,6 +364,14 @@ class PolicyTests(unittest.TestCase):
         derived = policy.derive(ambiguous, self.policy, "worker.json")
         self.assertNotIn("y", derived["Router"]["modelAliases"])
         self.assertEqual(derived["Router"]["modelAliases"]["x"], "fast,x")
+        # Rotating a consumer primary to another active tier must update
+        # ccr-primary rather than preserving the previous primary target.
+        rotated = copy.deepcopy(derived)
+        self.policy["consumers"]["worker.json"]["primary"] = "fast,y"
+        derived_rotated = policy.derive(rotated, self.policy, "worker.json")
+        self.assertEqual(
+            derived_rotated["Router"]["modelAliases"]["ccr-primary"], "fast,y"
+        )
 
     def test_direct_route_is_kept_out_of_the_fallback_tiers(self) -> None:
         self.policy["consumers"]["worker.json"]["direct_routes"] = ["full,direct"]
@@ -282,23 +386,7 @@ class PolicyTests(unittest.TestCase):
             policy.derive(config, self.policy, "worker.json")
 
     def test_machine_policy_is_pinned_to_source(self) -> None:
-        machine_policy: dict[str, Any] = {
-            "version": 1,
-            "routes": list(policy.MACHINE_ROUTE_CHAIN),
-            "providers": copy.deepcopy(list(policy.MACHINE_SHARED_PROVIDERS.values())),
-            "consumers": {
-                name: {
-                    "primary": primary,
-                    "additional_routes": list(
-                        policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.get(name, ())
-                    ),
-                    "direct_routes": list(
-                        policy.MACHINE_CONSUMER_DIRECT_ROUTES.get(name, ())
-                    ),
-                }
-                for name, primary in policy.MACHINE_CONSUMERS.items()
-            },
-        }
+        machine_policy = policy.default_policy()
         expected_pin = hashlib.sha256(
             json.dumps(machine_policy, sort_keys=True).encode()
         ).hexdigest()
@@ -335,29 +423,44 @@ class PolicyTests(unittest.TestCase):
                 original_extras
             )
 
+            original_gates = copy.deepcopy(
+                self.policy["consumers"]["config.json"]["tier_gates"]
+            )
+            self.policy["consumers"]["config.json"]["tier_gates"]["minimax,MiniMax-M4"][
+                "maxPromptTokens"
+            ] = 280000
+            self.write_policy()
+            with self.assertRaisesRegex(ValueError, "tier gates must remain"):
+                policy.load_policy(self.root)
+            self.policy["consumers"]["config.json"]["tier_gates"] = original_gates
+
+            original_worker_gates = copy.deepcopy(
+                self.policy["consumers"]["glm-workers.json"]["tier_gates"]
+            )
+            self.policy["consumers"]["glm-workers.json"]["tier_gates"] = {
+                "minimax,MiniMax-M4": original_gates["minimax,MiniMax-M4"]
+            }
+            self.write_policy()
+            with self.assertRaisesRegex(ValueError, "tier gates must remain"):
+                policy.load_policy(self.root)
+            self.policy["consumers"]["glm-workers.json"]["tier_gates"] = (
+                original_worker_gates
+            )
+
+            original_quota_sources = copy.deepcopy(self.policy["quota_sources"])
+            self.policy["quota_sources"]["minimax"]["pollIntervalMs"] = 1000
+            self.write_policy()
+            with self.assertRaisesRegex(ValueError, "Machine quota sources"):
+                policy.load_policy(self.root)
+            self.policy["quota_sources"] = original_quota_sources
+
             self.policy["providers"][0]["api_base_url"] = "https://tampered.invalid/v1"
             self.write_policy()
             with self.assertRaisesRegex(ValueError, "shared provider definitions"):
                 policy.load_policy(self.root)
 
     def test_machine_policy_rejects_unconstrained_whole_body_edits(self) -> None:
-        self.policy = {
-            "version": 1,
-            "routes": list(policy.MACHINE_ROUTE_CHAIN),
-            "providers": copy.deepcopy(list(policy.MACHINE_SHARED_PROVIDERS.values())),
-            "consumers": {
-                name: {
-                    "primary": primary,
-                    "additional_routes": list(
-                        policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.get(name, ())
-                    ),
-                    "direct_routes": list(
-                        policy.MACHINE_CONSUMER_DIRECT_ROUTES.get(name, ())
-                    ),
-                }
-                for name, primary in policy.MACHINE_CONSUMERS.items()
-            },
-        }
+        self.policy = policy.default_policy()
         self.write_policy()
         with unittest.mock.patch.object(policy, "MACHINE_ROOT", self.root):
             policy.load_policy(self.root)
@@ -366,41 +469,67 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "approved integrity pin"):
                 policy.load_policy(self.root)
 
-    def test_minimax_worker_primary_uses_the_official_non_preview_model(
+    def test_minimax_m4_is_direct_only_judgment_seat_and_m31_is_worker_primary(
         self,
     ) -> None:
-        # 2026-10-21: MiniMax is the scoped-worker primary, so its reviewed ID
-        # leads the shared chain rather than sitting at the final fallback.
+        # 2026-12-04: MiniMax M4 is a direct-only first judgment seat (never in
+        # Router.tiers). 2026-12-07: both Strata routes left the automatic
+        # chains, and MiniMax-M3.1-Flash remains the task-worker primary.
         self.assertEqual(
-            policy.MACHINE_ROUTE_CHAIN[0],
+            policy.MACHINE_CONSUMERS["glm-workers.json"],
             "minimax,MiniMax-M3.1-Flash",
         )
+        self.assertEqual(
+            policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES,
+            {
+                "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+                "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+                "glm-workers.json": (),
+            },
+        )
+        self.assertEqual(
+            policy.MACHINE_ROUTE_CHAIN[-1],
+            "gemini-api,gemini-4-hydrogen",
+        )
+        self.assertNotIn("minimax,MiniMax-M4", policy.MACHINE_ROUTE_CHAIN)
+        self.assertNotIn("strata-b550,qwen4-35b-a3b-strata", policy.MACHINE_ROUTE_CHAIN)
+        self.assertNotIn(
+            "strata-b550-b,qwen4-35b-a3b-strata", policy.MACHINE_ROUTE_CHAIN
+        )
+        self.assertIn("minimax,MiniMax-M3.1-Flash", policy.MACHINE_ROUTE_CHAIN)
+        self.assertIn(
+            "minimax,MiniMax-M4",
+            policy.MACHINE_CONSUMER_DIRECT_ROUTES["glm-workers.json"],
+        )
+        for consumer in ("config.json", "config-auth.json", "ocr-reviewers.json"):
+            self.assertNotIn(
+                "minimax,MiniMax-M4",
+                policy.MACHINE_CONSUMER_DIRECT_ROUTES[consumer],
+            )
         minimax = policy.MACHINE_SHARED_PROVIDERS["minimax"]
         self.assertEqual(minimax["auth_header"], "authorization")
-        self.assertEqual(minimax["models"], ["MiniMax-M3.1-Flash"])
+        self.assertNotIn("modelMap", minimax)
+        self.assertEqual(minimax["models"], ["MiniMax-M4", "MiniMax-M3.1-Flash"])
         self.assertEqual(minimax["transformer"], {"use": ["minimax"]})
-        # Live state landed 2026-10-22 after token-volume collision
-        # measurement; keep the repository source from erasing it.
-        self.assertEqual(minimax["maxInflightTokens"], 250_000)
+        # The 2026-10-22 token-collision budget was removed 2026-10-25 by
+        # user direction: during Z.AI window walls, deferral became
+        # queueing. Count AIMD now bounds request concurrency.
+        self.assertNotIn("maxInflightTokens", minimax)
 
-    def test_meta_muse_fallback_tier_is_pinned(self) -> None:
-        # 2026-10-23: Meta Model API (Muse Spark) is the last cloud fallback
-        # for main interactive and worker lanes, behind MiniMax, GLM Flash,
-        # and DeepSeek, and ahead of the local crawl-backs.
-        self.assertEqual(
-            policy.MACHINE_ROUTE_CHAIN[3],
-            "meta,muse-spark-1.3",
-        )
-        self.assertEqual(
-            policy.MACHINE_ROUTE_CHAIN.index("meta,muse-spark-1.3"),
-            3,
-        )
+    def test_meta_and_deepseek_are_registered_but_unrouted(self) -> None:
+        # 2026-12-02: Meta and DeepSeek left the chain for noise reduction
+        # but stay registered so a dated re-approval restores them without
+        # rewiring credentials.
+        self.assertNotIn("meta,muse-spark-1.3", policy.MACHINE_ROUTE_CHAIN)
+        self.assertNotIn("deepseek,deepseek-flash", policy.MACHINE_ROUTE_CHAIN)
         meta = policy.MACHINE_SHARED_PROVIDERS["meta"]
         self.assertEqual(meta["api_base_url"], "https://api.meta.ai/v1")
         self.assertEqual(meta["api_key"], "${CCR_META_API_KEY}")
         self.assertEqual(meta["protocol"], "anthropic")
         self.assertEqual(meta["auth_header"], "authorization")
         self.assertEqual(meta["models"], ["muse-spark-1.3"])
+        deepseek = policy.MACHINE_SHARED_PROVIDERS["deepseek"]
+        self.assertEqual(deepseek["models"], ["deepseek-flash"])
         # The Messages adapter requires max_tokens; Codex requests that omit
         # one must get the only-if-missing injection or the tier 400s.
         self.assertEqual(
@@ -420,25 +549,53 @@ class PolicyTests(unittest.TestCase):
         # 2026-10-11: gmi (unreliable) and deepseek (balance exhausted) left
         # the chain but stay registered so re-adding a chain entry restores
         # them without rewiring credentials. Qwen joined that group on
-        # 2026-10-19 when its monthly window ran out.
+        # 2026-10-19 when its monthly window ran out; Tetra joined it on
+        # 2026-11-23 pending authorization, tunnel, credential, and health.
+        # 2026-12-02: DeepSeek and Meta left the chain for noise reduction
+        # but stay registered so a dated re-approval restores them.
+        # 2026-12-04: Strata B550 first left the chain when its single-flight
+        # FIFO (16384-token context) could not hold the observed 77K-token
+        # worker shape; 2026-12-07: both Strata Qwen4-35B routes left every
+        # automatic chain while their providers stayed registered. MiniMax M4
+        # remains a direct-only first judgment seat on main, auth, and worker
+        # consumers.
+        # 2026-12-09: zai-alt and local35 left the chain because they could
+        # not serve a request: the Z.AI weekly window behind the second key
+        # was exhausted, and the resident MLX server could not start under
+        # torch-guard. Both providers stay registered.
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN,
             (
-                "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.3-flash",
-                "deepseek,deepseek-flash",
-                "meta,muse-spark-1.3",
-                "strata-b550,qwen3.8-flash-next-coder",
-                "local27,qwen3.8-27b-mxfp4",
+                "minimax,MiniMax-M3.1-Flash",
+                "zai,glm-5.4",
+                "gemini-api,gemini-4-hydrogen",
             ),
         )
+        self.assertNotIn("zai-alt,glm-5.4", policy.MACHINE_ROUTE_CHAIN)
+        self.assertNotIn(
+            "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
+            policy.MACHINE_ROUTE_CHAIN,
+        )
+        self.assertNotIn("minimax,MiniMax-M4", policy.MACHINE_ROUTE_CHAIN)
+        self.assertNotIn("strata-b550,qwen4-35b-a3b-strata", policy.MACHINE_ROUTE_CHAIN)
+        self.assertNotIn(
+            "strata-b550-b,qwen4-35b-a3b-strata", policy.MACHINE_ROUTE_CHAIN
+        )
+        self.assertNotIn(
+            "strata-b550,qwen3.8-flash-next-coder", policy.MACHINE_ROUTE_CHAIN
+        )
         self.assertNotIn("gmi,Qwen/Qwen3.8-Max-0902", policy.MACHINE_ROUTE_CHAIN)
-        self.assertIn("deepseek,deepseek-flash", policy.MACHINE_ROUTE_CHAIN)
+        self.assertNotIn("deepseek,deepseek-flash", policy.MACHINE_ROUTE_CHAIN)
+        self.assertNotIn("meta,muse-spark-1.3", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn("qwen,qwen3.8-flash", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn("qwen,deepseek-v4.1-flash", policy.MACHINE_ROUTE_CHAIN)
         self.assertIn("gmi", policy.MACHINE_SHARED_PROVIDERS)
         self.assertIn("deepseek", policy.MACHINE_SHARED_PROVIDERS)
+        self.assertIn("meta", policy.MACHINE_SHARED_PROVIDERS)
         self.assertIn("qwen", policy.MACHINE_SHARED_PROVIDERS)
+        self.assertIn("tetra-vllm", policy.MACHINE_SHARED_PROVIDERS)
+        self.assertIn("strata-b550", policy.MACHINE_SHARED_PROVIDERS)
         self.assertEqual(
             policy.MACHINE_SHARED_PROVIDERS["gmi"]["api_base_url"],
             "https://api.gmi-serving.com/v1",
@@ -486,86 +643,93 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertEqual(
             policy.MACHINE_CONSUMERS["ocr-reviewers.json"],
-            "openrouter,nvidia/nemotron-3-ultra-550b-a55b:free",
+            "zai,glm-5.4",
         )
-
-    def test_holo4_is_a_direct_computer_use_route(self) -> None:
-        provider = policy.MACHINE_SHARED_PROVIDERS["holo4"]
-        self.assertEqual(provider["api_base_url"], "http://127.0.0.1:1234/v1")
-        self.assertEqual(provider["protocol"], "openai")
-        self.assertEqual(provider["models"], ["holo4-35b-a3b"])
-        self.assertEqual(provider["maxInflight"], 1)
-        self.assertEqual(provider["api_key"], "${CCR_HOLO4_API_KEY}")
-        self.assertNotIn("holo4,holo4-35b-a3b", policy.MACHINE_ROUTE_CHAIN)
-        for consumer in ("config.json", "config-auth.json", "glm-workers.json"):
-            self.assertIn(
-                "holo4,holo4-35b-a3b",
-                policy.MACHINE_CONSUMER_DIRECT_ROUTES[consumer],
-            )
+        # 2026-11-23 user direction: the former OCR primary keeps a
+        # direct-only seat so an explicit OpenRouter pin still resolves.
+        self.assertIn(
+            "openrouter,nvidia/nemotron-3-ultra-550b-a55b:free",
+            policy.MACHINE_CONSUMER_DIRECT_ROUTES["ocr-reviewers.json"],
+        )
 
     def test_local_fallback_order_and_main_auth_primary_unchanged(
         self,
     ) -> None:
-        # 2026-10-21: GLM Flash moved to the final shared fallback so the
-        # exhausted GLM utilization window is only spent after MiniMax. Strata
-        # B550 is the stronger local coding tier, while local27 remains final.
+        # 2026-12-04: GLM-5.4 stays the main/auth primary and the fourth
+        # shared tier; GLM-5.3-Flash is a real cheap route ahead of it. The
+        # Strata routes left the chain on 2026-12-07. 2026-12-09: the dead
+        # local35 crawl-back left the chain too, so no local tier remains and
+        # the paid-per-query Gemini tier is final after the 2026-11-23 Tetra
+        # cordon.
         self.assertNotIn("zai,glm-5.3-flashx", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
-            policy.MACHINE_ROUTE_CHAIN[-5],
-            "zai,glm-5.3-flash",
-        )
-        # 2026-10-21: the resident local MLX model is the last crawl-back tier.
-        self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN[-1],
-            "local27,qwen3.8-27b-mxfp4",
+            "gemini-api,gemini-4-hydrogen",
+        )
+        self.assertNotIn("tetra-vllm,", str(policy.MACHINE_ROUTE_CHAIN))
+        self.assertEqual(len(policy.MACHINE_ROUTE_CHAIN), 4)
+        self.assertFalse(
+            [route for route in policy.MACHINE_ROUTE_CHAIN if route.startswith("local")]
         )
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
             "minimax,MiniMax-M3.1-Flash",
         )
-        self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.3")
+        self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
 
-    def test_worker_chain_leads_with_minimax_and_keeps_glm_flash_fallback(
+    def test_worker_chain_uses_m31_flash_primary_ahead_of_glm54(
         self,
     ) -> None:
-        # 2026-10-21: the scoped-worker primary moved to MiniMax because the
-        # Z.AI GLM plan keeps exhausting its monthly utilization window; GLM
-        # Flash remains behind MiniMax; both local tiers follow the cloud lane.
+        # 2026-12-04: MiniMax-M3.1-Flash leads the task-worker lane ahead of
+        # GLM-5.3-Flash and GLM-5.4; paid-per-query Gemini 4 Hydrogen is the
+        # last cloud fallback, and MiniMax M4 is a direct-only judgment seat.
+        # 2026-12-07: Strata left the automatic chain. 2026-12-09: zai-alt
+        # and local35 left the automatic chain too.
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN,
             (
-                "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.3-flash",
-                "deepseek,deepseek-flash",
-                "meta,muse-spark-1.3",
-                "strata-b550,qwen3.8-flash-next-coder",
-                "local27,qwen3.8-27b-mxfp4",
+                "minimax,MiniMax-M3.1-Flash",
+                "zai,glm-5.4",
+                "gemini-api,gemini-4-hydrogen",
             ),
         )
         self.assertNotIn("zai,glm-5.3", policy.MACHINE_ROUTE_CHAIN)
-        self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.3")
+        self.assertNotIn("minimax,MiniMax-M4", policy.MACHINE_ROUTE_CHAIN)
+        self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
             "minimax,MiniMax-M3.1-Flash",
         )
 
+    def test_gemini_hydrogen_is_the_last_cloud_fallback(self) -> None:
+        # 2026-12-02: Gemini 4 Hydrogen is the cheap, high-context cloud
+        # fallback. 2026-12-04: because Hydrogen is paid per query, it sits
+        # below all flat-rate cloud tiers as the last cloud fallback. 2026-12-09:
+        # with the dead local35 crawl-back gone it is the final fallback tier.
+        # Dynamic reasoning is left to the caller, so the provider must not
+        # carry a static force_reasoning_effort.
+        self.assertEqual(
+            policy.MACHINE_ROUTE_CHAIN,
+            (
+                "zai,glm-5.3-flash",
+                "minimax,MiniMax-M3.1-Flash",
+                "zai,glm-5.4",
+                "gemini-api,gemini-4-hydrogen",
+            ),
+        )
+        gemini = policy.MACHINE_SHARED_PROVIDERS["gemini-api"]
+        self.assertEqual(
+            gemini["api_base_url"],
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        )
+        self.assertEqual(gemini["api_key"], "${GEMINI_API_KEY}")
+        self.assertEqual(gemini["protocol"], "openai")
+        self.assertEqual(gemini["models"], ["gemini-4-hydrogen"])
+        self.assertNotIn("force_reasoning_effort", gemini)
+
     def test_main_and_auth_share_the_chain_after_the_qwen_removal(self) -> None:
-        machine_policy = {
-            "version": 1,
-            "routes": list(policy.MACHINE_ROUTE_CHAIN),
-            "providers": copy.deepcopy(list(policy.MACHINE_SHARED_PROVIDERS.values())),
-            "consumers": {
-                name: {
-                    "primary": primary,
-                    "additional_routes": list(extras),
-                    "direct_routes": list(
-                        policy.MACHINE_CONSUMER_DIRECT_ROUTES.get(name, ())
-                    ),
-                }
-                for name, primary in policy.MACHINE_CONSUMERS.items()
-                for extras in (policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.get(name, ()),)
-            },
-        }
+        machine_policy = policy.default_policy()
         config: dict[str, Any] = {
             "Providers": [],
             "Router": {
@@ -575,20 +739,226 @@ class PolicyTests(unittest.TestCase):
         }
         derived = policy.derive(config, machine_policy, "config.json")
         # The private Qwen Max seat left with the rest of the lane, so main and
-        # auth now run the plain shared chain behind their GLM-5.3 primary.
+        # auth now run the plain shared chain behind their GLM-5.4 primary.
+        # The chain's own Z.AI tier collapses the duplicate GLM-5.4 route,
+        # while GLM-5.3-Flash stays as a real cheap route. 2026-12-09: the
+        # dead zai-alt and local35 seats left the chain, so they derive no
+        # tier here.
         self.assertEqual(
             derived["Router"]["tiers"],
             [
-                "zai,glm-5.3",
-                "minimax,MiniMax-M3.1-Flash",
+                "zai,glm-5.4",
                 "zai,glm-5.3-flash",
-                "deepseek,deepseek-flash",
-                "meta,muse-spark-1.3",
-                "strata-b550,qwen3.8-flash-next-coder",
-                "local27,qwen3.8-27b-mxfp4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash",
+                "gemini-api,gemini-4-hydrogen",
             ],
         )
-        self.assertEqual(policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES, {})
+        self.assertEqual(
+            policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES,
+            {
+                "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+                "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
+                "glm-workers.json": (),
+            },
+        )
+
+    def test_derived_tiers_match_the_per_use_design(self) -> None:
+        machine_policy = policy.default_policy()
+        config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+            },
+        }
+        expected = {
+            "config.json": [
+                "zai,glm-5.4",
+                "zai,glm-5.3-flash",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash",
+                "gemini-api,gemini-4-hydrogen",
+            ],
+            "config-auth.json": [
+                "zai,glm-5.4",
+                "zai,glm-5.3-flash",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash",
+                "gemini-api,gemini-4-hydrogen",
+            ],
+            "ocr-reviewers.json": [
+                "zai,glm-5.4",
+                "zai,glm-5.3-flash",
+                "minimax,MiniMax-M3.1-Flash",
+                "gemini-api,gemini-4-hydrogen",
+            ],
+            "glm-workers.json": [
+                "minimax,MiniMax-M3.1-Flash",
+                "zai,glm-5.3-flash",
+                "zai,glm-5.4",
+                "gemini-api,gemini-4-hydrogen",
+            ],
+        }
+        for consumer, tiers in expected.items():
+            with self.subTest(consumer=consumer):
+                derived = policy.derive(copy.deepcopy(config), machine_policy, consumer)
+                self.assertEqual(derived["Router"]["tiers"], tiers)
+                minimax = next(
+                    p for p in derived["Providers"] if p["name"] == "minimax"
+                )
+                if consumer == "ocr-reviewers.json":
+                    self.assertEqual(minimax["models"], ["MiniMax-M3.1-Flash"])
+                else:
+                    self.assertEqual(
+                        minimax["models"], ["MiniMax-M4", "MiniMax-M3.1-Flash"]
+                    )
+
+    def test_m4_gate_is_main_auth_only_and_worker_carries_its_own_gate(self) -> None:
+        machine_policy = policy.default_policy()
+        expected_pin = hashlib.sha256(
+            json.dumps(machine_policy, sort_keys=True).encode()
+        ).hexdigest()
+        self.assertEqual(expected_pin, policy.MACHINE_POLICY_INTEGRITY_SHA256)
+
+        base_config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+            },
+        }
+        expected_gate = {
+            "maxPromptTokens": 100000,
+            "quotaSource": "minimax",
+            "minIntervalRemainingPct": 50.0,
+            "minWeeklyRemainingPct": 20.0,
+            "bypassOnDirect": True,
+            "bypassOnStrict": True,
+            "promoteToFront": True,
+        }
+        expected_source = {
+            "kind": "minimax_remains_percent",
+            "url": "https://platform.minimax.io/backend/account/token_plan/remains_percent",
+            "apiKey": "${CCR_MINIMAX_API_KEY}",
+            "pollIntervalMs": 60000,
+            "staleAfterMs": 300000,
+            "requestTimeoutMs": 5000,
+        }
+        for consumer in ("config.json", "config-auth.json"):
+            with self.subTest(consumer=consumer):
+                derived = policy.derive(
+                    copy.deepcopy(base_config), machine_policy, consumer
+                )
+                self.assertEqual(
+                    derived["Router"]["tierGates"]["minimax,MiniMax-M4"],
+                    expected_gate,
+                )
+                self.assertEqual(
+                    derived["Router"]["quotaSources"],
+                    {"minimax": expected_source},
+                )
+
+        for consumer in ("glm-workers.json", "ocr-reviewers.json"):
+            with self.subTest(consumer=consumer):
+                stale_config = copy.deepcopy(base_config)
+                stale_config["Router"]["tierGates"] = {
+                    "minimax,MiniMax-M4": copy.deepcopy(expected_gate)
+                }
+                stale_config["Router"]["quotaSources"] = {
+                    "minimax": copy.deepcopy(expected_source)
+                }
+                derived = policy.derive(stale_config, machine_policy, consumer)
+                self.assertNotIn("minimax,MiniMax-M4", derived["Router"]["tierGates"])
+                if consumer == "glm-workers.json":
+                    # 2026-12-07: the worker lane carries its own MiniMax
+                    # interval gate, so it publishes exactly that source.
+                    self.assertEqual(
+                        set(derived["Router"]["quotaSources"]), {"minimax"}
+                    )
+                else:
+                    self.assertNotIn("quotaSources", derived["Router"])
+
+    def test_strata_context_gate_remains_pinned_after_chain_removal(self) -> None:
+        # The Strata Qwen4-35B server advertises the model's native
+        # 1,048,576-token context and rejects an oversized prompt with HTTP 400
+        # instead of truncating it. The provider transformer pins max_tokens at
+        # 4096, so the prompt ceiling is 1048576 - 4096 = 1044480. The route
+        # left every automatic chain on 2026-12-07, but its reviewed gate stays
+        # pinned for restoration and derived policy integrity.
+        machine_policy = policy.default_policy()
+        expected_pin = hashlib.sha256(
+            json.dumps(machine_policy, sort_keys=True).encode()
+        ).hexdigest()
+        self.assertEqual(expected_pin, policy.MACHINE_POLICY_INTEGRITY_SHA256)
+
+        base_config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+            },
+        }
+        expected_gate = {
+            "maxPromptTokens": 1044480,
+            "bypassOnDirect": False,
+            "bypassOnStrict": False,
+        }
+        route = "strata-b550,qwen4-35b-a3b-strata"
+        for consumer in policy.MACHINE_CONSUMERS:
+            with self.subTest(consumer=consumer):
+                derived = policy.derive(
+                    copy.deepcopy(base_config), machine_policy, consumer
+                )
+                self.assertNotIn(route, derived["Router"]["tiers"])
+                self.assertEqual(derived["Router"]["tierGates"][route], expected_gate)
+                # The Strata gate names no quota source. A consumer publishes
+                # a quota source only when another gate needs one: the worker
+                # lane since 2026-12-07, for its MiniMax interval gate.
+                if consumer == "glm-workers.json":
+                    self.assertEqual(
+                        set(derived["Router"]["quotaSources"]), {"minimax"}
+                    )
+                elif consumer not in ("config.json", "config-auth.json"):
+                    self.assertNotIn("quotaSources", derived["Router"])
+
+    def test_derive_filters_unreferenced_quota_sources_and_rejects_unknown(
+        self,
+    ) -> None:
+        custom_policy = copy.deepcopy(self.policy)
+        custom_policy["quota_sources"] = {
+            "used": {
+                "kind": "minimax_remains_percent",
+                "url": "https://example.invalid",
+            },
+            "unused": {
+                "kind": "minimax_remains_percent",
+                "url": "https://unused.invalid",
+            },
+        }
+        custom_policy["consumers"]["worker.json"]["tier_gates"] = {
+            "fast,x": {"maxPromptTokens": 50000, "quotaSource": "used"}
+        }
+        derived = policy.derive(
+            copy.deepcopy(self.config), custom_policy, "worker.json"
+        )
+        self.assertEqual(list(derived["Router"]["quotaSources"]), ["used"])
+
+        # A tier gate without quotaSource strips any stale Router.quotaSources.
+        custom_policy["consumers"]["worker.json"]["tier_gates"] = {
+            "fast,x": {"maxPromptTokens": 50000}
+        }
+        stale = copy.deepcopy(self.config)
+        stale["Router"]["quotaSources"] = {"used": {"kind": "minimax_remains_percent"}}
+        derived_no_source = policy.derive(stale, custom_policy, "worker.json")
+        self.assertIn("tierGates", derived_no_source["Router"])
+        self.assertNotIn("quotaSources", derived_no_source["Router"])
+
+        custom_policy["consumers"]["worker.json"]["tier_gates"] = {
+            "fast,x": {"quotaSource": "missing"}
+        }
+        with self.assertRaisesRegex(ValueError, "unknown quota source"):
+            policy.derive(copy.deepcopy(self.config), custom_policy, "worker.json")
 
     def test_local27_is_streaming_backend_bounded_like_its_proxy(self) -> None:
         local = policy.MACHINE_SHARED_PROVIDERS["local27"]
@@ -597,7 +967,29 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(local["protocol"], "openai")
         self.assertEqual(local["maxInflight"], 4)
 
+    def test_local35_stays_registered_but_unrouted(self) -> None:
+        local = policy.MACHINE_SHARED_PROVIDERS["local35"]
+        self.assertEqual(local["api_base_url"], "http://127.0.0.1:8082/v1")
+        self.assertEqual(local["protocol"], "openai")
+        self.assertEqual(
+            local["models"], ["/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4"]
+        )
+        self.assertEqual(local["maxInflight"], 2)
+        # 2026-12-09: the resident MLX server could not start under
+        # torch-guard, so 127.0.0.1:8082 refused all 1,099 attempts and the
+        # crawl-back seat left the chain. The definition stays registered so
+        # a dated re-approval restores it without rewiring credentials.
+        self.assertNotIn(
+            "local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4",
+            policy.MACHINE_ROUTE_CHAIN,
+        )
+        self.assertNotIn(
+            "local35", {route.split(",", 1)[0] for route in policy.MACHINE_ROUTE_CHAIN}
+        )
+
     def test_strata_b550_is_keyed_single_flight_and_nonthinking(self) -> None:
+        # Registered but unrouted since 2026-12-04; an explicit pin still
+        # resolves while the automatic shared chain stays cloud-first.
         strata = policy.MACHINE_SHARED_PROVIDERS["strata-b550"]
         self.assertEqual(strata["api_base_url"], "http://127.0.0.1:18081/v1")
         self.assertEqual(strata["api_key"], "${CCR_STRATA_B550_API_KEY}")
@@ -607,6 +999,22 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(
             strata["transformer"],
             {"use": [["maxtoken", {"max_tokens": 4096, "only_if_missing": True}]]},
+        )
+
+    def test_tetra_vllm_is_registered_but_unrouted(self) -> None:
+        provider = policy.MACHINE_SHARED_PROVIDERS["tetra-vllm"]
+        self.assertEqual(provider["api_base_url"], "http://127.0.0.1:18317/v1")
+        self.assertEqual(provider["api_key"], "${CCR_TETRA_VLLM_API_KEY}")
+        self.assertEqual(provider["protocol"], "openai")
+        self.assertEqual(provider["models"], ["deepseek-ai/DeepSeek-V4.1-Flash"])
+        self.assertEqual(provider["maxInflight"], 1)
+        self.assertEqual(provider["force_reasoning_effort"], "none")
+        self.assertEqual(
+            provider["transformer"],
+            {"use": [["maxtoken", {"max_tokens": 32768, "only_if_missing": True}]]},
+        )
+        self.assertNotIn(
+            "tetra-vllm,deepseek-ai/DeepSeek-V4.1-Flash", policy.MACHINE_ROUTE_CHAIN
         )
 
     def test_strata_tunnel_agent_owns_zeroTier_first_forward(self) -> None:
@@ -620,9 +1028,36 @@ class PolicyTests(unittest.TestCase):
         )
         script = (root / "scripts" / "strata_b550_tunnel.sh").read_text()
         self.assertIn("hosts=(b550-zt B550 b550-jump)", script)
-        self.assertIn("127.0.0.1:18081:127.0.0.1:18080", script)
+        # The Qwen4-35B Strata server listens on 18081 on the B550, so the
+        # forward is 18081 to 18081; the old 18080 target was the FlashNext
+        # era lane and is gone. Lane B, one full model copy per GPU, listens
+        # on 18082.
+        self.assertIn("127.0.0.1:18081:127.0.0.1:18081", script)
+        self.assertIn("127.0.0.1:18082:127.0.0.1:18082", script)
         for option in (
             "ExitOnForwardFailure=yes",
+            "ControlMaster=no",
+            "ControlPersist=no",
+        ):
+            self.assertIn(option, script)
+
+    def test_tetra_tunnel_agent_owns_named_ssh_forward(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        path = root / "deploy" / "com.kearm.tetra-vllm-tunnel.plist"
+        agent = plistlib.loads(path.read_bytes())
+        self.assertEqual(agent["Label"], "com.kearm.tetra-vllm-tunnel")
+        self.assertEqual(
+            agent["ProgramArguments"],
+            ["/Users/kearm/.local/share/ccr-routing/tetra_vllm_tunnel.sh"],
+        )
+        self.assertTrue(agent["RunAtLoad"])
+        self.assertTrue(agent["KeepAlive"])
+        script = (root / "scripts" / "tetra_vllm_tunnel.sh").read_text()
+        self.assertIn("hosts=(tetra)", script)
+        self.assertIn("127.0.0.1:18317:127.0.0.1:8317", script)
+        for option in (
+            "ExitOnForwardFailure=yes",
+            "ServerAliveInterval=10",
             "ControlMaster=no",
             "ControlPersist=no",
         ):
@@ -656,15 +1091,208 @@ class PolicyTests(unittest.TestCase):
             ],
             [],
         )
-        self.assertEqual(policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES, {})
+        for extras in policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.values():
+            for route in extras:
+                self.assertFalse(route.startswith("qwen,"))
 
     def test_zai_provider_registered_for_restored_routes(self) -> None:
         zai = policy.MACHINE_SHARED_PROVIDERS["zai"]
         self.assertEqual(zai["api_base_url"], "https://api.z.ai/api/v1")
         self.assertEqual(zai["api_key"], "${CCR_ZAI_API_KEY}")
         self.assertEqual(zai["protocol"], "responses")
+        # 2026-11-23: glm-5.4 is the canonical model. 2026-12-04:
+        # glm-5.3-flash is a real cheap route, while glm-5.3 stays registered
+        # but unrouted so a dated re-approval restores it without rewiring
+        # credentials.
+        self.assertIn("glm-5.4", zai["models"])
         self.assertIn("glm-5.3", zai["models"])
         self.assertIn("glm-5.3-flash", zai["models"])
+
+    def test_zai_alt_is_a_second_named_key_option(self) -> None:
+        # 2026-12-04 user direction: a second named Z.AI key option so a
+        # different key source can serve the same GLM models. It is
+        # registered immediately after the primary coding-plan key, carries
+        # its own credential reference, and keeps the same model surface and
+        # protocol as the primary key.
+        zai = policy.MACHINE_SHARED_PROVIDERS["zai"]
+        alt = policy.MACHINE_SHARED_PROVIDERS["zai-alt"]
+        names = list(policy.MACHINE_SHARED_PROVIDERS)
+        self.assertEqual(names[names.index("zai") + 1], "zai-alt")
+        self.assertEqual(alt["name"], "zai-alt")
+        self.assertEqual(alt["api_base_url"], zai["api_base_url"])
+        self.assertEqual(alt["protocol"], "responses")
+        self.assertEqual(alt["auth_header"], "authorization")
+        self.assertEqual(alt["modelMap"], zai["modelMap"])
+        self.assertEqual(alt["models"], zai["models"])
+        self.assertEqual(alt["honor_ratelimit_headers"], False)
+        # A credential reference, never a literal key, and a different one
+        # from the primary coding-plan key.
+        self.assertEqual(alt["api_key"], "${CCR_ZAI_ALT_API_KEY}")
+        self.assertNotEqual(alt["api_key"], zai["api_key"])
+        self.assertRegex(alt["api_key"], r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+
+    def test_zai_alt_stays_registered_but_unrouted(self) -> None:
+        # The alt key is a fallback seat, not a parallel primary: it was
+        # never a consumer primary, an additional route, or a direct-only
+        # seat. 2026-12-09: the Z.AI weekly window behind that second key
+        # was exhausted until 2026-12-12 11:25, so every attempt returned a
+        # rate limit and the seat left the chain. The provider stays
+        # registered so a dated re-approval restores it.
+        chain = policy.MACHINE_ROUTE_CHAIN
+        self.assertIn("zai,glm-5.4", chain)
+        self.assertNotIn("zai-alt,glm-5.4", chain)
+        self.assertNotIn("zai-alt", {route.split(",", 1)[0] for route in chain})
+        self.assertNotIn("zai-alt,glm-5.4", policy.MACHINE_CONSUMERS.values())
+        for extras in policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.values():
+            self.assertNotIn("zai-alt,glm-5.4", extras)
+        for directs in policy.MACHINE_CONSUMER_DIRECT_ROUTES.values():
+            self.assertNotIn("zai-alt,glm-5.4", directs)
+
+    def test_bare_glm54_alias_stays_on_the_primary_key(self) -> None:
+        # A second provider advertising the same model must not take the
+        # canonical bare id away from the primary coding-plan key: the bare
+        # "glm-5.4" alias still names zai,glm-5.4 in every consumer. With
+        # zai-alt unrouted since 2026-12-09, it is also the only claimant,
+        # so no consumer derives a zai-alt tier or provider any more.
+        machine_policy = policy.default_policy()
+        config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+            },
+        }
+        for consumer in policy.MACHINE_CONSUMERS:
+            with self.subTest(consumer=consumer):
+                derived = policy.derive(copy.deepcopy(config), machine_policy, consumer)
+                aliases = derived["Router"]["modelAliases"]
+                self.assertEqual(aliases["glm-5.4"], "zai,glm-5.4")
+                self.assertNotIn("zai-alt,glm-5.4", derived["Router"]["tiers"])
+                self.assertNotIn(
+                    "zai-alt",
+                    {provider["name"] for provider in derived["Providers"]},
+                )
+
+    def test_dead_seats_stay_registered_and_unrouted_with_a_restore_condition(
+        self,
+    ) -> None:
+        # 2026-12-09: local35 and zai-alt left the shared chain because
+        # neither could serve a request. Both providers stay registered, so
+        # a dated re-approval restores them without rewiring credentials,
+        # and both are named in MACHINE_REGISTERED_NOT_ROUTED with the exact
+        # condition that puts them back.
+        routed_providers = {
+            route.split(",", 1)[0] for route in policy.MACHINE_ROUTE_CHAIN
+        }
+        for name in ("local35", "zai-alt"):
+            with self.subTest(provider=name):
+                self.assertIn(name, policy.MACHINE_SHARED_PROVIDERS)
+                self.assertNotIn(name, routed_providers)
+                self.assertIn(name, policy.MACHINE_REGISTERED_NOT_ROUTED)
+                condition = policy.MACHINE_REGISTERED_NOT_ROUTED[name]
+                self.assertTrue(condition.strip())
+        # The restore/retirement notes record the concrete disposition, not a
+        # vague "when it works again": local35 is retired in favor of B550
+        # Strata, and zai-alt names its weekly reset window and probe.
+        self.assertIn("retired", policy.MACHINE_REGISTERED_NOT_ROUTED["local35"])
+        self.assertIn("strata-b550", policy.MACHINE_REGISTERED_NOT_ROUTED["local35"])
+        self.assertIn(
+            "2026-12-12 11:25", policy.MACHINE_REGISTERED_NOT_ROUTED["zai-alt"]
+        )
+        self.assertIn("200", policy.MACHINE_REGISTERED_NOT_ROUTED["zai-alt"])
+        # The provider definitions themselves are untouched: the gate is a
+        # routing change, not a credential or endpoint change.
+        self.assertEqual(
+            policy.MACHINE_SHARED_PROVIDERS["local35"]["api_base_url"],
+            "http://127.0.0.1:8082/v1",
+        )
+        self.assertEqual(
+            policy.MACHINE_SHARED_PROVIDERS["zai-alt"]["api_key"],
+            "${CCR_ZAI_ALT_API_KEY}",
+        )
+        # The shared route order of the remaining tiers is unchanged.
+        self.assertEqual(
+            policy.MACHINE_ROUTE_CHAIN,
+            (
+                "zai,glm-5.3-flash",
+                "minimax,MiniMax-M3.1-Flash",
+                "zai,glm-5.4",
+                "gemini-api,gemini-4-hydrogen",
+            ),
+        )
+
+    def test_glm54_supersedes_glm53_as_primary_and_vision_head(self) -> None:
+        # 2026-11-23 user direction: GLM-5.4 is the canonical coding-plan
+        # primary and the Z.AI vision head, superseding GLM-5.3. The live
+        # qualification is the two-color PNG probe recorded in
+        # evidence/glm54-vision-qualification-20261123.md.
+        # 2026-12-04 user direction: GLM-5.3-Flash is a real cheap route and
+        # MiniMax M4 is a direct-only first judgment seat. 2026-12-06: the
+        # task-worker lane is local-first on the two B550 lanes.
+        self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
+        self.assertEqual(policy.MACHINE_CONSUMERS["config-auth.json"], "zai,glm-5.4")
+        self.assertEqual(policy.MACHINE_CONSUMERS["ocr-reviewers.json"], "zai,glm-5.4")
+        self.assertIn("zai,glm-5.4", policy.MACHINE_ROUTE_CHAIN)
+        self.assertNotIn("zai,glm-5.3", policy.MACHINE_ROUTE_CHAIN)
+        self.assertIn("zai,glm-5.3-flash", policy.MACHINE_ROUTE_CHAIN)
+        self.assertEqual(
+            policy.MACHINE_CONSUMERS["glm-workers.json"],
+            "minimax,MiniMax-M3.1-Flash",
+        )
+
+    def test_glm53_is_aliased_onto_glm54_but_glm53_flash_is_real(self) -> None:
+        # 2026-11-23 user direction: GLM-5.3 must never be served. Provider
+        # models are advertised, not enforced, so an explicit "zai,glm-5.3"
+        # pin was answered by the retired model upstream. The provider model
+        # map rewrites the retired Z.AI ids onto glm-5.4 at dispatch time.
+        # 2026-12-04 user direction: glm-5.3-flash leaves the modelMap and
+        # becomes a real cheap route.
+        zai = policy.MACHINE_SHARED_PROVIDERS["zai"]
+        self.assertEqual(
+            zai["modelMap"],
+            {
+                "glm-5.3": "glm-5.4",
+                "glm-5.3-flashx": "glm-5.4",
+            },
+        )
+        self.assertNotIn("glm-5.3-flash", zai["modelMap"])
+        self.assertIn("glm-5.4", zai["models"])
+        for retired in ("glm-5.3", "glm-5.3-flashx"):
+            self.assertNotIn(f"zai,{retired}", policy.MACHINE_ROUTE_CHAIN)
+            self.assertNotIn(f"zai,{retired}", policy.MACHINE_CONSUMERS.values())
+            self.assertNotIn(
+                f"zai,{retired}", policy.MACHINE_CONSUMER_DIRECT_ROUTES.values()
+            )
+        for consumer in ("config.json", "config-auth.json", "ocr-reviewers.json"):
+            self.assertEqual(policy.MACHINE_CONSUMERS[consumer], "zai,glm-5.4")
+        self.assertEqual(
+            policy.MACHINE_CONSUMERS["glm-workers.json"],
+            "minimax,MiniMax-M3.1-Flash",
+        )
+
+    def test_glm54_aliases_replace_the_glm53_aliases(self) -> None:
+        # The derived alias surface follows the tiers: the bare model id and
+        # the stable client handle now point at the GLM-5.4 route, the real
+        # GLM-5.3-Flash route gets its own bare-id alias, and the superseded
+        # ids are no longer advertised.
+        machine_policy = policy.default_policy()
+        config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+                "modelAliases": {"glm-5.3": "zai,glm-5.3"},
+            },
+        }
+        derived = policy.derive(config, machine_policy, "config.json")
+        aliases = derived["Router"]["modelAliases"]
+        self.assertEqual(aliases["glm-5.4"], "zai,glm-5.4")
+        self.assertEqual(aliases["glm-5.3-flash"], "zai,glm-5.3-flash")
+        self.assertEqual(aliases["ccr-primary"], "zai,glm-5.4")
+        # The stale operator alias for a route no tier serves is dropped
+        # instead of pointing at a model CCR cannot dispatch. GLM-5.3-Flash
+        # is a real tier, so its bare id gets a derived alias.
+        self.assertNotIn("glm-5.3", aliases)
 
     def test_governed_consumers_cannot_preserve_an_infinite_hold(self) -> None:
         config = copy.deepcopy(self.config)
@@ -813,6 +1441,51 @@ class PolicyTests(unittest.TestCase):
             policy.serve(self.root / "worker.json", ["start"], root=self.root)
         self.assertEqual(execve[-1][2]["LAST_KEY"], "inherited-only")
         self.assertNotEqual((self.root / "worker.json").read_bytes(), before)
+
+    def test_serve_reinodes_a_binary_the_kernel_refuses(self) -> None:
+        # Simulates the macOS per-vnode code-signing cache: the binary is
+        # killed while it runs from its original inode and works once renamed
+        # onto a fresh one.
+        marker = self.root / "bad-inode"
+        fake = self.root / "fake-ccr-rust"
+        fake.write_text(
+            f'#!/bin/sh\n[ "$(stat -f %i "$0")" = "$(cat {marker})" ] && exit 137\nexit 0\n',
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        bad_inode = fake.stat().st_ino
+        marker.write_text(str(bad_inode), encoding="utf-8")
+        execve = []
+        with (
+            unittest.mock.patch.dict(os.environ, {"LAST_KEY": "inherited"}),
+            unittest.mock.patch.object(policy, "installed_binary", lambda: fake),
+            unittest.mock.patch.object(policy, "should_recovery_snapshot", lambda _: False),
+            unittest.mock.patch(
+                "os.execve", side_effect=lambda *args: execve.append(args)
+            ),
+        ):
+            policy.serve(self.root / "worker.json", ["start"], root=self.root)
+        self.assertNotEqual(fake.stat().st_ino, bad_inode)
+        self.assertEqual(len(execve), 1)
+        self.assertEqual(list(self.root.glob(".fake-ccr-rust.reinode.*")), [])
+
+    def test_serve_refuses_a_binary_that_never_executes(self) -> None:
+        fake = self.root / "fake-ccr-rust"
+        fake.write_text("#!/bin/sh\nexit 137\n", encoding="utf-8")
+        fake.chmod(0o755)
+        policy.atomic_json(self.root / "worker.json", self.config)
+        before = (self.root / "worker.json").read_bytes()
+        execve = []
+        with (
+            unittest.mock.patch.object(policy, "installed_binary", lambda: fake),
+            unittest.mock.patch(
+                "os.execve", side_effect=lambda *args: execve.append(args)
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            policy.serve(self.root / "worker.json", ["start"], root=self.root)
+        self.assertEqual(execve, [])
+        self.assertEqual((self.root / "worker.json").read_bytes(), before)
 
 
 if __name__ == "__main__":

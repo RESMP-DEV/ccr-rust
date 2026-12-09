@@ -35,19 +35,28 @@ GEMINI_API_KEY=your-gemini-api-key-here
             "name": "gemini",
             "api_base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
             "api_key": "${GEMINI_API_KEY}",
-            "models": ["gemini-3.1-pro-preview"],
-            "transformer": { "use": ["anthropic"] }
+            "models": ["gemini-4-hydrogen"],
+            "protocol": "openai"
         }
     ],
     "Presets": {
         "documentation": {
-            "route": "gemini,gemini-3.1-pro-preview"
+            "route": "gemini,gemini-4-hydrogen"
         }
     }
 }
 ```
 
 CCR-Rust automatically loads `.env` files and expands `${VAR_NAME}` references.
+
+Reasoning is dynamic on this provider: send `reasoning_effort` per request
+(`minimal`, `low`, `medium`, `high`, or `xhigh`; Gemini 4 Hydrogen defaults to
+`high` when omitted). Do not set `force_reasoning_effort` on the provider,
+because it overwrites the caller's value. The no-op `anthropic` transformer is
+intentionally omitted so the OpenAI-compatible passthrough preserves the
+client body, including `reasoning_effort`. `xhigh` can spend the entire
+`max_tokens` budget on thoughts and return empty text; leave headroom or use a
+lower effort for short outputs.
 
 ### Method 2: Direct API Key (Less Secure)
 

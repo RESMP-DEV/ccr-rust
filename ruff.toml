@@ -37,4 +37,7 @@ ignore = ["TRY003", "TRY301"]
 "scripts/ccr_fallback_policy.py" = ["S310"]
 "scripts/ccr_wait_idle.py" = ["S310"]
 "scripts/ccr_worker_usage.py" = ["S310"]
+# The anomaly scanner opens fixed localhost health and token-audit endpoints;
+# no URL comes from untrusted input.
+"scripts/ccr_anomaly.py" = ["S310"]
 "scripts/test_ccr_fallback_runtime.py" = ["S310"]
