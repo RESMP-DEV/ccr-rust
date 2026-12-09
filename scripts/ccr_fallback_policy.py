@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import ssl
+import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -1371,6 +1372,47 @@ def installed_binary() -> Path | None:
     return Path(found) if found else None
 
 
+def _binary_executes(binary: Path) -> bool:
+    try:
+        result = subprocess.run(
+            [str(binary), "--help"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def ensure_binary_executes(binary: Path) -> None:
+    """Fail fast, or self-heal, when the kernel refuses to run the binary.
+
+    Incident 2026-12-09: `cp target/release/ccr-rust ~/.cargo/bin/ccr-rust`
+    rewrote the live file in place. macOS caches code-signing state per vnode,
+    so every exec of that inode was SIGKILLed (OS_REASON_CODESIGNING) while
+    `codesign --verify` still passed, and launchd respawned :3456 4,562 times
+    over 13 hours without serving. Copying to a sibling path and renaming it
+    over the original gives identical bytes a fresh inode, which clears it.
+    """
+    if _binary_executes(binary):
+        return
+    sibling = binary.with_name(f".{binary.name}.reinode.{os.getpid()}")
+    try:
+        shutil.copy2(binary, sibling)
+        os.replace(sibling, binary)
+    finally:
+        sibling.unlink(missing_ok=True)
+    if not _binary_executes(binary):
+        raise RuntimeError(
+            f"{binary} does not execute even after re-inoding it; reinstall with"
+            " cargo install --path . --force"
+        )
+    print(f"ccr-rust launcher: re-inoded {binary} after a failed exec probe", file=sys.stderr)
+
+
 def serve(config_path: Path, arguments: list[str], root: Path = ROOT) -> None:
     # Preflight before any side effect: a missing binary or an unresolvable
     # credential must not leave the consumer config rewritten for a failed
@@ -1381,6 +1423,7 @@ def serve(config_path: Path, arguments: list[str], root: Path = ROOT) -> None:
             "ccr-rust not found; set CCR_TEST_BINARY or CARGO_HOME, install with"
             " cargo install --path . --force, or put ccr-rust on PATH"
         )
+    ensure_binary_executes(binary)
     policy = load_policy(root)
     on_disk = read_json(config_path)
     if (

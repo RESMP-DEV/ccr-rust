@@ -1441,6 +1441,51 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(execve[-1][2]["LAST_KEY"], "inherited-only")
         self.assertNotEqual((self.root / "worker.json").read_bytes(), before)
 
+    def test_serve_reinodes_a_binary_the_kernel_refuses(self) -> None:
+        # Simulates the macOS per-vnode code-signing cache: the binary is
+        # killed while it runs from its original inode and works once renamed
+        # onto a fresh one.
+        marker = self.root / "bad-inode"
+        fake = self.root / "fake-ccr-rust"
+        fake.write_text(
+            f'#!/bin/sh\n[ "$(stat -f %i "$0")" = "$(cat {marker})" ] && exit 137\nexit 0\n',
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        bad_inode = fake.stat().st_ino
+        marker.write_text(str(bad_inode), encoding="utf-8")
+        execve = []
+        with (
+            unittest.mock.patch.dict(os.environ, {"LAST_KEY": "inherited"}),
+            unittest.mock.patch.object(policy, "installed_binary", lambda: fake),
+            unittest.mock.patch.object(policy, "should_recovery_snapshot", lambda _: False),
+            unittest.mock.patch(
+                "os.execve", side_effect=lambda *args: execve.append(args)
+            ),
+        ):
+            policy.serve(self.root / "worker.json", ["start"], root=self.root)
+        self.assertNotEqual(fake.stat().st_ino, bad_inode)
+        self.assertEqual(len(execve), 1)
+        self.assertEqual(list(self.root.glob(".fake-ccr-rust.reinode.*")), [])
+
+    def test_serve_refuses_a_binary_that_never_executes(self) -> None:
+        fake = self.root / "fake-ccr-rust"
+        fake.write_text("#!/bin/sh\nexit 137\n", encoding="utf-8")
+        fake.chmod(0o755)
+        policy.atomic_json(self.root / "worker.json", self.config)
+        before = (self.root / "worker.json").read_bytes()
+        execve = []
+        with (
+            unittest.mock.patch.object(policy, "installed_binary", lambda: fake),
+            unittest.mock.patch(
+                "os.execve", side_effect=lambda *args: execve.append(args)
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            policy.serve(self.root / "worker.json", ["start"], root=self.root)
+        self.assertEqual(execve, [])
+        self.assertEqual((self.root / "worker.json").read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
