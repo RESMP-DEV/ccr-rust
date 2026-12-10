@@ -2458,6 +2458,126 @@ async fn strict_direct_config_pins_explicit_routes_only() {
     tier1.verify().await;
 }
 
+/// `Router.strictDirect` must collapse the candidate list on failure, not just
+/// reorder `tier1` ahead of `tier0`.
+#[tokio::test]
+async fn strict_direct_config_fails_without_fallback_when_pinned_route_fails() {
+    if skip_if_localhost_bind_unavailable(
+        "strict_direct_config_fails_without_fallback_when_pinned_route_fails",
+    ) {
+        return;
+    }
+    let tier0 = MockServer::start().await;
+    let tier1 = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-tier-0"}}]})),
+        )
+        .expect(0)
+        .mount(&tier0)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "1")
+                .set_body_json(json!({"error": {"message": "rate limited", "code": 429}})),
+        )
+        .expect(1)
+        .mount(&tier1)
+        .await;
+
+    let mut config = two_provider_tier_config(&tier0.uri(), &tier1.uri(), true);
+    config["Router"]["strictDirect"] = json!(true);
+    let app = app_from_config_value(config);
+
+    let (status, headers, _body) = post_messages_with_strict_option(&app, "tier1,m1", false).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(strict_header_value(&headers), Some("true"));
+
+    tier0.verify().await;
+    tier1.verify().await;
+}
+
+/// Verify `x-ccr-strict-model` parses truthy spellings (`1`, `yes`, `on`, ` TRUE `)
+/// and treats `false` / `0` / arbitrary strings as non-strict (allowing fallback).
+#[tokio::test]
+async fn strict_header_parses_truthy_and_falsy_values() {
+    if skip_if_localhost_bind_unavailable("strict_header_parses_truthy_and_falsy_values") {
+        return;
+    }
+    let tier0 = MockServer::start().await;
+    let tier1 = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-tier-0"}}]})),
+        )
+        .expect(4)
+        .mount(&tier0)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({"error": {"message": "upstream failure", "code": 500}})),
+        )
+        .expect(8)
+        .mount(&tier1)
+        .await;
+
+    let config = two_provider_tier_config(&tier0.uri(), &tier1.uri(), true);
+    let app = app_from_config_value(config);
+
+    let post_with_header = |val: &'static str| {
+        let app = app.clone();
+        async move {
+            let body = json!({
+                "model": "tier1,m1",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 100
+            });
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/messages")
+                        .header("content-type", "application/json")
+                        .header("x-ccr-strict-model", val)
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let strict_resp = strict_header_value(resp.headers()).map(str::to_string);
+            (status, strict_resp)
+        }
+    };
+
+    for truthy in ["1", "yes", "on", " TRUE "] {
+        let (status, strict_resp) = post_with_header(truthy).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "truthy={truthy}");
+        assert_eq!(strict_resp.as_deref(), Some("true"), "truthy={truthy}");
+    }
+
+    for falsy in ["false", "0", "no", "maybe"] {
+        let (status, strict_resp) = post_with_header(falsy).await;
+        assert_eq!(status, StatusCode::OK, "falsy={falsy}");
+        assert_eq!(strict_resp, None, "falsy={falsy}");
+    }
+
+    tier0.verify().await;
+    tier1.verify().await;
+}
+
 /// Config load rejects strictDirect combined with ignoreDirect: strict
 /// routing needs explicit provider,model targeting, which ignoreDirect
 /// disables.
