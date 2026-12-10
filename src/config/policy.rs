@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use super::types::PersistenceConfig;
-use super::Config;
+use super::{Config, PluginsConfig};
 use crate::debug_capture::DebugCaptureConfig;
 #[cfg(feature = "gp")]
 use crate::gp_router::GpRequestRouter;
@@ -189,8 +189,7 @@ impl RuntimePolicy {
     /// Build an initial [`RuntimePolicy`] from a validated [`Config`].
     pub fn from_config(config: Config) -> Result<Self> {
         config.validate_build_support()?;
-        let transformer_registry =
-            Arc::new(TransformerRegistry::new_with_plugins(config.plugins()));
+        let transformer_registry = build_transformer_registry(config.plugins());
         let gp_router = build_gp_router(&config, None);
         Ok(Self {
             config: Arc::new(config),
@@ -241,8 +240,7 @@ impl RuntimePolicy {
             .map(|boot| boot.diff_warnings(&BootInfraSummary::from_config(&new_config)))
             .unwrap_or_default();
 
-        let transformer_registry =
-            Arc::new(TransformerRegistry::new_with_plugins(new_config.plugins()));
+        let transformer_registry = build_transformer_registry(new_config.plugins());
         let gp_router = build_gp_router(&new_config, prev_policy);
 
         Ok((
@@ -254,6 +252,16 @@ impl RuntimePolicy {
             warnings,
         ))
     }
+}
+
+fn build_transformer_registry(plugins: &PluginsConfig) -> Arc<TransformerRegistry> {
+    let mut registry = TransformerRegistry::new();
+    let registered = registry.register_plugins(plugins);
+    tracing::info!(
+        "Transformer registry: {} external plugin(s) registered",
+        registered.len()
+    );
+    Arc::new(registry)
 }
 
 #[cfg(feature = "gp")]
@@ -623,6 +631,53 @@ mod tests {
         assert!(
             warnings_three.is_empty(),
             "reverting to live boot values must clear all warnings: {warnings_three:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_policy_logs_aggregate_external_plugin_count() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+        struct Guard<'a>(&'a Mutex<Vec<u8>>);
+        impl Write for Guard<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = Guard<'a>;
+            fn make_writer(&'a self) -> Self::Writer {
+                Guard(&self.0)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        write_config(&path, &base_config_json(false, vec!["p1,m1"]));
+        let config = Config::from_file(path.to_str().unwrap()).unwrap();
+
+        let writer = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let _policy = RuntimePolicy::from_config(config).unwrap();
+        });
+
+        let logged = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("Transformer registry: 0 external plugin(s) registered"),
+            "expected aggregate external plugin count log, got: {logged}"
         );
     }
 }

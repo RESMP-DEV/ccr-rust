@@ -1224,6 +1224,16 @@ mod credential_guard_tests {
                 .contains("AUTH_PORT must differ from PORT"),
             "{error}"
         );
+
+        let auth_port_only = r#"{"AUTH_PORT": 3459, "Providers": [{"name": "p1", "api_base_url": "http://x", "api_key": "real", "models": ["m"]}], "Router": {"default": "p1,m"}}"#;
+        std::fs::write(&path, auth_port_only).unwrap();
+        let error = Config::from_file(path.to_str().unwrap()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("CLIENT_API_KEY and AUTH_PORT must be configured together"),
+            "{error}"
+        );
     }
 
     #[test]

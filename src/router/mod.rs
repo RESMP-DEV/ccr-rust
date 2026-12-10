@@ -65,9 +65,10 @@ use axum::{
 use std::collections::{BTreeSet, HashSet};
 #[cfg(feature = "gp")]
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use tracing::{error, info, warn};
 
-use crate::config::ModelAliasTarget;
+use crate::config::{ModelAliasTarget, RuntimePolicy};
 use crate::frontend::{detect_frontend, FrontendType};
 use crate::metrics::record_deterministic_rejection;
 use crate::metrics::{
@@ -480,7 +481,16 @@ pub async fn handle_messages(
     headers: HeaderMap,
     Json(request): Json<AnthropicRequest>,
 ) -> Response {
-    handle_messages_inner(state, headers, request, InboundPassthrough::default(), None).await
+    let policy = state.policy_snapshot();
+    handle_messages_with_policy_and_context(
+        state,
+        policy,
+        headers,
+        request,
+        InboundPassthrough::default(),
+        None,
+    )
+    .await
 }
 
 async fn handle_messages_with_context(
@@ -490,11 +500,21 @@ async fn handle_messages_with_context(
     passthrough: InboundPassthrough,
     frontend: FrontendType,
 ) -> Response {
-    handle_messages_inner(state, headers, request, passthrough, Some(frontend)).await
+    let policy = state.policy_snapshot();
+    handle_messages_with_policy_and_context(
+        state,
+        policy,
+        headers,
+        request,
+        passthrough,
+        Some(frontend),
+    )
+    .await
 }
 
-async fn handle_messages_inner(
+async fn handle_messages_with_policy_and_context(
     state: AppState,
+    policy: Arc<RuntimePolicy>,
     headers: HeaderMap,
     request: AnthropicRequest,
     passthrough: InboundPassthrough,
@@ -503,13 +523,21 @@ async fn handle_messages_inner(
     let active_streams = state.active_streams.clone();
     crate::metrics::scope_active_stream_counter(
         active_streams,
-        handle_messages_scoped(state, headers, request, passthrough, frontend_override),
+        handle_messages_scoped(
+            state,
+            policy,
+            headers,
+            request,
+            passthrough,
+            frontend_override,
+        ),
     )
     .await
 }
 
 async fn handle_messages_scoped(
     state: AppState,
+    policy: Arc<RuntimePolicy>,
     headers: HeaderMap,
     request: AnthropicRequest,
     passthrough: InboundPassthrough,
@@ -517,7 +545,6 @@ async fn handle_messages_scoped(
 ) -> Response {
     let guard = ActiveRequestGuard::new(&state.retry_budget);
     let start = std::time::Instant::now();
-    let policy = state.policy.load_full();
     let config = &policy.config;
     let tiers = config.backend_tiers();
 
@@ -1442,7 +1469,7 @@ pub async fn handle_preset_messages(
     Path(preset_name): Path<String>,
     Json(mut request): Json<AnthropicRequest>,
 ) -> Response {
-    let policy = state.policy.load_full();
+    let policy = state.policy_snapshot();
     let preset = match policy.config.get_preset(&preset_name) {
         Some(p) => p,
         None => {
@@ -1465,8 +1492,16 @@ pub async fn handle_preset_messages(
     // Force route to preset's tier
     request.model = preset.route.clone();
 
-    // Delegate to normal handler
-    handle_messages(State(state), HeaderMap::new(), Json(request)).await
+    // Thread the already-loaded snapshot so preset lookup and routing share one policy.
+    handle_messages_with_policy_and_context(
+        state,
+        policy,
+        HeaderMap::new(),
+        request,
+        InboundPassthrough::default(),
+        None,
+    )
+    .await
 }
 
 // ============================================================================
@@ -1474,569 +1509,7 @@ pub async fn handle_preset_messages(
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
-    use super::openai_compat::internal_request_to_anthropic_request;
-    use super::responses_api::responses_request_to_openai_chat_request;
-    use super::translate_request::*;
-    use super::translate_response::*;
-    use super::*;
-
-    #[tokio::test]
-    async fn plugin_rejection_response_names_the_plugin() {
-        let error = anyhow::Error::new(crate::transformer::PluginStageError {
-            plugin: "redact-pii".to_string(),
-            message: "plugin 'redact-pii': request stage timed out".to_string(),
-        });
-        let response = plugin_rejected_response(error);
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"]["code"], "transform_rejected");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("redact-pii"),
-            "unexpected message: {body}"
-        );
-    }
-
-    #[test]
-    fn test_normalize_string_content() {
-        let content = serde_json::Value::String("Hello world".to_string());
-        assert_eq!(
-            normalize_message_content(&content),
-            serde_json::Value::String("Hello world".to_string())
-        );
-    }
-
-    #[test]
-    fn test_normalize_array_content() {
-        let content = serde_json::json!([
-            {"type": "text", "text": "Hello "},
-            {"type": "text", "text": "world"}
-        ]);
-        assert_eq!(
-            normalize_message_content(&content),
-            serde_json::Value::String("Hello world".to_string())
-        );
-    }
-
-    #[test]
-    fn test_translate_request_with_system() {
-        let request = AnthropicRequest {
-            model: "claude-sonnet-4-6".to_string(),
-            messages: vec![Message {
-                role: "human".to_string(),
-                content: serde_json::Value::String("Hello".to_string()),
-                tool_call_id: None,
-            }],
-            system: Some(serde_json::Value::String("You are Claude.".to_string())),
-            max_tokens: Some(1000),
-            temperature: Some(0.7),
-            stream: Some(false),
-            tools: None,
-            extra: serde_json::Map::new(),
-            thinking: None,
-            output_config: None,
-        };
-
-        let openai_req = translate_request_anthropic_to_openai(&request, "gpt-4");
-
-        assert_eq!(openai_req.messages.len(), 2);
-        assert_eq!(openai_req.messages[0].role, "system");
-        assert_eq!(
-            openai_req.messages[0].content,
-            Some(serde_json::Value::String("You are Claude.".to_string()))
-        );
-        assert_eq!(openai_req.messages[1].role, "user");
-        assert_eq!(
-            openai_req.messages[1].content,
-            Some(serde_json::Value::String("Hello".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_translate_request_reasoning_model() {
-        let request = AnthropicRequest {
-            model: "deepseek-reasoner".to_string(),
-            messages: vec![Message {
-                role: "user".to_string(),
-                content: serde_json::Value::String("Solve this.".to_string()),
-                tool_call_id: None,
-            }],
-            system: None,
-            max_tokens: Some(4000),
-            temperature: None,
-            stream: Some(true),
-            tools: None,
-            extra: serde_json::Map::new(),
-            thinking: None,
-            output_config: None,
-        };
-
-        let openai_req = translate_request_anthropic_to_openai(&request, "deepseek-reasoner");
-
-        // Should use max_completion_tokens for reasoning models
-        assert!(openai_req.max_tokens.is_none());
-        assert_eq!(openai_req.max_completion_tokens, Some(4000));
-        assert_eq!(openai_req.reasoning_effort, Some("high".to_string()));
-    }
-
-    #[test]
-    fn test_translate_response_with_reasoning() {
-        let openai_resp = OpenAIResponse {
-            id: "resp_123".to_string(),
-            object: "chat.completion".to_string(),
-            created: 1234567890,
-            model: "deepseek-reasoner".to_string(),
-            choices: vec![OpenAIChoice {
-                index: 0,
-                message: OpenAIResponseMessage {
-                    role: "assistant".to_string(),
-                    content: Some(serde_json::Value::String("The answer is 42.".to_string())),
-                    reasoning_content: Some("Let me think...".to_string()),
-                    refusal: None,
-                    tool_calls: None,
-                },
-                finish_reason: Some("stop".to_string()),
-            }],
-            usage: Some(OpenAIUsage {
-                prompt_tokens: 10,
-                completion_tokens: 20,
-                prompt_tokens_details: None,
-                completion_tokens_details: None,
-            }),
-            response_status: None,
-            incomplete_details: None,
-        };
-
-        let anthropic_resp =
-            translate_response_openai_to_anthropic(openai_resp, "deepseek-reasoner");
-
-        // Reasoning from non-Anthropic providers is skipped (no thinking
-        // signature → Anthropic SDK failures), so only the text block remains.
-        assert_eq!(anthropic_resp.content.len(), 1);
-        assert!(matches!(
-            anthropic_resp.content[0],
-            AnthropicContentBlock::Text { .. }
-        ));
-        assert_eq!(anthropic_resp.usage.input_tokens, 10);
-        assert_eq!(anthropic_resp.usage.output_tokens, 20);
-    }
-
-    #[test]
-    fn test_translate_stream_chunk() {
-        let chunk = OpenAIStreamChunk {
-            id: "chunk_1".to_string(),
-            object: "chat.completion.chunk".to_string(),
-            created: 1234567890,
-            model: "gpt-4".to_string(),
-            choices: vec![OpenAIStreamChoice {
-                index: 0,
-                delta: OpenAIDelta {
-                    role: Some("assistant".to_string()),
-                    content: Some("Hello".to_string()),
-                    reasoning_content: None,
-                    tool_calls: None,
-                },
-                finish_reason: None,
-            }],
-            usage: None,
-        };
-
-        let mut state = StreamTranslationState::new();
-        let events = translate_stream_chunk_to_anthropic(&chunk, &mut state);
-
-        assert!(!events.is_empty());
-        assert_eq!(events[0].event_type, "message_start");
-        assert_eq!(events[1].event_type, "content_block_start");
-        assert!(!state.is_first);
-        assert!(state.text_block_started);
-    }
-
-    #[test]
-    fn test_translate_stream_chunk_with_reasoning() {
-        let chunk = OpenAIStreamChunk {
-            id: "chunk_1".to_string(),
-            object: "chat.completion.chunk".to_string(),
-            created: 1234567890,
-            model: "deepseek-reasoner".to_string(),
-            choices: vec![OpenAIStreamChoice {
-                index: 0,
-                delta: OpenAIDelta {
-                    role: None,
-                    content: None,
-                    reasoning_content: Some("Analyzing...".to_string()),
-                    tool_calls: None,
-                },
-                finish_reason: None,
-            }],
-            usage: None,
-        };
-
-        let mut state = StreamTranslationState::new();
-        state.is_first = false;
-        let events = translate_stream_chunk_to_anthropic(&chunk, &mut state);
-
-        // Reasoning from non-Anthropic providers is intentionally skipped to
-        // avoid Anthropic SDK parse failures (missing thinking signatures).
-        assert!(events.is_empty());
-    }
-
-    #[test]
-    fn test_translate_stream_tool_calls() {
-        let mut state = StreamTranslationState::new();
-
-        // First chunk: message_start + text block start
-        let first_chunk = OpenAIStreamChunk {
-            id: "chunk_1".to_string(),
-            object: "chat.completion.chunk".to_string(),
-            created: 1234567890,
-            model: "qwen-3.5".to_string(),
-            choices: vec![OpenAIStreamChoice {
-                index: 0,
-                delta: OpenAIDelta {
-                    role: Some("assistant".to_string()),
-                    content: Some("I'll read the file.".to_string()),
-                    reasoning_content: None,
-                    tool_calls: None,
-                },
-                finish_reason: None,
-            }],
-            usage: None,
-        };
-        let events = translate_stream_chunk_to_anthropic(&first_chunk, &mut state);
-        assert_eq!(events[0].event_type, "message_start");
-        assert_eq!(events[1].event_type, "content_block_start");
-        assert_eq!(events[2].event_type, "content_block_delta");
-
-        // Second chunk: tool call start
-        let tool_start_chunk = OpenAIStreamChunk {
-            id: "chunk_1".to_string(),
-            object: "chat.completion.chunk".to_string(),
-            created: 1234567890,
-            model: "qwen-3.5".to_string(),
-            choices: vec![OpenAIStreamChoice {
-                index: 0,
-                delta: OpenAIDelta {
-                    role: None,
-                    content: None,
-                    reasoning_content: None,
-                    tool_calls: Some(vec![OpenAIStreamToolCall {
-                        index: 0,
-                        id: Some("call_abc".to_string()),
-                        function: Some(OpenAIStreamToolFunction {
-                            name: Some("bash".to_string()),
-                            arguments: Some(String::new()),
-                        }),
-                    }]),
-                },
-                finish_reason: None,
-            }],
-            usage: None,
-        };
-        let events = translate_stream_chunk_to_anthropic(&tool_start_chunk, &mut state);
-        assert_eq!(events[0].event_type, "content_block_start");
-        let block = events[0].content_block.as_ref().unwrap();
-        assert_eq!(block["type"], "tool_use");
-        assert_eq!(block["id"], "call_abc");
-        assert_eq!(block["name"], "bash");
-        assert_eq!(state.active_tool_indices, vec![1]);
-
-        // Third chunk: tool call arguments
-        let tool_args_chunk = OpenAIStreamChunk {
-            id: "chunk_1".to_string(),
-            object: "chat.completion.chunk".to_string(),
-            created: 1234567890,
-            model: "qwen-3.5".to_string(),
-            choices: vec![OpenAIStreamChoice {
-                index: 0,
-                delta: OpenAIDelta {
-                    role: None,
-                    content: None,
-                    reasoning_content: None,
-                    tool_calls: Some(vec![OpenAIStreamToolCall {
-                        index: 0,
-                        id: None,
-                        function: Some(OpenAIStreamToolFunction {
-                            name: None,
-                            arguments: Some("{\"command\":\"ls\"}".to_string()),
-                        }),
-                    }]),
-                },
-                finish_reason: None,
-            }],
-            usage: None,
-        };
-        let events = translate_stream_chunk_to_anthropic(&tool_args_chunk, &mut state);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, "content_block_delta");
-        let delta = events[0].delta.as_ref().unwrap();
-        assert_eq!(delta["type"], "input_json_delta");
-        assert_eq!(delta["partial_json"], "{\"command\":\"ls\"}");
-
-        // Fourth chunk: finish_reason
-        let finish_chunk = OpenAIStreamChunk {
-            id: "chunk_1".to_string(),
-            object: "chat.completion.chunk".to_string(),
-            created: 1234567890,
-            model: "qwen-3.5".to_string(),
-            choices: vec![OpenAIStreamChoice {
-                index: 0,
-                delta: OpenAIDelta::default(),
-                finish_reason: Some("tool_calls".to_string()),
-            }],
-            usage: None,
-        };
-        let events = translate_stream_chunk_to_anthropic(&finish_chunk, &mut state);
-        // A finish chunk leaves blocks open so late argument frames are still
-        // emitted; the terminal flush closes each block exactly once.
-        assert!(
-            events.is_empty(),
-            "a finish chunk must not close blocks before the terminal: {events:?}"
-        );
-        assert_eq!(state.finish_reason.as_deref(), Some("tool_calls"));
-
-        let stops = close_open_content_blocks(&mut state);
-        assert_eq!(stops.len(), 2);
-        assert_eq!(stops[0].event_type, "content_block_stop");
-        assert_eq!(stops[0].index, Some(0));
-        assert_eq!(stops[1].event_type, "content_block_stop");
-        assert_eq!(stops[1].index, Some(1));
-    }
-
-    #[test]
-    fn test_translate_tool_result() {
-        let request = AnthropicRequest {
-            model: "claude-sonnet-4-6".to_string(),
-            messages: vec![
-                Message {
-                    role: "user".to_string(),
-                    content: serde_json::json!("What's 2+2?"),
-                    tool_call_id: None,
-                },
-                Message {
-                    role: "assistant".to_string(),
-                    content: serde_json::json!([{
-                        "type": "tool_use",
-                        "id": "toolu_123",
-                        "name": "calculator",
-                        "input": {"expression": "2+2"}
-                    }]),
-                    tool_call_id: None,
-                },
-                Message {
-                    role: "user".to_string(),
-                    content: serde_json::json!([{
-                        "type": "tool_result",
-                        "tool_use_id": "toolu_123",
-                        "content": "4"
-                    }]),
-                    tool_call_id: None,
-                },
-            ],
-            system: None,
-            max_tokens: Some(1000),
-            temperature: None,
-            stream: None,
-            tools: None,
-            extra: serde_json::Map::new(),
-            thinking: None,
-            output_config: None,
-        };
-
-        let openai_req = translate_request_anthropic_to_openai(&request, "gpt-4");
-
-        // Should have: user, assistant, tool messages
-        let assistant_msg = openai_req
-            .messages
-            .iter()
-            .find(|m| m.role == "assistant")
-            .expect("Should have assistant message");
-        let assistant_tool_calls = assistant_msg
-            .tool_calls
-            .as_ref()
-            .expect("assistant should include tool_calls");
-        assert_eq!(assistant_tool_calls.len(), 1);
-        assert_eq!(assistant_tool_calls[0].id.as_deref(), Some("toolu_123"));
-        assert_eq!(
-            assistant_tool_calls[0]
-                .function
-                .as_ref()
-                .map(|f| f.name.as_str()),
-            Some("calculator")
-        );
-
-        let tool_msg = openai_req
-            .messages
-            .iter()
-            .find(|m| m.role == "tool")
-            .expect("Should have tool message");
-        assert_eq!(
-            tool_msg.content,
-            Some(serde_json::Value::String("4".to_string()))
-        );
-        assert_eq!(tool_msg.tool_call_id, Some("toolu_123".to_string()));
-    }
-
-    #[test]
-    fn test_translate_reasoning_model_adds_reasoning_content_for_assistant_tool_calls() {
-        let request = AnthropicRequest {
-            model: "deepseek-reasoner".to_string(),
-            messages: vec![Message {
-                role: "assistant".to_string(),
-                content: serde_json::json!([{
-                    "type": "tool_use",
-                    "id": "call_abc",
-                    "name": "calculator",
-                    "input": {"expression": "2+2"}
-                }]),
-                tool_call_id: None,
-            }],
-            system: None,
-            max_tokens: Some(1000),
-            temperature: None,
-            stream: Some(false),
-            tools: None,
-            extra: serde_json::Map::new(),
-            thinking: None,
-            output_config: None,
-        };
-
-        let openai_req = translate_request_anthropic_to_openai(&request, "deepseek-reasoner");
-        assert_eq!(openai_req.messages.len(), 1);
-        let msg = &openai_req.messages[0];
-        assert_eq!(msg.role, "assistant");
-        assert_eq!(msg.reasoning_content.as_deref(), Some(""));
-        assert!(msg.tool_calls.is_some());
-    }
-
-    #[test]
-    fn test_translate_preserves_tool_call_id_for_tool_role_message() {
-        let request = AnthropicRequest {
-            model: "deepseek-reasoner".to_string(),
-            messages: vec![
-                Message {
-                    role: "assistant".to_string(),
-                    content: serde_json::json!({
-                        "tool_calls": [{
-                            "id": "call_abc",
-                            "type": "function",
-                            "function": {
-                                "name": "calculator",
-                                "arguments": "{\"expression\":\"2+2\"}"
-                            }
-                        }]
-                    }),
-                    tool_call_id: None,
-                },
-                Message {
-                    role: "tool".to_string(),
-                    content: serde_json::Value::String("4".to_string()),
-                    tool_call_id: Some("call_abc".to_string()),
-                },
-            ],
-            system: None,
-            max_tokens: Some(1000),
-            temperature: None,
-            stream: Some(false),
-            tools: None,
-            extra: serde_json::Map::new(),
-            thinking: None,
-            output_config: None,
-        };
-
-        let openai_req = translate_request_anthropic_to_openai(&request, "deepseek-reasoner");
-        let tool_msg = openai_req
-            .messages
-            .iter()
-            .find(|m| m.role == "tool")
-            .expect("expected tool message");
-
-        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_abc"));
-        assert_eq!(
-            tool_msg.content,
-            Some(serde_json::Value::String("4".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_internal_request_to_anthropic_preserves_tool_call_id() {
-        let internal = crate::frontend::InternalRequest {
-            model: "deepseek,deepseek-reasoner".to_string(),
-            messages: vec![
-                crate::frontend::Message {
-                    role: "user".to_string(),
-                    content: serde_json::Value::String("use a tool".to_string()),
-                    tool_call_id: None,
-                },
-                crate::frontend::Message {
-                    role: "tool".to_string(),
-                    content: serde_json::Value::String("4".to_string()),
-                    tool_call_id: Some("call_abc".to_string()),
-                },
-            ],
-            system: None,
-            max_tokens: Some(512),
-            temperature: None,
-            stream: Some(false),
-            tools: None,
-            tool_choice: None,
-            stop_sequences: None,
-            extra_params: None,
-        };
-
-        let anthropic_req = internal_request_to_anthropic_request(internal);
-        let tool_msg = anthropic_req
-            .messages
-            .iter()
-            .find(|m| m.role == "tool")
-            .expect("expected tool role message");
-        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_abc"));
-    }
-
-    #[test]
-    fn test_responses_request_normalizes_developer_role() {
-        let request = serde_json::json!({
-            "model": "mock,test-model",
-            "stream": false,
-            "input": [{
-                "type": "message",
-                "role": "developer",
-                "content": [{"type": "input_text", "text": "Follow policy"}]
-            }]
-        });
-
-        let openai = responses_request_to_openai_chat_request(&request).unwrap();
-        let messages = openai
-            .get("messages")
-            .and_then(|v| v.as_array())
-            .expect("messages array");
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0]["role"], "system");
-    }
-
-    #[test]
-    fn test_responses_request_uses_max_completion_tokens() {
-        let request = serde_json::json!({
-            "model": "codex,gpt-5.5",
-            "stream": false,
-            "max_output_tokens": 128,
-            "input": [{
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "Hello"}]
-            }]
-        });
-
-        let openai = responses_request_to_openai_chat_request(&request).unwrap();
-        assert_eq!(openai["max_completion_tokens"], 128);
-        assert!(openai.get("max_tokens").is_none());
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod image_transport_tests;

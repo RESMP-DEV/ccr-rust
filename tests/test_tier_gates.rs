@@ -242,7 +242,10 @@ fn build_app_with_pollers(
     let state = ccr_rust::router::AppState::from_config(config)
         .unwrap()
         .with_quota_tracker(quota_tracker.clone());
-    ccr_rust::quota::spawn_quota_pollers(&state.policy().config, state.quota_tracker.clone());
+    ccr_rust::quota::spawn_quota_pollers(
+        &state.policy_snapshot().config,
+        state.quota_tracker.clone(),
+    );
     let app = Router::new()
         .route("/v1/messages", post(ccr_rust::router::handle_messages))
         .with_state(state);

@@ -461,6 +461,7 @@ async fn run_server(
 
     let auth_host = config.auth_host().to_string();
     let auth_port = config.auth_port();
+    validate_boot_auth_listener(auth_port, config.client_api_key().is_some(), port)?;
 
     let state = AppState::from_config(config)?
         .with_ewma_tracker(ewma_tracker)
@@ -468,12 +469,12 @@ async fn run_server(
         .with_shutdown_timeout(shutdown_timeout)
         .with_debug_capture(debug_capture);
     let max_request_body_bytes = state.max_request_body_bytes;
-    ccr_rust::quota::spawn_quota_pollers(&state.policy().config, state.quota_tracker.clone());
+    ccr_rust::quota::spawn_quota_pollers(
+        &state.policy_snapshot().config,
+        state.quota_tracker.clone(),
+    );
 
     let addr = SocketAddr::from((host.parse::<std::net::IpAddr>()?, port));
-    if auth_port == Some(port) {
-        anyhow::bail!("AUTH_PORT must differ from the local PORT {port}");
-    }
     let auth_addr = auth_port.map(|auth_port| {
         SocketAddr::from((
             auth_host
@@ -514,6 +515,23 @@ async fn run_server(
         local_server.await?;
     }
 
+    Ok(())
+}
+
+fn validate_boot_auth_listener(
+    auth_port: Option<u16>,
+    has_client_api_key: bool,
+    port: u16,
+) -> anyhow::Result<()> {
+    if auth_port.is_some() && !has_client_api_key {
+        anyhow::bail!(
+            "AUTH_PORT is configured without CLIENT_API_KEY; refusing to bind an authenticated \
+             listener that would reject all traffic"
+        );
+    }
+    if auth_port == Some(port) {
+        anyhow::bail!("AUTH_PORT must differ from the local PORT {port}");
+    }
     Ok(())
 }
 
@@ -1026,5 +1044,17 @@ mod client_listener_tests {
             .await
             .unwrap();
         assert_eq!(authenticated.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn boot_auth_listener_rejects_auth_port_without_client_api_key() {
+        let err = validate_boot_auth_listener(Some(3459), false, 3456).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("AUTH_PORT is configured without CLIENT_API_KEY"),
+            "{err}"
+        );
+        validate_boot_auth_listener(Some(3459), true, 3456).unwrap();
+        validate_boot_auth_listener(None, false, 3456).unwrap();
     }
 }

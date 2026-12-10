@@ -11,14 +11,11 @@ use crate::circuit_breaker::CircuitBreaker;
 use crate::config::policy::BootInfraSummary;
 use crate::config::{Config, RuntimePolicy};
 use crate::debug_capture::DebugCapture;
-#[cfg(feature = "gp")]
-use crate::gp_router::GpRequestRouter;
 use crate::quota::QuotaTracker;
 use crate::ratelimit::RateLimitTracker;
 use crate::retry_budget::RetryBudget;
 use crate::routing::EwmaTracker;
 use crate::stickiness::StickySessionTracker;
-use crate::transformer::TransformerRegistry;
 
 // ============================================================================
 // Error Types
@@ -96,7 +93,7 @@ pub struct AppState {
 
 impl AppState {
     /// Load a strong snapshot of the active [`RuntimePolicy`].
-    pub fn policy(&self) -> Arc<RuntimePolicy> {
+    pub fn policy_snapshot(&self) -> Arc<RuntimePolicy> {
         self.policy.load_full()
     }
 
@@ -178,34 +175,6 @@ impl AppState {
 
     pub fn with_debug_capture(mut self, debug_capture: Option<Arc<DebugCapture>>) -> Self {
         self.debug_capture = debug_capture;
-        self
-    }
-
-    pub fn with_max_request_body_bytes(mut self, max_request_body_bytes: usize) -> Self {
-        self.max_request_body_bytes = max_request_body_bytes;
-        self
-    }
-
-    pub fn with_transformer_registry(self, transformer_registry: Arc<TransformerRegistry>) -> Self {
-        let mut next = (*self.policy.load_full()).clone();
-        next.transformer_registry = transformer_registry;
-        self.policy.store(Arc::new(next));
-        self
-    }
-
-    #[cfg(feature = "gp")]
-    pub fn with_gp_router(self, gp_router: Option<Arc<GpRequestRouter>>) -> Self {
-        let mut next = (*self.policy.load_full()).clone();
-        next.gp_router = gp_router;
-        self.policy.store(Arc::new(next));
-        self
-    }
-
-    #[cfg(not(feature = "gp"))]
-    pub fn with_gp_router(self, gp_router: Option<()>) -> Self {
-        let mut next = (*self.policy.load_full()).clone();
-        next.gp_router = gp_router;
-        self.policy.store(Arc::new(next));
         self
     }
 }
