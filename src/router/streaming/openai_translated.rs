@@ -92,9 +92,10 @@ pub async fn stream_response_translated(
 ) -> Response {
     let _model_name = model_name.to_string();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(buffer_size);
+    let active_stream_guard = ActiveStreamGuard::from_current_scope();
 
     tokio::spawn(async move {
-        let _active_stream_guard = ActiveStreamGuard::new();
+        let _active_stream_guard = active_stream_guard;
         let mut stream = byte_stream;
         let mut decoder = SseFrameDecoder::new();
         let mut translation_state = StreamTranslationState::new();

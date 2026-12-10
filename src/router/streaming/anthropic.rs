@@ -30,9 +30,10 @@ pub async fn stream_anthropic_response_with_tracking(
     let local_estimate = verify_ctx.local_estimate;
     let pricing = verify_ctx.pricing;
     let served_model = verify_ctx.served_model.clone();
+    let active_stream_guard = ActiveStreamGuard::from_current_scope();
 
     tokio::spawn(async move {
-        let _active_stream_guard = ActiveStreamGuard::new();
+        let _active_stream_guard = active_stream_guard;
         let mut stream = byte_stream;
         let mut decoder = SseFrameDecoder::new();
         let mut input_tokens: u64 = 0;
@@ -539,10 +540,7 @@ pub(super) fn emit_anthropic_sse_events(
         }
 
         // content_block_stop (common to all block types)
-        let stop = serde_json::json!({
-            "type": "content_block_stop",
-            "index": idx
-        });
+        let stop = serde_json::json!({"type": "content_block_stop", "index": idx});
         events.push(format!("event: content_block_stop\ndata: {}\n\n", stop));
     }
 

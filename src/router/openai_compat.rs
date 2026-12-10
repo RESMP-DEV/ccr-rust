@@ -20,7 +20,6 @@ use tracing::error;
 use crate::frontend::codex::CodexFrontend;
 use crate::frontend::detect_frontend;
 use crate::frontend::Frontend;
-use crate::metrics::ActiveStreamGuard;
 use crate::sse::SseFrameDecoder;
 use crate::transform::anthropic_to_openai::AnthropicToOpenAiResponseTransformer;
 use crate::transformer::Transformer;
@@ -435,7 +434,10 @@ async fn convert_anthropic_stream_response_to_openai(response: Response) -> Resp
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(100);
 
     tokio::spawn(async move {
-        let _active_stream_guard = ActiveStreamGuard::new();
+        // The upstream stream task (`stream_anthropic_response_with_tracking` or
+        // `stream_response_translated`) owns the single `ActiveStreamGuard` so
+        // translated `/v1/chat/completions` and `/v1/responses` streams are not
+        // double-counted.
         let mut stream = body.into_data_stream();
         let mut decoder = SseFrameDecoder::new();
         let transformer = AnthropicToOpenAiResponseTransformer;

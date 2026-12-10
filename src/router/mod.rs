@@ -70,34 +70,13 @@ use crate::config::ModelAliasTarget;
 use crate::frontend::{detect_frontend, FrontendType};
 use crate::metrics::record_deterministic_rejection;
 use crate::metrics::{
-    estimate_request_tokens, increment_active_requests, record_anthropic_request_tools,
+    estimate_request_tokens, record_anthropic_request_tools,
     record_anthropic_response_tools_from_response, record_failure, record_hedge_launched,
     record_hedge_win, record_hold_wait, record_pre_request_tokens, record_primary_hedge_win,
     record_request_duration_with_frontend, record_request_with_frontend, record_retry_sweep,
     sync_ewma_gauge,
 };
 use crate::routing::AttemptTimer;
-
-/// RAII guard that decrements active_requests when dropped.
-struct ActiveRequestGuard {
-    _retry_budget: crate::retry_budget::ActiveRequest,
-}
-
-impl ActiveRequestGuard {
-    fn new(retry_budget: &std::sync::Arc<crate::retry_budget::RetryBudget>) -> Self {
-        increment_active_requests(1);
-        Self {
-            _retry_budget: retry_budget.request_started(),
-        }
-    }
-}
-
-impl Drop for ActiveRequestGuard {
-    fn drop(&mut self) {
-        increment_active_requests(-1);
-        // `_retry_budget` drops after this method and decrements its own count.
-    }
-}
 
 struct SelectedAttempt<'a> {
     result: Result<Response, TryRequestError>,
@@ -527,7 +506,22 @@ async fn handle_messages_inner(
     passthrough: InboundPassthrough,
     frontend_override: Option<FrontendType>,
 ) -> Response {
-    let _guard = ActiveRequestGuard::new(&state.retry_budget);
+    let active_streams = state.active_streams.clone();
+    crate::metrics::scope_active_stream_counter(
+        active_streams,
+        handle_messages_scoped(state, headers, request, passthrough, frontend_override),
+    )
+    .await
+}
+
+async fn handle_messages_scoped(
+    state: AppState,
+    headers: HeaderMap,
+    request: AnthropicRequest,
+    passthrough: InboundPassthrough,
+    frontend_override: Option<FrontendType>,
+) -> Response {
+    let guard = ActiveRequestGuard::new(&state.retry_budget);
     let start = std::time::Instant::now();
     let config = &state.config;
     let tiers = config.backend_tiers();
@@ -996,14 +990,14 @@ async fn handle_messages_inner(
                             if strict_model {
                                 strict_model::mark_response(&mut response);
                             }
-                            return response;
+                            return maybe_attach_request_guard(response, guard);
                         }
 
                         let mut response = response;
                         if strict_model {
                             strict_model::mark_response(&mut response);
                         }
-                        return response;
+                        return maybe_attach_request_guard(response, guard);
                     }
                     Err(TryRequestError::RateLimited(retry_after)) => {
                         // Dispatch records the 429 (tracker, hit and backoff
