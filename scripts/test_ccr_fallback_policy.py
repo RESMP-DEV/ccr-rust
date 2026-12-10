@@ -1132,6 +1132,102 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn("minimax,MiniMax-M4", o_gates)
         self.assertIn("minimax", ocr["Router"]["quotaSources"])
 
+    def test_phase35e_zai_and_gemini_reasoning_gates(self) -> None:
+        machine_policy = policy.default_policy()
+        base_config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+            },
+        }
+        expected_glm54_main = {
+            "reasoningPolicy": {
+                "toolContinuationMaxEffort": "low",
+                "largePromptTokens": 150000,
+                "largePromptMaxEffort": "medium",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "low",
+                "bypassOnStrict": True,
+            },
+        }
+        expected_glm54_worker = {
+            "reasoningPolicy": {
+                "maxEffort": "medium",
+                "toolContinuationMaxEffort": "low",
+                "largePromptTokens": 100000,
+                "largePromptMaxEffort": "low",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "low",
+                "highConcurrencyThreshold": 4,
+                "highConcurrencyMaxEffort": "low",
+                "bypassOnStrict": True,
+            },
+        }
+        expected_glm53_flash_main = {
+            "reasoningPolicy": {
+                "maxEffort": "high",
+                "toolContinuationMaxEffort": "low",
+                "largePromptTokens": 120000,
+                "largePromptMaxEffort": "low",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "low",
+                "bypassOnStrict": True,
+            },
+        }
+        expected_glm53_flash_worker = {
+            "reasoningPolicy": {
+                "maxEffort": "medium",
+                "toolContinuationMaxEffort": "low",
+                "largePromptTokens": 80000,
+                "largePromptMaxEffort": "low",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "low",
+                "highConcurrencyThreshold": 4,
+                "highConcurrencyMaxEffort": "low",
+                "bypassOnStrict": True,
+            },
+        }
+        expected_gemini_hydrogen = {
+            "reasoningPolicy": {
+                "maxEffort": "high",
+                "toolContinuationMaxEffort": "low",
+                "largePromptTokens": 120000,
+                "largePromptMaxEffort": "medium",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "low",
+                "bypassOnStrict": True,
+            },
+        }
+
+        for consumer in ("config.json", "config-auth.json"):
+            with self.subTest(consumer=consumer):
+                derived = policy.derive(
+                    copy.deepcopy(base_config), machine_policy, consumer
+                )
+                gates = derived["Router"]["tierGates"]
+                self.assertEqual(gates["zai,glm-5.4"], expected_glm54_main)
+                self.assertEqual(
+                    gates["zai,glm-5.3-flash"], expected_glm53_flash_main
+                )
+                self.assertEqual(
+                    gates["gemini-api,gemini-4-hydrogen"], expected_gemini_hydrogen
+                )
+
+        for consumer in ("glm-workers.json", "ocr-reviewers.json"):
+            with self.subTest(consumer=consumer):
+                derived = policy.derive(
+                    copy.deepcopy(base_config), machine_policy, consumer
+                )
+                gates = derived["Router"]["tierGates"]
+                self.assertEqual(gates["zai,glm-5.4"], expected_glm54_worker)
+                self.assertEqual(
+                    gates["zai,glm-5.3-flash"], expected_glm53_flash_worker
+                )
+                self.assertEqual(
+                    gates["gemini-api,gemini-4-hydrogen"], expected_gemini_hydrogen
+                )
+
     def test_strata_context_gate_remains_pinned_after_chain_removal(self) -> None:
         # The Strata Qwen4-35B server advertises the model's native
         # 1,048,576-token context and rejects an oversized prompt with HTTP 400

@@ -65,6 +65,8 @@ fn reasoning_effort_parse_ordering_step_down_and_gemini_mapping() {
         ReasoningEffort::None
     );
 
+    assert_eq!(ReasoningEffort::Minimal.as_openai_str(false), "minimal");
+    assert_eq!(ReasoningEffort::Minimal.as_openai_str(true), "low");
     assert_eq!(ReasoningEffort::Max.as_openai_str(false), "max");
     assert_eq!(ReasoningEffort::Max.as_openai_str(true), "xhigh");
     assert_eq!(ReasoningEffort::High.as_openai_str(true), "high");
@@ -1017,4 +1019,61 @@ fn clamp_thinking_budget_skips_small_max_tokens_and_never_violates_floor() {
         ));
         assert_eq!(body["thinking"]["budget_tokens"], 8000);
     }
+}
+
+#[test]
+fn gemini_minimal_effort_maps_to_low_on_wire() {
+    let gemini = make_provider(
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        ProviderProtocol::Openai,
+    );
+    let policy = ReasoningPolicyConfig {
+        hedge_max_effort: Some(ReasoningEffort::Minimal),
+        retry_step_down: 1,
+        ..Default::default()
+    };
+
+    // Case 1: hedgeMaxEffort = "minimal" emits reasoning_effort = "low" on Gemini.
+    let ctx_hedge = ReasoningContext {
+        policy: &policy,
+        workload: base_workload(),
+        interval_remaining_pct: None,
+        attempt_index: 0,
+        is_hedge: true,
+        active_requests: 0,
+        is_strict: false,
+    };
+    let mut hedge_body = json!({
+        "model": "gemini-4-hydrogen",
+        "reasoning_effort": "high",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    assert!(apply_reasoning_policy(
+        &gemini,
+        "gemini-api,gemini-4-hydrogen",
+        &mut hedge_body,
+        ClientEffort::Known(ReasoningEffort::High),
+        &ctx_hedge
+    ));
+    assert_eq!(hedge_body["reasoning_effort"], "low");
+
+    // Case 2: retryStepDown = 1 stepping Low -> Minimal emits reasoning_effort = "low" on Gemini.
+    let ctx_retry = ReasoningContext {
+        attempt_index: 1,
+        is_hedge: false,
+        ..ctx_hedge
+    };
+    let mut retry_body = json!({
+        "model": "gemini-4-hydrogen",
+        "reasoning_effort": "low",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    assert!(apply_reasoning_policy(
+        &gemini,
+        "gemini-api,gemini-4-hydrogen",
+        &mut retry_body,
+        ClientEffort::Known(ReasoningEffort::Low),
+        &ctx_retry
+    ));
+    assert_eq!(retry_body["reasoning_effort"], "low");
 }

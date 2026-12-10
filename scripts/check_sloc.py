@@ -166,7 +166,10 @@ SOURCE_ROOT = ROOT / "src"
 # preservation and strict clamp_thinking_budget bounds in router/reasoning.rs
 # + router/reasoning_tests.rs, and dispatch/router wiring (router/mod.rs,
 # router/dispatch.rs). Measured total 62359; zero hotspot ceilings changed.
-TOTAL_CEILING = 62_359
+# Re-pinned 2026-12-10 for Phase 3.5E Gemini Minimal -> low wire mapping
+# (config/types.rs, router/reasoning_tests.rs). Measured total 62419; zero
+# hotspot ceilings changed.
+TOTAL_CEILING = 62_419
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
