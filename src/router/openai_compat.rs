@@ -79,13 +79,14 @@ fn openai_tool_choice_to_anthropic(choice: &serde_json::Value) -> Option<serde_j
         serde_json::Value::String(s) => match s.as_str() {
             "auto" => Some(serde_json::json!({"type": "auto"})),
             "required" => Some(serde_json::json!({"type": "any"})),
-            "none" => None,
+            "none" => Some(serde_json::json!({"type": "none"})),
             _ => None,
         },
         serde_json::Value::Object(map) => match map.get("type").and_then(serde_json::Value::as_str)
         {
             Some("auto") => Some(serde_json::json!({"type": "auto"})),
             Some("any") => Some(serde_json::json!({"type": "any"})),
+            Some("none") => Some(serde_json::json!({"type": "none"})),
             Some("tool") => map
                 .get("name")
                 .and_then(serde_json::Value::as_str)
@@ -111,11 +112,34 @@ pub(super) fn internal_request_to_anthropic_request(
     let (thinking, output_config) =
         super::reasoning_controls::from_extra_params(req.extra_params.as_ref());
     let mut extra = serde_json::Map::new();
-    if let Some(tool_choice) = req
+    let disable_parallel_tool_use = req
+        .extra_params
+        .as_ref()
+        .and_then(|params| params.get("parallel_tool_calls"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
+    let mut tool_choice = req
         .tool_choice
         .as_ref()
-        .and_then(openai_tool_choice_to_anthropic)
-    {
+        .and_then(openai_tool_choice_to_anthropic);
+    if disable_parallel_tool_use {
+        if let Some(ref mut choice) = tool_choice {
+            if choice.get("type").and_then(serde_json::Value::as_str) != Some("none") {
+                if let Some(obj) = choice.as_object_mut() {
+                    obj.insert(
+                        "disable_parallel_tool_use".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
+            }
+        } else if req.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
+            tool_choice = Some(serde_json::json!({
+                "type": "auto",
+                "disable_parallel_tool_use": true
+            }));
+        }
+    }
+    if let Some(tool_choice) = tool_choice {
         extra.insert("tool_choice".to_string(), tool_choice);
     }
     if let Some(stop_sequences) = req.stop_sequences.filter(|seqs| !seqs.is_empty()) {
@@ -1184,7 +1208,8 @@ mod image_block_tests {
                 json!({"type": "function", "name": "get_time"}),
                 Some(json!({"type": "tool", "name": "get_time"})),
             ),
-            (json!("none"), None),
+            (json!("none"), Some(json!({"type": "none"}))),
+            (json!({"type": "none"}), Some(json!({"type": "none"}))),
             (json!({"type": "web_search"}), None),
         ];
 
@@ -1252,5 +1277,25 @@ mod image_block_tests {
         let anthropic = internal_request_to_anthropic_request(empty_controls);
         assert!(anthropic.extra.get("stop_sequences").is_none());
         assert!(anthropic.extra.get("top_p").is_none());
+
+        // parallel_tool_calls=false maps to disable_parallel_tool_use on non-"none" tool_choice.
+        let mut no_parallel = internal_with_content(json!("hi"));
+        no_parallel.tool_choice = Some(json!("auto"));
+        no_parallel.extra_params = Some(json!({"parallel_tool_calls": false}));
+        assert_eq!(
+            internal_request_to_anthropic_request(no_parallel)
+                .extra
+                .get("tool_choice"),
+            Some(&json!({"type": "auto", "disable_parallel_tool_use": true}))
+        );
+        let mut no_parallel_none = internal_with_content(json!("hi"));
+        no_parallel_none.tool_choice = Some(json!("none"));
+        no_parallel_none.extra_params = Some(json!({"parallel_tool_calls": false}));
+        assert_eq!(
+            internal_request_to_anthropic_request(no_parallel_none)
+                .extra
+                .get("tool_choice"),
+            Some(&json!({"type": "none"}))
+        );
     }
 }

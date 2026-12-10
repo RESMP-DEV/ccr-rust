@@ -53,21 +53,29 @@ fn collect_custom_tool_names(
     tools: Option<&serde_json::Value>,
     names: &mut std::collections::HashSet<String>,
 ) {
-    let Some(items) = tools.and_then(|value| value.as_array()) else {
-        return;
-    };
-    for tool in items {
-        let tool_type = tool.get("type").and_then(|value| value.as_str());
-        if tool_type == Some("custom") {
-            if let Some(name) = tool
-                .get("name")
-                .and_then(|value| value.as_str())
-                .filter(|name| !name.is_empty())
-            {
-                names.insert(name.to_string());
+    let mut stack = Vec::new();
+    if let Some(root) = tools {
+        stack.push(root);
+    }
+    while let Some(current) = stack.pop() {
+        let Some(items) = current.as_array() else {
+            continue;
+        };
+        for tool in items {
+            let tool_type = tool.get("type").and_then(|value| value.as_str());
+            if tool_type == Some("custom") {
+                if let Some(name) = tool
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .filter(|name| !name.is_empty())
+                {
+                    names.insert(name.to_string());
+                }
+            } else if tool_type == Some("namespace") {
+                if let Some(nested) = tool.get("tools") {
+                    stack.push(nested);
+                }
             }
-        } else if tool_type == Some("namespace") {
-            collect_custom_tool_names(tool.get("tools"), names);
         }
     }
 }
@@ -415,6 +423,22 @@ mod tests {
         assert!(names.contains("ns_patch"));
         assert!(!names.contains("exec_command"));
         assert!(!names.contains("ns_fn"));
+    }
+
+    #[test]
+    fn extract_custom_tool_names_handles_deeply_nested_namespaces() {
+        let mut inner = json!([{"type": "custom", "name": "deep_patch"}]);
+        for level in 0..128 {
+            inner = json!([{
+                "type": "namespace",
+                "name": format!("ns_{level}"),
+                "tools": inner
+            }]);
+        }
+        let body = json!({ "tools": inner });
+        let names = extract_custom_tool_names(&body);
+        assert_eq!(names.len(), 1);
+        assert!(names.contains("deep_patch"));
     }
 
     #[test]

@@ -769,6 +769,107 @@ async fn gemini_normalizer_appends_user_continuation_after_trailing_assistant_tu
 }
 
 #[tokio::test]
+async fn gemini_normalizer_pops_empty_assistant_turn_and_keeps_user_and_tool_call_turns() {
+    if skip_if_localhost_bind_unavailable(
+        "gemini_normalizer_pops_empty_assistant_turn_and_keeps_user_and_tool_call_turns",
+    ) {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(GEMINI_CHAT_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-norm",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gemini-4-hydrogen",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "OK"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2}
+        })))
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+
+    let config = load_config(
+        json!([{
+            "name": "gemini",
+            "api_base_url": format!("{}{}", mock_server.uri(), GEMINI_PATH),
+            "api_key": "test-gemini-key",
+            "models": ["gemini-4-hydrogen"]
+        }]),
+        "gemini,gemini-4-hydrogen",
+    );
+    let app = build_app(config);
+
+    // Case 1: trailing empty assistant turn is popped, leaving the user turn last without "Continue.".
+    let empty_trailing_req = json!({
+        "model": "gemini,gemini-4-hydrogen",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hello"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]}
+        ],
+        "stream": false
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&empty_trailing_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Case 2: trailing assistant turn carrying tool_calls is preserved without appending "Continue.".
+    let tool_call_trailing_req = json!({
+        "model": "gemini,gemini-4-hydrogen",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run it"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "ping", "arguments": "{}"}
+        ],
+        "stream": false
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&tool_call_trailing_req).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let received = mock_server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 2);
+
+    let req1: Value = received[0].body_json().unwrap();
+    let msgs1 = req1["messages"].as_array().unwrap();
+    assert_eq!(msgs1.len(), 1);
+    assert_eq!(msgs1[0]["role"], "user");
+    assert_eq!(msgs1[0]["content"], "Hello");
+
+    let req2: Value = received[1].body_json().unwrap();
+    let msgs2 = req2["messages"].as_array().unwrap();
+    assert_eq!(msgs2.last().unwrap()["role"], "assistant");
+    assert!(msgs2.last().unwrap()["tool_calls"]
+        .as_array()
+        .is_some_and(|c| !c.is_empty()));
+}
+
+#[tokio::test]
 async fn repeated_zero_index_parallel_tool_calls_stay_separate_across_responses_pipeline() {
     if skip_if_localhost_bind_unavailable(
         "repeated_zero_index_parallel_tool_calls_stay_separate_across_responses_pipeline",

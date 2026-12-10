@@ -74,7 +74,13 @@ SOURCE_ROOT = ROOT / "src"
 # router/translate_response.rs). Measured total 52275; router/mod.rs (1927) and
 # router/dispatch.rs (1689) are re-pinned at their measured values, and the
 # split module keeps its own ceiling below the 2,500 file bound.
-TOTAL_CEILING = 52_275
+# Re-pinned 2026-12-09 for PR #96 follow-up hardening: default-provider
+# requestDeadlineMs validation and quotaSource url/snapshotFile env-placeholder
+# checks (config/validate.rs), Anthropic tool_choice="none" and
+# parallel_tool_calls=false mapping (router/openai_compat.rs), and iterative
+# namespace traversal in collect_custom_tool_names (router/responses_api/handler.rs).
+# Measured total 52379; no hotspot ceilings changed.
+TOTAL_CEILING = 52_379
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
