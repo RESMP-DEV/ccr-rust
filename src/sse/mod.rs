@@ -25,10 +25,9 @@ pub struct StreamVerifyCtx {
     pub stream_start: Instant,
     /// Maximum idle time between useful SSE frames before the stream is failed.
     pub stream_idle_timeout: Duration,
-    /// Resolved token pricing for this request's model, when the provider
-    /// declares one. Used to attribute estimated dollar cost per streamed
-    /// response; ``None`` leaves the tier's cost unpriced.
+    /// Resolved token pricing for estimated streamed response dollar cost.
     pub pricing: Option<crate::config::ModelPricing>,
+    pub circuit_attempt: Option<crate::circuit_breaker::CircuitAttempt>,
 }
 
 pub mod completion;

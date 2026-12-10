@@ -9,7 +9,7 @@
 //! module transfers settlement into the spawned SSE producer task via a
 //! task-local slot (`scope_stream_completion`).
 
-use crate::circuit_breaker::{CircuitBreaker, CircuitFailureKind, ProbeGuard};
+use crate::circuit_breaker::{CircuitAttempt, CircuitFailureKind};
 use crate::frontend::FrontendType;
 use crate::metrics::{record_request_duration_with_frontend, sync_ewma_gauge};
 use crate::routing::EwmaTracker;
@@ -23,31 +23,32 @@ use tracing::debug;
 /// Construction parameters for [`StreamCompletionHook`].
 pub struct StreamCompletionInit {
     pub ewma_tracker: Arc<EwmaTracker>,
-    pub circuit_breaker: Arc<CircuitBreaker>,
     pub sticky_sessions: Arc<StickySessionTracker>,
     pub sticky_key: Option<String>,
     pub sticky_provider: Option<String>,
-    /// Full route key (`provider,model`) used by `CircuitBreaker`.
+    /// Full route key (`provider,model`) used by stickiness fallback and logs.
     pub route: String,
     /// Backend tier abbreviation used by `EwmaTracker` and Prometheus metrics.
     pub tier_name: String,
     pub started_at: Instant,
     pub max_duration_secs: f64,
     pub frontend: FrontendType,
-    pub probe_guard: Option<ProbeGuard>,
+    pub circuit_attempt: Option<CircuitAttempt>,
 }
 
 /// Owned deferred settlement hook handed off to an SSE producer task.
 ///
 /// Invariant: an unsettled `Drop` (for example, early client disconnect or
 /// spawned task cancellation before an upstream outcome) MUST NOT trip
-/// `CircuitBreaker`, penalize `EwmaTracker`, or pin `StickySessionTracker`.
-/// Upstream failures (idle timeout, transport error, missing terminal event,
-/// or truncated tool arguments) settle explicitly via `finish(false)`.
+/// `CircuitBreaker`, penalize `EwmaTracker`, or pin `StickySessionTracker`;
+/// `CircuitAttempt::drop` releases any `HalfOpen` probe slot cleanly.
+/// Upstream failures (idle timeout, transport error, missing terminal event)
+/// settle explicitly via `finish(false)` / `finish_timeout()`, while
+/// model-emitted invalid tool arguments (`finish_outcome(true, true)`) drop
+/// `CircuitAttempt` unsettled while recording EWMA failure and skipping sticky.
 pub struct StreamCompletionHook {
-    ewma_tracker: Arc<EwmaTracker>,
-    circuit_breaker: Arc<CircuitBreaker>,
-    sticky_sessions: Arc<StickySessionTracker>,
+    ewma_tracker: Option<Arc<EwmaTracker>>,
+    sticky_sessions: Option<Arc<StickySessionTracker>>,
     sticky_key: Option<String>,
     sticky_provider: Option<String>,
     route: String,
@@ -55,16 +56,15 @@ pub struct StreamCompletionHook {
     started_at: Instant,
     max_duration_secs: f64,
     frontend: FrontendType,
-    probe_guard: Option<ProbeGuard>,
+    circuit_attempt: Option<CircuitAttempt>,
     settled: bool,
 }
 
 impl StreamCompletionHook {
     pub fn new(init: StreamCompletionInit) -> Self {
         Self {
-            ewma_tracker: init.ewma_tracker,
-            circuit_breaker: init.circuit_breaker,
-            sticky_sessions: init.sticky_sessions,
+            ewma_tracker: Some(init.ewma_tracker),
+            sticky_sessions: Some(init.sticky_sessions),
             sticky_key: init.sticky_key,
             sticky_provider: init.sticky_provider,
             route: init.route,
@@ -72,51 +72,83 @@ impl StreamCompletionHook {
             started_at: init.started_at,
             max_duration_secs: init.max_duration_secs,
             frontend: init.frontend,
-            probe_guard: init.probe_guard,
+            circuit_attempt: init.circuit_attempt,
             settled: false,
         }
     }
 
-    /// Extract any half-open probe guard if this hook was never consumed by a stream.
-    pub fn take_probe_guard(&mut self) -> Option<ProbeGuard> {
-        self.probe_guard.take()
+    fn circuit_only(attempt: CircuitAttempt) -> Self {
+        Self {
+            ewma_tracker: None,
+            sticky_sessions: None,
+            sticky_key: None,
+            sticky_provider: None,
+            route: String::new(),
+            tier_name: String::new(),
+            started_at: Instant::now(),
+            max_duration_secs: 0.0,
+            frontend: FrontendType::ClaudeCode,
+            circuit_attempt: Some(attempt),
+            settled: false,
+        }
     }
 
     /// Settle deferred EWMA, circuit breaker, stickiness, and duration metrics.
-    pub fn finish(mut self, clean_ok: bool) {
+    pub fn finish(self, clean_ok: bool) {
+        let kind = (!clean_ok).then_some(CircuitFailureKind::ConnectionOrTransport);
+        self.settle(clean_ok, kind);
+    }
+
+    /// Settle deferred stream failure caused by an upstream idle timeout.
+    pub fn finish_timeout(self) {
+        self.settle(false, Some(CircuitFailureKind::Timeout));
+    }
+
+    /// Settle a translated stream end, keeping transport circuit-breaker health
+    /// unpenalized when only model-emitted tool arguments were malformed.
+    pub fn finish_outcome(self, clean_transport: bool, has_invalid_arguments: bool) {
+        if clean_transport && !has_invalid_arguments {
+            self.settle(true, None);
+        } else if clean_transport {
+            self.settle(false, None);
+        } else {
+            self.settle(false, Some(CircuitFailureKind::ConnectionOrTransport));
+        }
+    }
+
+    fn settle(mut self, clean_ok: bool, circuit_failure: Option<CircuitFailureKind>) {
         self.settled = true;
         let elapsed = self.started_at.elapsed().as_secs_f64();
 
         if clean_ok {
-            self.ewma_tracker.record_success_with_limit(
-                &self.tier_name,
-                elapsed,
-                self.max_duration_secs,
-            );
-            if let Some(probe) = self.probe_guard.take() {
-                probe.record_success();
+            if let Some(ref ewma) = self.ewma_tracker {
+                ewma.record_success_with_limit(&self.tier_name, elapsed, self.max_duration_secs);
             }
-            self.circuit_breaker.record_success(&self.route);
-            if let Some(ref key) = self.sticky_key {
+            if let Some(attempt) = self.circuit_attempt.take() {
+                attempt.record_success();
+            }
+            if let (Some(ref sticky), Some(ref key)) = (&self.sticky_sessions, &self.sticky_key) {
                 let provider = self
                     .sticky_provider
                     .as_deref()
                     .unwrap_or_else(|| self.route.split(',').next().unwrap_or(&self.route));
-                self.sticky_sessions.remember(key, provider);
+                sticky.remember(key, provider);
             }
         } else {
-            self.ewma_tracker
-                .record_failure_with_limit(&self.tier_name, self.max_duration_secs);
-            if let Some(probe) = self.probe_guard.take() {
-                probe.record_failure(CircuitFailureKind::ConnectionOrTransport);
-            } else {
-                self.circuit_breaker
-                    .record_failure(&self.route, CircuitFailureKind::ConnectionOrTransport);
+            if let Some(ref ewma) = self.ewma_tracker {
+                ewma.record_failure_with_limit(&self.tier_name, self.max_duration_secs);
+            }
+            if let Some(attempt) = self.circuit_attempt.take() {
+                if let Some(kind) = circuit_failure {
+                    attempt.record_failure(kind);
+                }
             }
         }
 
-        record_request_duration_with_frontend(&self.tier_name, elapsed, self.frontend);
-        sync_ewma_gauge(&self.ewma_tracker);
+        if let Some(ref ewma) = self.ewma_tracker {
+            record_request_duration_with_frontend(&self.tier_name, elapsed, self.frontend);
+            sync_ewma_gauge(ewma);
+        }
     }
 }
 
@@ -158,6 +190,22 @@ pub fn set_current_stream_completion(hook: StreamCompletionHook) {
     });
 }
 
+/// Take the pending [`StreamCompletionHook`] from the current task-local slot,
+/// attaching `circuit_attempt` if provided (or wrapping it in a circuit-only hook).
+pub fn take_stream_completion(
+    circuit_attempt: Option<CircuitAttempt>,
+) -> Option<StreamCompletionHook> {
+    match take_current_stream_completion() {
+        Some(mut hook) => {
+            if hook.circuit_attempt.is_none() {
+                hook.circuit_attempt = circuit_attempt;
+            }
+            Some(hook)
+        }
+        None => circuit_attempt.map(StreamCompletionHook::circuit_only),
+    }
+}
+
 /// Take the pending [`StreamCompletionHook`] from the current task-local slot.
 pub fn take_current_stream_completion() -> Option<StreamCompletionHook> {
     STREAM_COMPLETION_SLOT
@@ -169,7 +217,7 @@ pub fn take_current_stream_completion() -> Option<StreamCompletionHook> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::circuit_breaker::{CircuitBreakerConfig, CircuitDecision, CircuitStateKind};
+    use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitStateKind};
     use crate::router::{
         stream_anthropic_response_with_tracking, stream_response_translated, BoxByteStream,
     };
@@ -200,9 +248,9 @@ mod tests {
         }
 
         fn hook(&self) -> StreamCompletionHook {
+            let attempt = self.breaker.acquire_attempt("provider-a,model-x").ok();
             StreamCompletionHook::new(StreamCompletionInit {
                 ewma_tracker: self.ewma.clone(),
-                circuit_breaker: self.breaker.clone(),
                 sticky_sessions: self.sticky.clone(),
                 sticky_key: Some("conv-1".to_string()),
                 sticky_provider: Some("provider-a".to_string()),
@@ -211,14 +259,13 @@ mod tests {
                 started_at: Instant::now() - Duration::from_millis(20),
                 max_duration_secs: 30.0,
                 frontend: FrontendType::ClaudeCode,
-                probe_guard: None,
+                circuit_attempt: attempt,
             })
         }
 
-        fn hook_with_probe(&self, probe: ProbeGuard) -> StreamCompletionHook {
+        fn hook_with_attempt(&self, attempt: CircuitAttempt) -> StreamCompletionHook {
             StreamCompletionHook::new(StreamCompletionInit {
                 ewma_tracker: self.ewma.clone(),
-                circuit_breaker: self.breaker.clone(),
                 sticky_sessions: self.sticky.clone(),
                 sticky_key: Some("conv-1".to_string()),
                 sticky_provider: Some("provider-a".to_string()),
@@ -227,7 +274,7 @@ mod tests {
                 started_at: Instant::now() - Duration::from_millis(20),
                 max_duration_secs: 30.0,
                 frontend: FrontendType::ClaudeCode,
-                probe_guard: Some(probe),
+                circuit_attempt: Some(attempt),
             })
         }
     }
@@ -245,13 +292,14 @@ mod tests {
             stream_start: Instant::now(),
             stream_idle_timeout: Duration::from_millis(50),
             pricing: None,
+            circuit_attempt: None,
         }
     }
 
     #[test]
     fn finish_true_records_ewma_success_closes_circuit_breaker_and_pins_sticky() {
         let fix = Fixture::new(2);
-        // Move breaker to HalfOpen via an expired Open state, then acquire probe.
+        // Move breaker to HalfOpen via an expired Open state, then acquire probe attempt.
         let past = Instant::now() - Duration::from_secs(60);
         fix.breaker.record_failure_at(
             "provider-a,model-x",
@@ -263,17 +311,14 @@ mod tests {
             CircuitFailureKind::ConnectionOrTransport,
             past,
         );
-        let probe = match fix.breaker.try_acquire("provider-a,model-x") {
-            CircuitDecision::AllowProbe(p) => p,
-            other => panic!("expected HalfOpen probe, got {other:?}"),
-        };
+        let attempt = fix.breaker.acquire_attempt("provider-a,model-x").unwrap();
+        assert!(attempt.is_probe());
         assert_eq!(
             fix.breaker.state_snapshot("provider-a,model-x"),
             CircuitStateKind::HalfOpen
         );
 
-        fix.hook().finish(true);
-        drop(probe);
+        fix.hook_with_attempt(attempt).finish(true);
 
         let (ewma, samples) = fix.ewma.get_latency("provider-a").unwrap();
         assert_eq!(samples, 1);
@@ -473,9 +518,11 @@ mod tests {
         let mut body = response.into_body().into_data_stream();
         while body.next().await.is_some() {}
 
+        // Model-emitted truncated tool arguments on an otherwise cleanly terminated
+        // stream penalize EWMA and skip stickiness without tripping transport CB.
         assert_eq!(
             fix.breaker.state_snapshot("provider-a,model-x"),
-            CircuitStateKind::Open
+            CircuitStateKind::Closed
         );
         assert!(fix.sticky.preferred_provider("conv-1").is_none());
         assert_eq!(fix.ewma.get_latency("provider-a").unwrap().1, 1);
@@ -538,21 +585,17 @@ mod tests {
             CircuitFailureKind::ConnectionOrTransport,
             past,
         );
-        let probe1 = match fix.breaker.try_acquire("provider-a,model-x") {
-            CircuitDecision::AllowProbe(p) => p,
-            other => panic!("expected HalfOpen probe, got {other:?}"),
-        };
+        let attempt1 = fix.breaker.acquire_attempt("provider-a,model-x").unwrap();
+        assert!(attempt1.is_probe());
         // Dropping unsettled releases the HalfOpen slot without closing or opening.
-        drop(fix.hook_with_probe(probe1));
+        drop(fix.hook_with_attempt(attempt1));
         assert_eq!(
             fix.breaker.state_snapshot("provider-a,model-x"),
             CircuitStateKind::HalfOpen
         );
-        let probe2 = match fix.breaker.try_acquire("provider-a,model-x") {
-            CircuitDecision::AllowProbe(p) => p,
-            other => panic!("expected HalfOpen probe slot to be released, got {other:?}"),
-        };
-        fix.hook_with_probe(probe2).finish(false);
+        let attempt2 = fix.breaker.acquire_attempt("provider-a,model-x").unwrap();
+        assert!(attempt2.is_probe());
+        fix.hook_with_attempt(attempt2).finish(false);
         assert_eq!(
             fix.breaker.state_snapshot("provider-a,model-x"),
             CircuitStateKind::Open

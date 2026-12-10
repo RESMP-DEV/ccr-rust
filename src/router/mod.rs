@@ -88,11 +88,11 @@ async fn execute_attempt<'a>(
     tier_name: &str,
     hedge_tier: Option<(&str, &str)>,
     retry_permit: Option<crate::retry_budget::RetryPermit>,
+    circuit_attempt: crate::circuit_breaker::CircuitAttempt,
     attempt: usize,
     frontend: FrontendType,
     telemetry_frontend: FrontendType,
     sticky_key: Option<&str>,
-    probe_guard: &mut Option<crate::circuit_breaker::ProbeGuard>,
     local_estimate: u64,
     client_wants_stream: bool,
     request_deadline: Option<tokio::time::Instant>,
@@ -142,11 +142,7 @@ async fn execute_attempt<'a>(
         frontend,
         telemetry_frontend,
         sticky_key,
-        probe_guard: if primary_effective_stream {
-            probe_guard.take()
-        } else {
-            None
-        },
+        circuit_attempt,
     });
     tokio::pin!(primary_future);
     let _primary_retry_permit = (retry_permit, attempt);
@@ -166,25 +162,22 @@ async fn execute_attempt<'a>(
         biased;
         selected = &mut primary_future => Some(selected),
         _ = &mut hedge_sleep => {
-            let Some(hedge_retry_permit) = state
+            let hedge_launch = state
                 .retry_budget
                 .acquire_retry(config.router().retry_budget_percent)
-            else {
-                return Some(primary_future.await);
-            };
-            let _hedge_retry_permit = hedge_retry_permit;
-            let hedge_provider = config.resolve_provider(hedge_tier);
-            let hedge_provider_limit = hedge_provider.and_then(|provider| provider.max_inflight);
-            let hedge_provider_token_limit =
-                hedge_provider.and_then(|provider| provider.max_inflight_tokens);
-            let Some(hedge_admission_permit) = state
-                .admission_tracker
-                .acquire(
-                    hedge_tier,
-                    hedge_provider_limit,
-                    local_estimate,
-                    hedge_provider_token_limit,
-                )
+                .and_then(|retry_permit| {
+                    let hedge_provider = config.resolve_provider(hedge_tier);
+                    let admission_permit = state.admission_tracker.acquire(
+                        hedge_tier,
+                        hedge_provider.and_then(|p| p.max_inflight),
+                        local_estimate,
+                        hedge_provider.and_then(|p| p.max_inflight_tokens),
+                    )?;
+                    let circuit_attempt = state.circuit_breaker.acquire_attempt(hedge_tier).ok()?;
+                    Some((retry_permit, admission_permit, circuit_attempt))
+                });
+            let Some((_hedge_retry_permit, hedge_admission_permit, hedge_circuit_attempt)) =
+                hedge_launch
             else {
                 return Some(primary_future.await);
             };
@@ -210,7 +203,7 @@ async fn execute_attempt<'a>(
                 frontend,
                 telemetry_frontend,
                 sticky_key,
-                probe_guard: None,
+                circuit_attempt: hedge_circuit_attempt,
             });
             tokio::pin!(hedge_future);
             record_hedge_launched();
@@ -630,19 +623,45 @@ async fn handle_messages_scoped(
         }
         let all_admission_deferred =
             !ordered.is_empty() && admission_deferred.len() == ordered.len();
+        let ready_len = admission_ready.len();
         let pass_order: Vec<&(String, String)> = admission_ready
             .into_iter()
             .chain(admission_deferred.iter().copied())
             .collect();
-        let fail_open_route = state.circuit_breaker.fail_open_candidate(
-            &pass_order,
-            &rejected_tiers,
-            &state.ratelimit_tracker,
-            config,
-        );
+        let mut circuit_skipped: Vec<(bool, &(String, String))> = Vec::new();
+        let mut pass_cursor = 0usize;
+        let mut in_fail_open_fallback = false;
 
-        // Try each tier with retries.
-        for (pass_index, (tier, tier_name)) in pass_order.iter().enumerate() {
+        // Try each tier with retries, then fail open over skipped cooling routes if needed.
+        loop {
+            let (pass_index, entry, mut initial_circuit) = if !in_fail_open_fallback {
+                if pass_cursor < pass_order.len() {
+                    let idx = pass_cursor;
+                    pass_cursor += 1;
+                    (idx, pass_order[idx], None)
+                } else if !circuit_skipped.is_empty() && !deadline_exhausted {
+                    in_fail_open_fallback = true;
+                    continue;
+                } else {
+                    break;
+                }
+            } else {
+                if request_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    deadline_exhausted = true;
+                    saw_retryable_failure = true;
+                    break;
+                }
+                let Some((entry, attempt)) = state.circuit_breaker.acquire_fallback_attempt(
+                    &mut circuit_skipped,
+                    &rejected_tiers,
+                    &state.ratelimit_tracker,
+                    config,
+                ) else {
+                    break;
+                };
+                (pass_order.len(), entry, Some(attempt))
+            };
+            let (tier, tier_name) = entry;
             if rejected_tiers.contains(tier) {
                 tracing::debug!(tier = %tier_name, "Skipping deterministically rejected tier");
                 continue;
@@ -691,13 +710,10 @@ async fn handle_messages_scoped(
                 tracing::debug!(tier = %tier_name, "Skipping rate-limited tier");
                 continue;
             }
-            let mut probe_guard = if fail_open_route == Some(tier.as_str()) {
-                None
-            } else {
-                match state.circuit_breaker.try_acquire(tier.as_str()) {
-                    crate::circuit_breaker::CircuitDecision::Allow => None,
-                    crate::circuit_breaker::CircuitDecision::AllowProbe(probe) => Some(probe),
-                    crate::circuit_breaker::CircuitDecision::Skip { retry_after } => {
+            if initial_circuit.is_none() {
+                match state.circuit_breaker.acquire_attempt(tier.as_str()) {
+                    Ok(attempt) => initial_circuit = Some(attempt),
+                    Err(retry_after) => {
                         tracing::debug!(
                             tier = %tier_name,
                             retry_after_secs = retry_after.as_secs(),
@@ -705,10 +721,11 @@ async fn handle_messages_scoped(
                         );
                         saw_non_rate_limit_failure = true;
                         saw_retryable_failure = true;
+                        circuit_skipped.push((pass_index < ready_len, entry));
                         continue;
                     }
                 }
-            };
+            }
             // Pre-request token audit: estimate input tokens before dispatching
             let local_estimate = record_pre_request_tokens(
                 tier_name,
@@ -719,20 +736,25 @@ async fn handle_messages_scoped(
 
             let retry_config = config.get_tier_retry(tier_name);
             let max_retries = retry_config.max_retries;
-            let hedge_tier = if config.router().hedging.enabled {
+            let hedge_tier = if !in_fail_open_fallback && config.router().hedging.enabled {
                 pass_order
                     .get(pass_index + 1)
                     .map(|(next_tier, next_tier_name)| (next_tier.clone(), next_tier_name.clone()))
-                    .filter(|(next_tier, _)| {
-                        !rejected_tiers.contains(next_tier)
-                            && state.circuit_breaker.state_snapshot(next_tier)
-                                != crate::circuit_breaker::CircuitStateKind::Open
-                    })
+                    .filter(|(next_tier, _)| !rejected_tiers.contains(next_tier))
             } else {
                 None
             };
 
             for attempt in 0..=max_retries {
+                let attempt_circuit = match initial_circuit.take() {
+                    Some(c) => c,
+                    None => match state.circuit_breaker.acquire_attempt(tier.as_str()) {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    },
+                };
+                let is_probe = attempt_circuit.is_probe();
+                let is_fail_open = attempt_circuit.is_fail_open();
                 // The retry budget bounds retry amplification, which is the
                 // repeated attempt on a tier that already failed. A cascade
                 // to a different tier is not amplification: it is the
@@ -769,7 +791,6 @@ async fn handle_messages_scoped(
                 );
 
                 let effective_timeout_secs = config.api_timeout_ms() as f64 / 1000.0;
-                let is_probe = probe_guard.is_some();
                 let Some(SelectedAttempt {
                     result,
                     tier,
@@ -789,11 +810,11 @@ async fn handle_messages_scoped(
                         .as_ref()
                         .map(|(tier, name)| (tier.as_str(), name.as_str())),
                     retry_permit,
+                    attempt_circuit,
                     attempt,
                     frontend,
                     telemetry_frontend,
                     sticky_key.as_deref(),
-                    &mut probe_guard,
                     local_estimate,
                     client_wants_stream,
                     request_deadline,
@@ -804,6 +825,9 @@ async fn handle_messages_scoped(
                     // must not be reported as an upstream attempt.
                     saw_non_rate_limit_failure = true;
                     saw_retryable_failure = true;
+                    if is_fail_open {
+                        break;
+                    }
                     continue;
                 };
                 total_attempts += 1;
@@ -895,11 +919,6 @@ async fn handle_messages_scoped(
                                 attempt_start.elapsed().as_secs_f64()
                             );
                         } else {
-                            if let Some(probe) = probe_guard.take() {
-                                if probe.route() == tier {
-                                    probe.record_success();
-                                }
-                            }
                             let attempt_duration =
                                 timer.finish_success_with_limit(effective_timeout_secs);
                             #[cfg(feature = "gp")]
@@ -953,6 +972,7 @@ async fn handle_messages_scoped(
                             if strict_model {
                                 strict_model::mark_response(&mut response);
                             }
+                            let guard = guard.with_stream_guard_if_sse(&response);
                             return maybe_attach_request_guard(response, guard);
                         }
 
@@ -1057,7 +1077,7 @@ async fn handle_messages_scoped(
                         sync_ewma_gauge(&state.ewma_tracker);
                         warn!("Failed {} attempt {}: {}", tier_name, attempt + 1, e);
                         record_failure(tier_name, "request_failed");
-                        if is_probe {
+                        if is_probe || is_fail_open || state.circuit_breaker.is_open(tier) {
                             break;
                         }
 

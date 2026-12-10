@@ -13,6 +13,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Enabled per-route circuit breaking (`CircuitBreaker`) by default in server
+  startup (`src/main.rs`) and hardened stream/request accounting:
+  - Routes start `Closed`, open immediately on endpoint auth/missing statuses
+    (`401`/`402`/`404`/`408`) or after 3 consecutive transport, `5xx`, or
+    timeout failures with exponential cooldown (`15s` base, `120s` max), and
+    allow a single `HalfOpen` probe once cooldown expires. Caller/policy `4xx`
+    (`400`/`403`/`422`) and embedded context-window rejections never trip the
+    breaker.
+  - Cascade routing skips actively `Open` and occupied-probe routes, stops
+    same-tier retries when the circuit opens, gates hedge launches on live
+    breaker admission, and fails open to the shortest-cooldown eligible route
+    only when every non-rejected, non-rate-limited route is cooling.
+  - Added `EwmaTracker` initial failure seeding with a finite uncapped ceiling,
+    single-count `ActiveStreamGuard` accounting, and client-facing SSE
+    `ActiveRequestGuard` lifetimes across `/v1/messages`, `/v1/chat/completions`,
+    and `/v1/responses`.
+
 - Removed two dead tiers from the shared fallback chain on 2026-12-09, and
   taught the anomaly monitor to report them as capacity-unavailable instead
   of letting them look healthy:

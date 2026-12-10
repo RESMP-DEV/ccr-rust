@@ -87,14 +87,18 @@ SOURCE_ROOT = ROOT / "src"
 # extracted to keep hotspot ceilings intact), and /v1/responses tx.closed()
 # early-disconnect cancellation (router/responses_api.rs).
 # Measured total 53382; no hotspot ceilings changed.
+# Re-pinned 2026-12-10 for PR #98 review hardening: generation/probe-scoped
+# CircuitAttempt leases, bounded route eviction, checked cooldown deadlines,
+# streaming deferred breaker settlement, live hedge admission, dynamic fail-open
+# fallback, finite uncapped EWMA ceiling, and client-facing SSE guard transfer.
+# Measured total 54026; no hotspot ceilings changed.
 # Re-pinned 2026-12-10 for Phase 2 hardening integration: semantic pre-commit
 # gate and embedded HTTP 200 error classification (router/precommit.rs +
-# precommit/tests.rs), deferred stream-completion settlement
-# (sse/completion.rs + router/{mod,dispatch}.rs + streaming/{anthropic,
-# openai_translated}.rs + routing.rs consecutive_failures accessor).
-# Measured total 54781; no hotspot ceilings changed (router/mod.rs shrank
-# 1899 -> 1828 via dispatch_attempt extraction).
-TOTAL_CEILING = 54_781
+# precommit/tests.rs), deferred stream-completion settlement unified with
+# CircuitAttempt (sse/completion.rs + router/{mod,dispatch}.rs +
+# streaming/{anthropic,openai_translated}.rs + routing.rs consecutive_failures).
+# Measured total 55453; no hotspot ceilings changed.
+TOTAL_CEILING = 55_453
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

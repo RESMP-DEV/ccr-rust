@@ -23,6 +23,10 @@ const DEFAULT_FAILURE_PENALTY: f64 = 2.0;
 /// successful request has established a positive EWMA.
 const INITIAL_FAILURE_EWMA_SECS: f64 = 10.0;
 
+/// Finite ceiling for uncapped failure EWMA updates so repeated failure drops
+/// (for example losing hedge timers) never overflow into `f64::INFINITY`.
+const MAX_UNCAPPED_FAILURE_EWMA_SECS: f64 = 1_000_000.0;
+
 /// Per-tier latency tracking state.
 #[derive(Debug, Clone)]
 struct TierState {
@@ -165,7 +169,14 @@ impl EwmaTracker {
                 Some(limit) => raw_penalty.min(limit),
                 None => raw_penalty,
             };
-            entry.ewma = self.alpha * penalty_duration + (1.0 - self.alpha) * entry.ewma;
+            let next = self.alpha * penalty_duration + (1.0 - self.alpha) * entry.ewma;
+            entry.ewma = if max_limit.is_some() {
+                next
+            } else if next.is_finite() {
+                next.min(MAX_UNCAPPED_FAILURE_EWMA_SECS)
+            } else {
+                MAX_UNCAPPED_FAILURE_EWMA_SECS
+            };
         } else {
             // Seed a bounded initial penalty for never-succeeded tiers so repeated
             // failures move their EWMA upward instead of pinning it at 0.0.
@@ -772,5 +783,43 @@ mod tests {
         let (ewma, count) = tracker.get_latency("tier-0").unwrap();
         assert_eq!(ewma, 1.0);
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn test_repeated_uncapped_failures_stay_finite_and_recover() {
+        let tracker = EwmaTracker::new();
+        for _ in 0..3_000 {
+            tracker.record_failure("tier-0");
+        }
+        let (ewma, count) = tracker.get_latency("tier-0").unwrap();
+        assert!(ewma.is_finite(), "expected finite EWMA, got {ewma}");
+        assert!(ewma <= MAX_UNCAPPED_FAILURE_EWMA_SECS);
+        assert_eq!(count, 3_000);
+
+        tracker.record_success("tier-0", 0.5);
+        let (recovered, count_after) = tracker.get_latency("tier-0").unwrap();
+        assert!(recovered.is_finite() && recovered < ewma);
+        assert_eq!(count_after, 3_001);
+    }
+
+    #[test]
+    fn test_restore_tier_state_sanitizes_non_finite_and_preserves_valid() {
+        let tracker = EwmaTracker::new();
+        for (tier, bad) in [
+            ("nan-tier", f64::NAN),
+            ("inf-tier", f64::INFINITY),
+            ("neg-inf-tier", f64::NEG_INFINITY),
+            ("neg-tier", -2.5),
+        ] {
+            tracker.restore_tier_state(tier, bad, 7);
+            let (ewma, samples) = tracker.get_latency(tier).unwrap();
+            assert_eq!(ewma, 0.0, "tier {tier}");
+            assert_eq!(samples, 7, "tier {tier}");
+        }
+
+        tracker.restore_tier_state("healthy-tier", 2.25, 4);
+        let (ewma, samples) = tracker.get_latency("healthy-tier").unwrap();
+        assert_eq!(ewma, 2.25);
+        assert_eq!(samples, 4);
     }
 }

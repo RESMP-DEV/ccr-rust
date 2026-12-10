@@ -780,7 +780,7 @@ async fn all_retries_exhausted_returns_503() {
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(500).set_body_string("always fails"))
-        .expect(4) // initial + 3 retries = 4 total
+        .expect(3) // 3 failures open the default circuit breaker, halting the 4th retry
         .mount(&mock_server)
         .await;
 
@@ -885,16 +885,15 @@ async fn backoff_introduces_measurable_delay() {
     }
     let mock_server = MockServer::start().await;
 
-    // All 4 attempts fail. With default backoff (100ms base, 2x multiplier):
+    // 3 attempts fail before the default circuit breaker (threshold 3) opens:
     // attempt 0 fails -> sleep 100ms
     // attempt 1 fails -> sleep 200ms
-    // attempt 2 fails -> sleep 400ms
-    // attempt 3 fails -> no sleep (last attempt)
-    // Total backoff: ~700ms minimum
+    // attempt 2 fails -> breaker opens, stopping attempt 3
+    // Total backoff: ~300ms minimum
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(500).set_body_string("fail"))
-        .expect(4)
+        .expect(3)
         .mount(&mock_server)
         .await;
 
@@ -923,11 +922,11 @@ async fn backoff_introduces_measurable_delay() {
     let elapsed = start.elapsed();
 
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    // Backoff sleeps: 100ms + 200ms + 400ms = 700ms minimum.
-    // Allow generous lower bound (600ms) for CI jitter.
+    // Backoff sleeps: 100ms + 200ms = 300ms minimum.
+    // Allow generous lower bound (250ms) for CI jitter.
     assert!(
-        elapsed >= Duration::from_millis(600),
-        "Expected >= 600ms of backoff delay, got {:?}",
+        elapsed >= Duration::from_millis(250),
+        "Expected >= 250ms of backoff delay, got {:?}",
         elapsed,
     );
 }

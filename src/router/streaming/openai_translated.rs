@@ -86,14 +86,18 @@ async fn send_translated_terminal_events(
 pub async fn stream_response_translated(
     byte_stream: BoxByteStream,
     buffer_size: usize,
-    verify_ctx: Option<StreamVerifyCtx>,
+    mut verify_ctx: Option<StreamVerifyCtx>,
     model_name: &str,
     chain: TransformerChain,
 ) -> Response {
     let _model_name = model_name.to_string();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(buffer_size);
     let active_stream_guard = ActiveStreamGuard::from_current_scope();
-    let mut completion = crate::sse::take_current_stream_completion();
+    let mut completion = crate::sse::take_stream_completion(
+        verify_ctx
+            .as_mut()
+            .and_then(|ctx| ctx.circuit_attempt.take()),
+    );
 
     tokio::spawn(async move {
         let _active_stream_guard = active_stream_guard;
@@ -368,7 +372,7 @@ pub async fn stream_response_translated(
 
         if ended_with_timeout {
             if let Some(c) = completion.take() {
-                c.finish(false);
+                c.finish_timeout();
             }
             // An idle timeout is not a clean completion: close the open
             // content blocks and report truncated tool arguments, but do not
@@ -390,7 +394,7 @@ pub async fn stream_response_translated(
         }
 
         // Record usage and verify token drift if we have context
-        if let Some(ctx) = &verify_ctx {
+        if let Some(ref mut ctx) = verify_ctx {
             if let Some(ref usage) = usage {
                 // usage.input_tokens was normalized against the pre-request
                 // estimate above. Drift verification receives the raw
@@ -438,8 +442,6 @@ pub async fn stream_response_translated(
                 }
             }
 
-            // Clear rate limit backoff and update rate limit state on successful stream completion.
-            // A mid-stream upstream error or client disconnect is not a success signal for the route.
             if upstream_completed_cleanly && !has_invalid_arguments {
                 if let Some(permit) = ctx.admission_permit.as_ref() {
                     permit.record_success();
@@ -456,7 +458,7 @@ pub async fn stream_response_translated(
             }
         }
         if let Some(c) = completion.take() {
-            c.finish(upstream_completed_cleanly && !has_invalid_arguments);
+            c.finish_outcome(upstream_completed_cleanly, has_invalid_arguments);
         }
     });
 

@@ -22,7 +22,7 @@ use tracing::warn;
 pub async fn stream_anthropic_response_with_tracking(
     byte_stream: BoxByteStream,
     buffer_size: usize,
-    verify_ctx: StreamVerifyCtx,
+    mut verify_ctx: StreamVerifyCtx,
     chain: TransformerChain,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(buffer_size);
@@ -31,7 +31,7 @@ pub async fn stream_anthropic_response_with_tracking(
     let pricing = verify_ctx.pricing;
     let served_model = verify_ctx.served_model.clone();
     let active_stream_guard = ActiveStreamGuard::from_current_scope();
-    let mut completion = crate::sse::take_current_stream_completion();
+    let mut completion = crate::sse::take_stream_completion(verify_ctx.circuit_attempt.take());
 
     tokio::spawn(async move {
         let _active_stream_guard = active_stream_guard;
@@ -239,7 +239,7 @@ pub async fn stream_anthropic_response_with_tracking(
 
         if ended_with_timeout {
             if let Some(c) = completion.take() {
-                c.finish(false);
+                c.finish_timeout();
             }
             send_stream_timeout_error(&tx, &tier_name, idle_timeout).await;
             return;
