@@ -122,6 +122,13 @@ pub(super) fn resolve_target_effort(
     base.zip(reason)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientEffort {
+    Absent,
+    Known(ReasoningEffort),
+    Unknown,
+}
+
 fn is_thinking_disabled(value: &Value) -> bool {
     value.as_bool() == Some(false)
         || value
@@ -131,80 +138,93 @@ fn is_thinking_disabled(value: &Value) -> bool {
             .is_some_and(|t| t.eq_ignore_ascii_case("disabled"))
 }
 
-fn parse_effort(value: Option<&Value>) -> Option<ReasoningEffort> {
-    value
-        .and_then(Value::as_str)
-        .and_then(ReasoningEffort::parse)
+fn parse_client_effort(value: Option<&Value>) -> ClientEffort {
+    let Some(val) = value.filter(|v| !v.is_null()) else {
+        return ClientEffort::Absent;
+    };
+    match val.as_str().and_then(ReasoningEffort::parse) {
+        Some(eff) => ClientEffort::Known(eff),
+        None => ClientEffort::Unknown,
+    }
 }
 
 pub(super) fn client_requested_effort(
     request: &AnthropicRequest,
     passthrough: &InboundPassthrough,
-) -> Option<ReasoningEffort> {
+) -> ClientEffort {
     if let Some(native) = passthrough.native_responses.as_ref() {
-        if let Some(eff) = parse_effort(native.get("reasoning").and_then(|v| v.get("effort"))) {
-            return Some(eff);
+        let eff = parse_client_effort(native.get("reasoning").and_then(|v| v.get("effort")));
+        if eff != ClientEffort::Absent {
+            return eff;
         }
     }
 
     if let Some(chat) = passthrough.openai_chat.as_ref() {
-        if let Some(eff) = parse_effort(chat.get("reasoning_effort"))
-            .or_else(|| parse_effort(chat.get("reasoning").and_then(|v| v.get("effort"))))
-        {
-            return Some(eff);
+        let eff = parse_client_effort(chat.get("reasoning_effort"));
+        if eff != ClientEffort::Absent {
+            return eff;
+        }
+        let eff = parse_client_effort(chat.get("reasoning").and_then(|v| v.get("effort")));
+        if eff != ClientEffort::Absent {
+            return eff;
         }
         if chat.get("thinking").is_some_and(is_thinking_disabled) {
-            return Some(ReasoningEffort::None);
+            return ClientEffort::Known(ReasoningEffort::None);
         }
     }
 
-    if let Some(eff) = parse_effort(
+    let oc_eff = parse_client_effort(
         request
             .output_config
             .as_ref()
             .and_then(|oc| oc.get("effort")),
-    )
-    .or_else(|| parse_effort(request.extra.get("reasoning_effort")))
-    .or_else(|| parse_effort(request.extra.get("reasoning").and_then(|v| v.get("effort"))))
-    {
-        return Some(eff);
+    );
+    if oc_eff != ClientEffort::Absent {
+        return oc_eff;
+    }
+    let extra_eff = parse_client_effort(request.extra.get("reasoning_effort"));
+    if extra_eff != ClientEffort::Absent {
+        return extra_eff;
+    }
+    let extra_nested =
+        parse_client_effort(request.extra.get("reasoning").and_then(|v| v.get("effort")));
+    if extra_nested != ClientEffort::Absent {
+        return extra_nested;
     }
 
     if request.thinking.as_ref().is_some_and(is_thinking_disabled) {
-        return Some(ReasoningEffort::None);
+        return ClientEffort::Known(ReasoningEffort::None);
     }
 
-    None
+    ClientEffort::Absent
 }
 
 fn clamp_thinking_budget(obj: &mut Map<String, Value>, budget_cap: u64) -> bool {
     let max_tokens_u64 = obj
         .get("max_tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| obj.get("max_completion_tokens").and_then(Value::as_u64));
+        .or_else(|| obj.get("max_completion_tokens"))
+        .and_then(Value::as_u64);
     let Some(thinking_obj) = obj.get_mut("thinking").and_then(Value::as_object_mut) else {
         return false;
     };
     if thinking_obj.get("type").and_then(Value::as_str) != Some("enabled") {
         return false;
     }
-    let Some(current_budget) = thinking_obj.get("budget_tokens").and_then(Value::as_u64) else {
+    let Some(existing) = thinking_obj.get("budget_tokens").and_then(Value::as_u64) else {
         return false;
     };
-    if current_budget <= budget_cap {
+    let mut clamped = existing.min(budget_cap);
+    if let Some(max_tok) = max_tokens_u64 {
+        if max_tok <= 1024 {
+            return false;
+        }
+        clamped = clamped.min(max_tok - 1);
+    }
+    if clamped < 1024 || clamped >= existing {
         return false;
     }
-    let mut clamped = budget_cap;
-    if let Some(max_tok) = max_tokens_u64 {
-        if max_tok > 1024 && clamped >= max_tok {
-            clamped = max_tok - 1;
-        }
-    }
-    if clamped < current_budget {
-        thinking_obj.insert("budget_tokens".to_string(), Value::from(clamped));
-        return true;
-    }
-    false
+    thinking_obj.insert("budget_tokens".to_string(), Value::from(clamped));
+    true
 }
 
 fn ensure_object_mut<'a>(
@@ -224,7 +244,7 @@ pub(super) fn apply_reasoning_policy(
     provider: &Provider,
     tier: &str,
     body: &mut Value,
-    client_requested: Option<ReasoningEffort>,
+    client_requested: ClientEffort,
     ctx: &ReasoningContext<'_>,
 ) -> bool {
     if ctx.is_strict && ctx.policy.bypass_on_strict {
@@ -234,7 +254,12 @@ pub(super) fn apply_reasoning_policy(
         return false;
     };
 
-    let skip_effort = provider.force_reasoning_effort.is_some();
+    let (skip_client_unknown, client_known) = match client_requested {
+        ClientEffort::Absent => (false, None),
+        ClientEffort::Known(eff) => (false, Some(eff)),
+        ClientEffort::Unknown => (true, None),
+    };
+    let skip_effort = provider.force_reasoning_effort.is_some() || skip_client_unknown;
     let mut requested_effort: Option<ReasoningEffort> = None;
     let mut effective_effort: Option<ReasoningEffort> = None;
     let mut reason: Option<&'static str> = None;
@@ -245,7 +270,7 @@ pub(super) fn apply_reasoning_policy(
     match provider.protocol {
         ProviderProtocol::Openai => {
             if !skip_effort {
-                requested_effort = client_requested;
+                requested_effort = client_known;
                 if let Some((eff, why)) = resolve_target_effort(requested_effort, ctx) {
                     let wire =
                         eff.as_openai_str(super::dispatch::is_gemini_openai_endpoint(provider));
@@ -276,7 +301,7 @@ pub(super) fn apply_reasoning_policy(
         }
         ProviderProtocol::Responses => {
             if !skip_effort {
-                requested_effort = client_requested;
+                requested_effort = client_known;
                 if let Some((eff, why)) = resolve_target_effort(requested_effort, ctx) {
                     let reasoning_obj = ensure_object_mut(obj, "reasoning");
                     reasoning_obj.insert(
@@ -291,7 +316,7 @@ pub(super) fn apply_reasoning_policy(
         }
         ProviderProtocol::Anthropic => {
             if !skip_effort {
-                requested_effort = client_requested;
+                requested_effort = client_known;
                 if requested_effort.is_none()
                     && obj.get("thinking").is_some_and(is_thinking_disabled)
                 {
@@ -309,12 +334,9 @@ pub(super) fn apply_reasoning_policy(
                         effective_effort = Some(eff);
                         reason = Some(why);
                         effort_changed = true;
-                    } else if eff != ReasoningEffort::None {
+                    } else if let Some(wire) = eff.as_anthropic_str() {
                         let oc_obj = ensure_object_mut(obj, "output_config");
-                        oc_obj.insert(
-                            "effort".to_string(),
-                            Value::String(eff.as_canonical_str().to_string()),
-                        );
+                        oc_obj.insert("effort".to_string(), Value::String(wire.to_string()));
                         effective_effort = Some(eff);
                         reason = Some(why);
                         effort_changed = true;
@@ -366,7 +388,7 @@ pub(super) fn modulate_attempt_request(
         return false;
     };
     let eff = gate.effective_at_utc_hour(current_utc_hour());
-    let Some(policy) = eff.reasoning_policy else {
+    let Some(policy) = eff.reasoning_policy.as_ref() else {
         return false;
     };
     if is_strict && policy.bypass_on_strict {

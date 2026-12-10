@@ -83,11 +83,13 @@ fn dynamic_tier_gate_and_non_overlapping_utc_windows_pass() {
     assert_eq!(offpeak.min_interval_remaining_pct, Some(10.0));
     assert_eq!(offpeak.min_interval_remaining_pct_at_reset, Some(5.0));
     assert!(!offpeak.promote_to_front);
+    assert!(!offpeak.bypass_on_direct);
 
     let peak = gate.effective_at_utc_hour(10);
     assert_eq!(peak.min_interval_remaining_pct, Some(35.0));
     assert_eq!(peak.max_prompt_tokens_at_full_quota, Some(140_000));
     assert!(peak.promote_to_front);
+    assert!(!peak.bypass_on_direct);
 }
 
 #[test]
@@ -232,7 +234,7 @@ fn dynamic_tier_gate_rejects_invalid_percentages_and_cross_field_bounds() {
         "{override_reset_gt_min}"
     );
 
-    // Missing prerequisites: quotaSource / taper window / maxPromptTokens
+    // Missing prerequisites: quotaSource / taper window / maxPromptTokens / dead taper floors
     for missing_prereq in [
         serde_json::json!({"maxPromptTokens": 100_000, "maxPromptTokensAtFullQuota": 160_000}),
         serde_json::json!({"quotaSource": "minimax_plan", "maxPromptTokensAtFullQuota": 160_000}),
@@ -240,12 +242,36 @@ fn dynamic_tier_gate_rejects_invalid_percentages_and_cross_field_bounds() {
         serde_json::json!({"intervalResetTaperWindowMs": 60_000}),
         serde_json::json!({"quotaSource": "minimax_plan", "intervalResetTaperWindowMs": 0}),
         serde_json::json!({"quotaSource": "minimax_plan", "minIntervalRemainingPctAtReset": 5.0}),
+        serde_json::json!({
+            "quotaSource": "minimax_plan",
+            "intervalResetTaperWindowMs": 60_000
+        }),
+        serde_json::json!({
+            "quotaSource": "minimax_plan",
+            "intervalResetTaperWindowMs": 60_000,
+            "minIntervalRemainingPctAtReset": 5.0
+        }),
     ] {
         assert!(
             load_config_from_router(router_with_gate(missing_prereq)).is_err(),
             "missing prerequisite must be rejected"
         );
     }
+
+    // minIntervalRemainingPctAtReset > promoteMinIntervalRemainingPct (with no minIntervalRemainingPct)
+    let reset_gt_promo = load_config_from_router(router_with_gate(serde_json::json!({
+        "quotaSource": "minimax_plan",
+        "promoteMinIntervalRemainingPct": 60.0,
+        "intervalResetTaperWindowMs": 60_000,
+        "minIntervalRemainingPctAtReset": 90.0
+    })))
+    .unwrap_err();
+    assert!(
+        reset_gt_promo.to_string().contains(
+            "minIntervalRemainingPctAtReset (90) must be <= promoteMinIntervalRemainingPct (60)"
+        ),
+        "{reset_gt_promo}"
+    );
 }
 
 #[test]
@@ -354,6 +380,53 @@ fn workload_gate_fields_resolve_across_window_overrides_and_validate_bounds() {
             .contains("minPromptTokens (5000) must be <= maxPromptTokens (4000)"),
         "{override_max_lt_base_min}"
     );
+
+    // Accept minPromptTokens inside (base maxPromptTokens, maxPromptTokensAtFullQuota]
+    let full_quota_band = load_config_from_router(router_with_gate(serde_json::json!({
+        "quotaSource": "minimax_plan",
+        "maxPromptTokens": 50_000,
+        "maxPromptTokensAtFullQuota": 160_000,
+        "minPromptTokens": 100_000
+    })))
+    .expect("minPromptTokens between base and full-quota ceiling must be accepted");
+    assert_eq!(
+        full_quota_band.router().tier_gates["minimax,MiniMax-M4"].min_prompt_tokens,
+        Some(100_000)
+    );
+
+    // Reject minPromptTokens > maxPromptTokensAtFullQuota
+    let min_gt_full = load_config_from_router(router_with_gate(serde_json::json!({
+        "quotaSource": "minimax_plan",
+        "maxPromptTokens": 50_000,
+        "maxPromptTokensAtFullQuota": 160_000,
+        "minPromptTokens": 200_000
+    })))
+    .unwrap_err();
+    assert!(
+        min_gt_full
+            .to_string()
+            .contains("minPromptTokens (200000) must be <= maxPromptTokensAtFullQuota (160000)"),
+        "{min_gt_full}"
+    );
+}
+
+#[test]
+fn workload_gate_fields_deserialize_from_snake_case_aliases() {
+    let cfg = load_config_from_router(router_with_gate(serde_json::json!({
+        "min_prompt_tokens": 1_200,
+        "max_message_count": 6,
+        "exclude_tool_continuations": true,
+        "require_thinking": true,
+        "exclude_images": true
+    })))
+    .expect("snake_case workload gate aliases must deserialize");
+
+    let gate = &cfg.router().tier_gates["minimax,MiniMax-M4"];
+    assert_eq!(gate.min_prompt_tokens, Some(1_200));
+    assert_eq!(gate.max_message_count, Some(6));
+    assert!(gate.exclude_tool_continuations);
+    assert!(gate.require_thinking);
+    assert!(gate.exclude_images);
 }
 
 #[test]
@@ -372,17 +445,15 @@ fn reasoning_policy_serde_overrides_and_validation_rules() {
             "hedgeMaxEffort": "low",
             "highConcurrencyThreshold": 8,
             "highConcurrencyMaxEffort": "medium",
-            "maxThinkingBudgetTokens": 4096
+            "maxThinkingBudgetTokens": 4096,
+            "bypassOnStrict": false
         },
         "windowOverrides": [
             {
                 "startHourUtc": 15,
                 "endHourUtc": 1,
                 "reasoningPolicy": {
-                    "defaultEffort": "high",
-                    "maxEffort": "max",
-                    "bypassOnStrict": false,
-                    "maxThinkingBudgetTokens": 1024
+                    "maxEffort": "max"
                 }
             }
         ]
@@ -394,14 +465,35 @@ fn reasoning_policy_serde_overrides_and_validation_rules() {
     let peak_rp = peak.reasoning_policy.expect("base reasoningPolicy");
     assert_eq!(peak_rp.default_effort, Some(ReasoningEffort::Medium));
     assert_eq!(peak_rp.max_effort, Some(ReasoningEffort::Max));
-    assert!(peak_rp.bypass_on_strict);
+    assert!(!peak_rp.bypass_on_strict);
 
     let offpeak = gate.effective_at_utc_hour(20);
     let offpeak_rp = offpeak.reasoning_policy.expect("override reasoningPolicy");
-    assert_eq!(offpeak_rp.default_effort, Some(ReasoningEffort::High));
+    assert_eq!(offpeak_rp.default_effort, Some(ReasoningEffort::Medium));
     assert_eq!(offpeak_rp.max_effort, Some(ReasoningEffort::Max));
+    assert_eq!(
+        offpeak_rp.tool_continuation_max_effort,
+        Some(ReasoningEffort::Low)
+    );
+    assert_eq!(offpeak_rp.max_thinking_budget_tokens, Some(4096));
+    assert_eq!(offpeak_rp.retry_step_down, 1);
     assert!(!offpeak_rp.bypass_on_strict);
-    assert_eq!(offpeak_rp.max_thinking_budget_tokens, Some(1024));
+    assert_eq!(offpeak_rp.large_prompt_tokens, Some(40_000));
+    assert_eq!(
+        offpeak_rp.large_prompt_max_effort,
+        Some(ReasoningEffort::Low)
+    );
+    assert_eq!(offpeak_rp.quota_low_interval_pct, Some(25.0));
+    assert_eq!(
+        offpeak_rp.quota_low_max_effort,
+        Some(ReasoningEffort::Minimal)
+    );
+    assert_eq!(offpeak_rp.hedge_max_effort, Some(ReasoningEffort::Low));
+    assert_eq!(offpeak_rp.high_concurrency_threshold, Some(8));
+    assert_eq!(
+        offpeak_rp.high_concurrency_max_effort,
+        Some(ReasoningEffort::Medium)
+    );
 
     for bad_policy in [
         serde_json::json!({
@@ -456,6 +548,27 @@ fn reasoning_policy_serde_overrides_and_validation_rules() {
                     "startHourUtc": 2,
                     "endHourUtc": 6,
                     "reasoningPolicy": {"quotaLowIntervalPct": 15.0, "quotaLowMaxEffort": "low"}
+                }
+            ]
+        }),
+        // Cross-field override errors against base policy or missing base pair:
+        serde_json::json!({
+            "reasoningPolicy": {"maxEffort": "low"},
+            "windowOverrides": [
+                {
+                    "startHourUtc": 2,
+                    "endHourUtc": 6,
+                    "reasoningPolicy": {"defaultEffort": "high"}
+                }
+            ]
+        }),
+        serde_json::json!({
+            "reasoningPolicy": {"maxEffort": "medium"},
+            "windowOverrides": [
+                {
+                    "startHourUtc": 2,
+                    "endHourUtc": 6,
+                    "reasoningPolicy": {"largePromptTokens": 20_000}
                 }
             ]
         }),

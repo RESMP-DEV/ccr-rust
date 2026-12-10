@@ -330,7 +330,7 @@ fn validate_quota_and_tier_gates_with_override(
             exclude_tool_continuations: gate.exclude_tool_continuations,
             require_thinking: gate.require_thinking,
             exclude_images: gate.exclude_images,
-            reasoning_policy: gate.reasoning_policy.as_ref(),
+            reasoning_policy: gate.reasoning_policy.clone(),
         };
         validate_effective_tier_gate(tier_key, "base config", &base_eff)?;
         if let Some(policy) = gate.reasoning_policy.as_ref() {
@@ -415,8 +415,9 @@ fn validate_quota_and_tier_gates_with_override(
                     ),
                 ],
             )?;
-            if let Some(policy) = ov.reasoning_policy.as_ref() {
-                validate_reasoning_policy(tier_key, &scope, policy, gate.quota_source.is_some())?;
+            if let Some(ov_rp) = ov.reasoning_policy.as_ref() {
+                let merged = ov_rp.apply_over(gate.reasoning_policy.as_ref());
+                validate_reasoning_policy(tier_key, &scope, &merged, gate.quota_source.is_some())?;
             }
         }
 
@@ -472,18 +473,15 @@ fn validate_effective_tier_gate(
             "Router.tierGates '{tier_key}' ({scope}) maxMessageCount must be > 0"
         );
     }
-    if let (Some(min_tokens), Some(max_tokens)) = (eff.min_prompt_tokens, eff.max_prompt_tokens) {
+    if let (Some(min_tokens), Some((ceiling_field, ceiling))) = (
+        eff.min_prompt_tokens,
+        eff.max_prompt_tokens_at_full_quota
+            .map(|v| ("maxPromptTokensAtFullQuota", v))
+            .or_else(|| eff.max_prompt_tokens.map(|v| ("maxPromptTokens", v))),
+    ) {
         anyhow::ensure!(
-            min_tokens <= max_tokens,
-            "Router.tierGates '{tier_key}' ({scope}) minPromptTokens ({min_tokens}) must be <= maxPromptTokens ({max_tokens})"
-        );
-    }
-    if let (Some(min_tokens), Some(full_tokens)) =
-        (eff.min_prompt_tokens, eff.max_prompt_tokens_at_full_quota)
-    {
-        anyhow::ensure!(
-            min_tokens <= full_tokens,
-            "Router.tierGates '{tier_key}' ({scope}) minPromptTokens ({min_tokens}) must be <= maxPromptTokensAtFullQuota ({full_tokens})"
+            min_tokens <= ceiling,
+            "Router.tierGates '{tier_key}' ({scope}) minPromptTokens ({min_tokens}) must be <= {ceiling_field} ({ceiling})"
         );
     }
     if let Some(full) = eff.max_prompt_tokens_at_full_quota {
@@ -505,6 +503,15 @@ fn validate_effective_tier_gate(
             "Router.tierGates '{tier_key}' ({scope}) maxPromptTokensAtFullQuota ({full}) must be >= maxPromptTokens ({base_max})"
         );
     }
+    if eff.interval_reset_taper_window_ms.is_some()
+        || eff.min_interval_remaining_pct_at_reset.is_some()
+    {
+        anyhow::ensure!(
+            eff.min_interval_remaining_pct.is_some()
+                || eff.promote_min_interval_remaining_pct.is_some(),
+            "Router.tierGates '{tier_key}' ({scope}) intervalResetTaperWindowMs / minIntervalRemainingPctAtReset requires minIntervalRemainingPct or promoteMinIntervalRemainingPct"
+        );
+    }
     if let Some(at_reset) = eff.min_interval_remaining_pct_at_reset {
         anyhow::ensure!(
             eff.quota_source.is_some(),
@@ -518,6 +525,12 @@ fn validate_effective_tier_gate(
             anyhow::ensure!(
                 at_reset <= base_min,
                 "Router.tierGates '{tier_key}' ({scope}) minIntervalRemainingPctAtReset ({at_reset}) must be <= minIntervalRemainingPct ({base_min})"
+            );
+        }
+        if let Some(promo_min) = eff.promote_min_interval_remaining_pct {
+            anyhow::ensure!(
+                at_reset <= promo_min,
+                "Router.tierGates '{tier_key}' ({scope}) minIntervalRemainingPctAtReset ({at_reset}) must be <= promoteMinIntervalRemainingPct ({promo_min})"
             );
         }
     }

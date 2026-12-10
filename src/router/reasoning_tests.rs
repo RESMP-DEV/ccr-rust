@@ -68,6 +68,13 @@ fn reasoning_effort_parse_ordering_step_down_and_gemini_mapping() {
     assert_eq!(ReasoningEffort::Max.as_openai_str(false), "max");
     assert_eq!(ReasoningEffort::Max.as_openai_str(true), "xhigh");
     assert_eq!(ReasoningEffort::High.as_openai_str(true), "high");
+
+    assert_eq!(ReasoningEffort::None.as_anthropic_str(), None);
+    assert_eq!(ReasoningEffort::Minimal.as_anthropic_str(), Some("low"));
+    assert_eq!(ReasoningEffort::Low.as_anthropic_str(), Some("low"));
+    assert_eq!(ReasoningEffort::Medium.as_anthropic_str(), Some("medium"));
+    assert_eq!(ReasoningEffort::High.as_anthropic_str(), Some("high"));
+    assert_eq!(ReasoningEffort::Max.as_anthropic_str(), Some("max"));
 }
 
 #[test]
@@ -239,7 +246,7 @@ fn apply_reasoning_policy_handles_openai_gemini_and_force_override() {
         &gemini,
         "gemini,gemini-4",
         &mut gemini_body,
-        None,
+        ClientEffort::Absent,
         &ctx_fresh
     ));
     assert_eq!(gemini_body["reasoning_effort"], "xhigh");
@@ -262,7 +269,7 @@ fn apply_reasoning_policy_handles_openai_gemini_and_force_override() {
         &openai,
         "openai,gpt-5",
         &mut openai_body,
-        Some(ReasoningEffort::High),
+        ClientEffort::Known(ReasoningEffort::High),
         &ctx_tool
     ));
     assert_eq!(openai_body["reasoning_effort"], "low");
@@ -275,7 +282,7 @@ fn apply_reasoning_policy_handles_openai_gemini_and_force_override() {
         &forced,
         "openai,gpt-5",
         &mut forced_body,
-        Some(ReasoningEffort::Max),
+        ClientEffort::Known(ReasoningEffort::Max),
         &ctx_tool
     ));
     assert_eq!(forced_body["reasoning_effort"], "max");
@@ -307,7 +314,7 @@ fn apply_reasoning_policy_handles_responses_preserving_summary() {
         &responses_provider,
         "openai,gpt-5",
         &mut body,
-        Some(ReasoningEffort::High),
+        ClientEffort::Known(ReasoningEffort::High),
         &ctx
     ));
     assert_eq!(body["reasoning"]["effort"], "medium");
@@ -355,7 +362,7 @@ fn apply_reasoning_policy_handles_anthropic_effort_budget_none_and_preserves_mes
         &anthropic,
         "anthropic,claude-sonnet-4-6",
         &mut body,
-        Some(ReasoningEffort::High),
+        ClientEffort::Known(ReasoningEffort::High),
         &ctx
     ));
     assert_eq!(body["output_config"]["effort"], "medium");
@@ -377,7 +384,7 @@ fn apply_reasoning_policy_handles_anthropic_effort_budget_none_and_preserves_mes
         &anthropic,
         "anthropic,claude-sonnet-4-6",
         &mut small_max,
-        None,
+        ClientEffort::Absent,
         &ctx
     ));
     assert_eq!(small_max["thinking"]["budget_tokens"], 2047);
@@ -405,7 +412,7 @@ fn apply_reasoning_policy_handles_anthropic_effort_budget_none_and_preserves_mes
         &anthropic,
         "anthropic,claude-sonnet-4-6",
         &mut disable_body,
-        Some(ReasoningEffort::High),
+        ClientEffort::Known(ReasoningEffort::High),
         &ctx_disable
     ));
     assert_eq!(disable_body["thinking"], json!({"type": "disabled"}));
@@ -425,7 +432,7 @@ fn apply_reasoning_policy_handles_anthropic_effort_budget_none_and_preserves_mes
         &adaptive,
         "anthropic,claude-sonnet-4-6",
         &mut adaptive_body,
-        Some(ReasoningEffort::High),
+        ClientEffort::Known(ReasoningEffort::High),
         &ctx_disable
     ));
     assert_eq!(adaptive_body["thinking"]["budget_tokens"], 16000);
@@ -436,7 +443,7 @@ fn apply_reasoning_policy_handles_anthropic_effort_budget_none_and_preserves_mes
         &adaptive,
         "anthropic,claude-sonnet-4-6",
         &mut adaptive_body,
-        Some(ReasoningEffort::High),
+        ClientEffort::Known(ReasoningEffort::High),
         &ctx
     ));
     assert_eq!(adaptive_body["thinking"]["budget_tokens"], 16000);
@@ -447,15 +454,18 @@ fn apply_reasoning_policy_handles_anthropic_effort_budget_none_and_preserves_mes
 fn window_override_switches_reasoning_policy_by_utc_hour() {
     let gate: TierGateConfig = serde_json::from_value(json!({
         "reasoningPolicy": {
-            "maxEffort": "medium"
+            "maxEffort": "medium",
+            "toolContinuationMaxEffort": "low",
+            "maxThinkingBudgetTokens": 4096,
+            "retryStepDown": 1,
+            "bypassOnStrict": false
         },
         "windowOverrides": [
             {
                 "startHourUtc": 18,
                 "endHourUtc": 23,
                 "reasoningPolicy": {
-                    "maxEffort": "max",
-                    "defaultEffort": "high"
+                    "maxEffort": "max"
                 }
             }
         ]
@@ -463,24 +473,30 @@ fn window_override_switches_reasoning_policy_by_utc_hour() {
     .expect("valid TierGateConfig");
 
     let base_eff = gate.effective_at_utc_hour(12);
+    let base_rp = base_eff.reasoning_policy.expect("base reasoningPolicy");
+    assert_eq!(base_rp.max_effort, Some(ReasoningEffort::Medium));
+    assert_eq!(base_rp.default_effort, None);
     assert_eq!(
-        base_eff.reasoning_policy.and_then(|p| p.max_effort),
-        Some(ReasoningEffort::Medium)
+        base_rp.tool_continuation_max_effort,
+        Some(ReasoningEffort::Low)
     );
-    assert_eq!(
-        base_eff.reasoning_policy.and_then(|p| p.default_effort),
-        None
-    );
+    assert_eq!(base_rp.max_thinking_budget_tokens, Some(4096));
+    assert_eq!(base_rp.retry_step_down, 1);
+    assert!(!base_rp.bypass_on_strict);
 
     let window_eff = gate.effective_at_utc_hour(20);
+    let window_rp = window_eff
+        .reasoning_policy
+        .expect("merged override reasoningPolicy");
+    assert_eq!(window_rp.max_effort, Some(ReasoningEffort::Max));
+    assert_eq!(window_rp.default_effort, None);
     assert_eq!(
-        window_eff.reasoning_policy.and_then(|p| p.max_effort),
-        Some(ReasoningEffort::Max)
+        window_rp.tool_continuation_max_effort,
+        Some(ReasoningEffort::Low)
     );
-    assert_eq!(
-        window_eff.reasoning_policy.and_then(|p| p.default_effort),
-        Some(ReasoningEffort::High)
-    );
+    assert_eq!(window_rp.max_thinking_budget_tokens, Some(4096));
+    assert_eq!(window_rp.retry_step_down, 1);
+    assert!(!window_rp.bypass_on_strict);
 }
 
 fn make_anthropic_request(
@@ -519,7 +535,7 @@ fn client_requested_effort_and_thinking_disabled_are_respected() {
     };
     assert_eq!(
         client_requested_effort(&req_with_all, &passthrough_native),
-        Some(ReasoningEffort::Max)
+        ClientEffort::Known(ReasoningEffort::Max)
     );
 
     let passthrough_chat_effort = InboundPassthrough {
@@ -528,7 +544,7 @@ fn client_requested_effort_and_thinking_disabled_are_respected() {
     };
     assert_eq!(
         client_requested_effort(&req_with_all, &passthrough_chat_effort),
-        Some(ReasoningEffort::High)
+        ClientEffort::Known(ReasoningEffort::High)
     );
 
     let passthrough_chat_reasoning = InboundPassthrough {
@@ -537,7 +553,7 @@ fn client_requested_effort_and_thinking_disabled_are_respected() {
     };
     assert_eq!(
         client_requested_effort(&req_with_all, &passthrough_chat_reasoning),
-        Some(ReasoningEffort::Low)
+        ClientEffort::Known(ReasoningEffort::Low)
     );
 
     let passthrough_chat_disabled = InboundPassthrough {
@@ -549,7 +565,7 @@ fn client_requested_effort_and_thinking_disabled_are_respected() {
             &make_anthropic_request(None, None, Default::default()),
             &passthrough_chat_disabled
         ),
-        Some(ReasoningEffort::None)
+        ClientEffort::Known(ReasoningEffort::None)
     );
     let passthrough_chat_false = InboundPassthrough {
         native_responses: None,
@@ -560,12 +576,12 @@ fn client_requested_effort_and_thinking_disabled_are_respected() {
             &make_anthropic_request(None, None, Default::default()),
             &passthrough_chat_false
         ),
-        Some(ReasoningEffort::None)
+        ClientEffort::Known(ReasoningEffort::None)
     );
 
     assert_eq!(
         client_requested_effort(&req_with_all, &InboundPassthrough::default()),
-        Some(ReasoningEffort::Medium)
+        ClientEffort::Known(ReasoningEffort::Medium)
     );
 
     let mut extra_effort = serde_json::Map::new();
@@ -575,7 +591,7 @@ fn client_requested_effort_and_thinking_disabled_are_respected() {
             &make_anthropic_request(None, None, extra_effort),
             &InboundPassthrough::default()
         ),
-        Some(ReasoningEffort::Low)
+        ClientEffort::Known(ReasoningEffort::Low)
     );
 
     let mut extra_reasoning_obj = serde_json::Map::new();
@@ -585,10 +601,10 @@ fn client_requested_effort_and_thinking_disabled_are_respected() {
             &make_anthropic_request(None, None, extra_reasoning_obj),
             &InboundPassthrough::default()
         ),
-        Some(ReasoningEffort::Minimal)
+        ClientEffort::Known(ReasoningEffort::Minimal)
     );
 
-    // request.thinking disabled (object case-insensitive or boolean false) -> Some(None).
+    // request.thinking disabled (object case-insensitive or boolean false) -> Known(None).
     for disabled_thinking in [
         json!({"type": "disabled"}),
         json!({"type": " Disabled "}),
@@ -597,7 +613,7 @@ fn client_requested_effort_and_thinking_disabled_are_respected() {
         let req = make_anthropic_request(Some(disabled_thinking.clone()), None, Default::default());
         assert_eq!(
             client_requested_effort(&req, &InboundPassthrough::default()),
-            Some(ReasoningEffort::None)
+            ClientEffort::Known(ReasoningEffort::None)
         );
     }
 
@@ -631,7 +647,7 @@ fn client_requested_effort_and_thinking_disabled_are_respected() {
             &anthropic,
             "anthropic,claude-sonnet-4-6",
             &mut body,
-            None,
+            ClientEffort::Absent,
             &ctx
         ));
         assert!(body.get("output_config").is_none());
@@ -666,7 +682,7 @@ fn synthetic_encoder_effort_does_not_defeat_default_effort() {
         &openai,
         "deepseek,deepseek-reasoner",
         &mut synthetic_body,
-        None,
+        ClientEffort::Absent,
         &ctx
     ));
     assert_eq!(synthetic_body["reasoning_effort"], "low");
@@ -681,7 +697,7 @@ fn synthetic_encoder_effort_does_not_defeat_default_effort() {
         &openai,
         "deepseek,deepseek-reasoner",
         &mut explicit_body,
-        Some(ReasoningEffort::High),
+        ClientEffort::Known(ReasoningEffort::High),
         &ctx
     ));
     assert_eq!(explicit_body["reasoning_effort"], "high");
@@ -712,7 +728,7 @@ fn openai_forwarded_thinking_is_clamped_and_disabled_on_none() {
         &openai,
         "zai,glm-5",
         &mut clamped_body,
-        None,
+        ClientEffort::Absent,
         &ctx_clamp
     ));
     assert_eq!(clamped_body["thinking"]["budget_tokens"], 2047);
@@ -740,7 +756,7 @@ fn openai_forwarded_thinking_is_clamped_and_disabled_on_none() {
         &openai,
         "zai,glm-5",
         &mut disabled_body,
-        Some(ReasoningEffort::High),
+        ClientEffort::Known(ReasoningEffort::High),
         &ctx_disable
     ));
     assert_eq!(disabled_body["reasoning_effort"], "none");
@@ -755,7 +771,7 @@ fn openai_forwarded_thinking_is_clamped_and_disabled_on_none() {
         &openai,
         "openai,gpt-5",
         &mut plain_openai,
-        Some(ReasoningEffort::High),
+        ClientEffort::Known(ReasoningEffort::High),
         &ctx_disable
     ));
     assert_eq!(plain_openai["reasoning_effort"], "none");
@@ -806,4 +822,199 @@ fn retry_step_down_progresses_across_attempts_and_clamps_at_minimal() {
         resolve_target_effort(Some(ReasoningEffort::High), &ctx),
         Some((ReasoningEffort::Minimal, "retry_step_down"))
     );
+}
+
+#[test]
+fn anthropic_minimal_effort_maps_to_low_on_wire() {
+    let anthropic = make_provider("https://api.anthropic.com/v1", ProviderProtocol::Anthropic);
+
+    // 1. quotaLowMaxEffort: minimal emits "low" (never "minimal") on Anthropic output_config.effort.
+    let quota_policy = ReasoningPolicyConfig {
+        quota_low_interval_pct: Some(25.0),
+        quota_low_max_effort: Some(ReasoningEffort::Minimal),
+        ..Default::default()
+    };
+    let ctx_quota = ReasoningContext {
+        policy: &quota_policy,
+        workload: base_workload(),
+        interval_remaining_pct: Some(10.0),
+        attempt_index: 0,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+    };
+    let mut quota_body = json!({
+        "model": "claude-sonnet-4-6",
+        "output_config": {"effort": "high"},
+        "messages": []
+    });
+    assert!(apply_reasoning_policy(
+        &anthropic,
+        "anthropic,claude-sonnet-4-6",
+        &mut quota_body,
+        ClientEffort::Known(ReasoningEffort::High),
+        &ctx_quota
+    ));
+    assert_eq!(quota_body["output_config"]["effort"], "low");
+
+    // 2. retryStepDown stepping Low -> Minimal also emits "low" (never "minimal") on Anthropic.
+    let retry_policy = ReasoningPolicyConfig {
+        retry_step_down: 1,
+        ..Default::default()
+    };
+    let ctx_retry = ReasoningContext {
+        policy: &retry_policy,
+        workload: base_workload(),
+        interval_remaining_pct: None,
+        attempt_index: 1,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+    };
+    let mut retry_body = json!({
+        "model": "claude-sonnet-4-6",
+        "output_config": {"effort": "low"},
+        "messages": []
+    });
+    assert!(apply_reasoning_policy(
+        &anthropic,
+        "anthropic,claude-sonnet-4-6",
+        &mut retry_body,
+        ClientEffort::Known(ReasoningEffort::Low),
+        &ctx_retry
+    ));
+    assert_eq!(retry_body["output_config"]["effort"], "low");
+}
+
+#[test]
+fn unknown_or_non_string_client_effort_is_preserved_untouched() {
+    let mut extra_unknown = serde_json::Map::new();
+    extra_unknown.insert("reasoning_effort".to_string(), json!("ultra"));
+    assert_eq!(
+        client_requested_effort(
+            &make_anthropic_request(None, None, extra_unknown),
+            &InboundPassthrough::default()
+        ),
+        ClientEffort::Unknown
+    );
+    assert_eq!(
+        client_requested_effort(
+            &make_anthropic_request(None, Some(json!({"effort": 123})), Default::default()),
+            &InboundPassthrough::default()
+        ),
+        ClientEffort::Unknown
+    );
+    assert_eq!(
+        client_requested_effort(
+            &make_anthropic_request(None, None, Default::default()),
+            &InboundPassthrough {
+                native_responses: Some(json!({"reasoning": {"effort": "ultra"}})),
+                openai_chat: None,
+            }
+        ),
+        ClientEffort::Unknown
+    );
+    assert_eq!(
+        client_requested_effort(
+            &make_anthropic_request(None, None, Default::default()),
+            &InboundPassthrough {
+                native_responses: None,
+                openai_chat: Some(json!({"reasoning_effort": 42})),
+            }
+        ),
+        ClientEffort::Unknown
+    );
+    // Explicit JSON null is treated as Absent, not Unknown.
+    assert_eq!(
+        client_requested_effort(
+            &make_anthropic_request(None, Some(json!({"effort": null})), Default::default()),
+            &InboundPassthrough::default()
+        ),
+        ClientEffort::Absent
+    );
+
+    // Unknown effort is not overwritten by defaultEffort / maxEffort, while budget clamping still runs.
+    let policy = ReasoningPolicyConfig {
+        default_effort: Some(ReasoningEffort::Low),
+        max_effort: Some(ReasoningEffort::Medium),
+        max_thinking_budget_tokens: Some(4096),
+        ..Default::default()
+    };
+    let ctx = ReasoningContext {
+        policy: &policy,
+        workload: base_workload(),
+        interval_remaining_pct: None,
+        attempt_index: 0,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+    };
+
+    let openai = make_provider("https://api.openai.com/v1", ProviderProtocol::Openai);
+    let mut openai_body = json!({
+        "model": "gpt-5",
+        "reasoning_effort": "ultra",
+        "messages": []
+    });
+    assert!(!apply_reasoning_policy(
+        &openai,
+        "openai,gpt-5",
+        &mut openai_body,
+        ClientEffort::Unknown,
+        &ctx
+    ));
+    assert_eq!(openai_body["reasoning_effort"], "ultra");
+
+    let anthropic = make_provider("https://api.anthropic.com/v1", ProviderProtocol::Anthropic);
+    let mut anthropic_body = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 8192,
+        "thinking": {"type": "enabled", "budget_tokens": 16000},
+        "output_config": {"effort": "ultra"},
+        "messages": []
+    });
+    assert!(apply_reasoning_policy(
+        &anthropic,
+        "anthropic,claude-sonnet-4-6",
+        &mut anthropic_body,
+        ClientEffort::Unknown,
+        &ctx
+    ));
+    assert_eq!(anthropic_body["output_config"]["effort"], "ultra");
+    assert_eq!(anthropic_body["thinking"]["budget_tokens"], 4096);
+}
+
+#[test]
+fn clamp_thinking_budget_skips_small_max_tokens_and_never_violates_floor() {
+    let anthropic = make_provider("https://api.anthropic.com/v1", ProviderProtocol::Anthropic);
+    let policy = ReasoningPolicyConfig {
+        max_thinking_budget_tokens: Some(4096),
+        ..Default::default()
+    };
+    let ctx = ReasoningContext {
+        policy: &policy,
+        workload: base_workload(),
+        interval_remaining_pct: None,
+        attempt_index: 0,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+    };
+
+    for max_tok in [1024_u64, 512_u64] {
+        let mut body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": max_tok,
+            "thinking": {"type": "enabled", "budget_tokens": 8000},
+            "messages": []
+        });
+        assert!(!apply_reasoning_policy(
+            &anthropic,
+            "anthropic,claude-sonnet-4-6",
+            &mut body,
+            ClientEffort::Absent,
+            &ctx
+        ));
+        assert_eq!(body["thinking"]["budget_tokens"], 8000);
+    }
 }
