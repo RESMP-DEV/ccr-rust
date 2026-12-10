@@ -46,6 +46,7 @@ pub(super) fn is_context_window_rejection(body: &str) -> bool {
     [
         "prompt is too long",
         "context_length_exceeded",
+        "context length exceeded",
         "maximum context length",
         "context window",
         // Strata reports context overflow in its own wording without truncating.
@@ -63,11 +64,22 @@ pub(super) fn embedded_stream_error(payload: &str) -> Option<(String, String)> {
     let json_candidate = if trimmed.starts_with('{') {
         Some(trimmed.to_string())
     } else {
-        trimmed
+        let data_lines: Vec<&str> = trimmed
             .lines()
-            .find_map(|line| line.strip_prefix("data:").map(str::trim_start))
-            .filter(|d| d.starts_with('{'))
-            .map(str::to_string)
+            .filter_map(|line| {
+                line.strip_prefix("data:")
+                    .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+            })
+            .collect();
+        if data_lines.is_empty() {
+            None
+        } else {
+            let joined = data_lines.join("\n");
+            let joined_trimmed = joined.trim();
+            joined_trimmed
+                .starts_with('{')
+                .then(|| joined_trimmed.to_string())
+        }
     };
 
     let candidate = json_candidate?;
@@ -95,6 +107,32 @@ pub(super) fn embedded_stream_error(payload: &str) -> Option<(String, String)> {
     Some((code, msg))
 }
 
+fn contains_status_429(msg_norm: &str) -> bool {
+    let bytes = msg_norm.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = msg_norm[offset..].find("429") {
+        let start = offset + pos;
+        let end = start + 3;
+        let prev_ok = start == 0 || {
+            let b = bytes[start - 1];
+            !b.is_ascii_alphanumeric()
+                && b != b','
+                && !(b == b'.' && start >= 2 && bytes[start - 2].is_ascii_digit())
+        };
+        let next_ok = end == bytes.len() || {
+            let b = bytes[end];
+            !b.is_ascii_alphanumeric()
+                && b != b','
+                && !(b == b'.' && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit())
+        };
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 /// Classify an embedded 200 error by its provider error code/type and message.
 pub(super) fn classify_embedded_error(code: Option<&str>, msg: &str) -> EmbeddedErrorClass {
     let code_norm = code.unwrap_or_default().trim().to_ascii_lowercase();
@@ -119,6 +157,14 @@ pub(super) fn classify_embedded_error(code: Option<&str>, msg: &str) -> Embedded
     ) || code_norm.contains("rate_limit")
         || code_norm.contains("overloaded");
 
+    if is_rate_limit_code {
+        return EmbeddedErrorClass::RateLimited { retry_after: None };
+    }
+
+    if is_context_window_rejection(msg) {
+        return EmbeddedErrorClass::Other;
+    }
+
     let is_rate_limit_msg = [
         "rate_limit",
         "rate limit",
@@ -130,22 +176,22 @@ pub(super) fn classify_embedded_error(code: Option<&str>, msg: &str) -> Embedded
         "quota exceeded",
         "insufficient_quota",
         "resource_exhausted",
-        "429",
     ]
     .iter()
-    .any(|sig| msg_norm.contains(sig));
+    .any(|sig| msg_norm.contains(sig))
+        || contains_status_429(&msg_norm);
 
-    if is_rate_limit_code || is_rate_limit_msg {
+    if is_rate_limit_msg {
         return EmbeddedErrorClass::RateLimited { retry_after: None };
-    }
-
-    if is_context_window_rejection(msg) {
-        return EmbeddedErrorClass::Other;
     }
 
     let is_rejected_code = matches!(
         code_norm.as_str(),
         "400"
+            | "401"
+            | "402"
+            | "403"
+            | "404"
             | "422"
             | "invalid_request_error"
             | "invalid_request"
@@ -153,6 +199,9 @@ pub(super) fn classify_embedded_error(code: Option<&str>, msg: &str) -> Embedded
             | "bad_request"
             | "validation_error"
             | "malformed_payload"
+            | "authentication_error"
+            | "permission_error"
+            | "not_found_error"
     );
     let is_rejected_msg = [
         "invalid_request",
@@ -169,6 +218,21 @@ pub(super) fn classify_embedded_error(code: Option<&str>, msg: &str) -> Embedded
     }
 
     EmbeddedErrorClass::Other
+}
+
+fn rejected_status_code(code: &str) -> u16 {
+    let normalized = code.trim().to_ascii_lowercase();
+    if let Ok(parsed) = normalized.parse::<u16>() {
+        if (400..=499).contains(&parsed) {
+            return parsed;
+        }
+    }
+    match normalized.as_str() {
+        "authentication_error" => 401,
+        "permission_error" => 403,
+        "not_found_error" => 404,
+        _ => 400,
+    }
 }
 
 fn embedded_error_to_try_error(
@@ -189,7 +253,7 @@ fn embedded_error_to_try_error(
             TryRequestError::RateLimited(effective_retry_after)
         }
         EmbeddedErrorClass::Rejected => TryRequestError::Rejected(
-            400,
+            rejected_status_code(code),
             anyhow::anyhow!("Provider error in {context_label} (code {code}): {msg}"),
         ),
         EmbeddedErrorClass::Other => TryRequestError::Other(anyhow::anyhow!(
@@ -318,16 +382,20 @@ pub(super) async fn peek_until_semantic_commit(
                 }
             }
             Ok(Ok(None)) => {
+                let mut committed = false;
                 if parsed_offset < buf.len() {
                     if let Some(frame) = parse_sse_frame(&buf[parsed_offset..]) {
                         valid_sse_frames += 1;
-                        let _ = evaluate_sse_frame(
+                        if evaluate_sse_frame(
                             &frame,
                             protocol,
                             tier_name,
                             retry_after_hint,
                             Some((ratelimit_key, ratelimit_tracker)),
-                        )?;
+                        )? == FrameDecision::Commit
+                        {
+                            committed = true;
+                        }
                     }
                 }
 
@@ -349,13 +417,20 @@ pub(super) async fn peek_until_semantic_commit(
                             Some((ratelimit_key, ratelimit_tracker)),
                         ));
                     }
-                    if !trimmed.starts_with('{') || serde_json::from_str::<Value>(trimmed).is_err()
-                    {
+                    if trimmed.starts_with('{') && serde_json::from_str::<Value>(trimmed).is_ok() {
+                        committed = true;
+                    } else {
                         return Err(TryRequestError::Other(anyhow::anyhow!(
                             "upstream closed empty 200 stream before first event on {}",
                             tier_name
                         )));
                     }
+                }
+                if !committed {
+                    return Err(TryRequestError::Other(anyhow::anyhow!(
+                        "upstream closed 200 stream after preamble without semantic commit on {}",
+                        tier_name
+                    )));
                 }
                 break;
             }
@@ -432,20 +507,25 @@ fn evaluate_sse_frame(
         ));
     }
 
-    Ok(classify_frame(protocol, frame))
+    classify_frame(protocol, frame)
 }
 
-fn classify_frame(protocol: ProviderProtocol, frame: &ParsedFrame) -> FrameDecision {
+fn classify_frame(
+    protocol: ProviderProtocol,
+    frame: &ParsedFrame,
+) -> Result<FrameDecision, TryRequestError> {
     let data = frame.data.trim();
     if data == "[DONE]" {
-        return FrameDecision::Commit;
+        return Ok(FrameDecision::Commit);
     }
 
-    let Ok(json) = serde_json::from_str::<Value>(data) else {
-        return FrameDecision::Commit;
-    };
+    let json = serde_json::from_str::<Value>(data).map_err(|err| {
+        TryRequestError::Other(anyhow::anyhow!(
+            "malformed or truncated SSE JSON frame before semantic commit: {err}"
+        ))
+    })?;
 
-    match protocol {
+    Ok(match protocol {
         ProviderProtocol::Anthropic => classify_anthropic_event(&json, frame.event.as_deref()),
         ProviderProtocol::Openai => classify_openai_chunk(&json),
         ProviderProtocol::Responses => {
@@ -455,7 +535,7 @@ fn classify_frame(protocol: ProviderProtocol, frame: &ParsedFrame) -> FrameDecis
                 FrameDecision::Commit
             }
         }
-    }
+    })
 }
 
 fn classify_anthropic_event(json: &Value, sse_event: Option<&str>) -> FrameDecision {
@@ -469,6 +549,26 @@ fn classify_anthropic_event(json: &Value, sse_event: Option<&str>) -> FrameDecis
                 .and_then(Value::as_array)
                 .is_some_and(|c| !c.is_empty());
             if has_content {
+                FrameDecision::Commit
+            } else {
+                FrameDecision::Preamble
+            }
+        }
+        Some("content_block_start") => {
+            let Some(block) = json.get("content_block") else {
+                return FrameDecision::Preamble;
+            };
+            let block_type = block.get("type").and_then(Value::as_str);
+            let is_semantic = match block_type {
+                Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
+                    has_non_empty_str(block.get("id")) || has_non_empty_str(block.get("name"))
+                }
+                Some("text") => has_non_empty_str(block.get("text")),
+                Some("thinking") => has_non_empty_str(block.get("thinking")),
+                Some("redacted_thinking") => has_non_empty_str(block.get("data")),
+                _ => false,
+            };
+            if is_semantic {
                 FrameDecision::Commit
             } else {
                 FrameDecision::Preamble
@@ -492,6 +592,7 @@ fn classify_anthropic_event(json: &Value, sse_event: Option<&str>) -> FrameDecis
                 FrameDecision::Preamble
             }
         }
+        Some("content_block_stop" | "message_delta" | "message_stop") => FrameDecision::Commit,
         _ => FrameDecision::Commit,
     }
 }
@@ -658,6 +759,51 @@ mod tests {
             EmbeddedErrorClass::Other
         );
         assert_eq!(
+            classify_embedded_error(None, "context length exceeded: 429,000 tokens > 200,000"),
+            EmbeddedErrorClass::Other
+        );
+        assert_eq!(
+            classify_embedded_error(
+                Some("invalid_request_error"),
+                "context length exceeded: 429,000 tokens > 200,000"
+            ),
+            EmbeddedErrorClass::Other
+        );
+        assert_eq!(
+            classify_embedded_error(None, "HTTP 429 rate limit exceeded"),
+            EmbeddedErrorClass::RateLimited { retry_after: None }
+        );
+        assert_eq!(
+            classify_embedded_error(None, "upstream returned status 429"),
+            EmbeddedErrorClass::RateLimited { retry_after: None }
+        );
+        assert_eq!(
+            classify_embedded_error(None, "error 429: too fast"),
+            EmbeddedErrorClass::RateLimited { retry_after: None }
+        );
+        assert_eq!(
+            classify_embedded_error(None, "request 14290 failed"),
+            EmbeddedErrorClass::Other
+        );
+        assert_eq!(
+            classify_embedded_error(Some("authentication_error"), "Invalid API key"),
+            EmbeddedErrorClass::Rejected
+        );
+        assert_eq!(
+            classify_embedded_error(Some("401"), "Unauthorized"),
+            EmbeddedErrorClass::Rejected
+        );
+        assert!(matches!(
+            embedded_error_to_try_error(
+                "authentication_error",
+                "Invalid API key",
+                "200 body",
+                None,
+                None
+            ),
+            TryRequestError::Rejected(401, _)
+        ));
+        assert_eq!(
             classify_embedded_error(Some("internal_error"), "upstream panic"),
             EmbeddedErrorClass::Other
         );
@@ -669,7 +815,8 @@ mod tests {
             classify_frame(
                 ProviderProtocol::Anthropic,
                 &frame(Some("ping"), r#"{"type":"ping"}"#)
-            ),
+            )
+            .unwrap(),
             FrameDecision::Preamble
         );
         assert_eq!(
@@ -679,7 +826,8 @@ mod tests {
                     Some("message_start"),
                     r#"{"type":"message_start","message":{"id":"m1","content":[]}}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Preamble
         );
         assert_eq!(
@@ -689,7 +837,8 @@ mod tests {
                     Some("message_start"),
                     r#"{"type":"message_start","message":{"id":"m1"}}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Preamble
         );
         assert_eq!(
@@ -699,7 +848,8 @@ mod tests {
                     Some("content_block_delta"),
                     r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Preamble
         );
         assert_eq!(
@@ -709,7 +859,63 @@ mod tests {
                     Some("content_block_start"),
                     r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
                 )
-            ),
+            )
+            .unwrap(),
+            FrameDecision::Preamble
+        );
+        assert_eq!(
+            classify_frame(
+                ProviderProtocol::Anthropic,
+                &frame(
+                    Some("content_block_start"),
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#
+                )
+            )
+            .unwrap(),
+            FrameDecision::Preamble
+        );
+        assert_eq!(
+            classify_frame(
+                ProviderProtocol::Anthropic,
+                &frame(
+                    Some("content_block_start"),
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hi"}}"#
+                )
+            )
+            .unwrap(),
+            FrameDecision::Commit
+        );
+        assert_eq!(
+            classify_frame(
+                ProviderProtocol::Anthropic,
+                &frame(
+                    Some("content_block_start"),
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}}"#
+                )
+            )
+            .unwrap(),
+            FrameDecision::Commit
+        );
+        assert_eq!(
+            classify_frame(
+                ProviderProtocol::Anthropic,
+                &frame(
+                    Some("content_block_start"),
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","name":"web_search"}}"#
+                )
+            )
+            .unwrap(),
+            FrameDecision::Commit
+        );
+        assert_eq!(
+            classify_frame(
+                ProviderProtocol::Anthropic,
+                &frame(
+                    Some("content_block_start"),
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}"#
+                )
+            )
+            .unwrap(),
             FrameDecision::Commit
         );
         assert_eq!(
@@ -719,7 +925,8 @@ mod tests {
                     Some("content_block_delta"),
                     r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Commit
         );
         assert_eq!(
@@ -729,7 +936,8 @@ mod tests {
                     Some("content_block_delta"),
                     r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Commit
         );
         assert_eq!(
@@ -739,7 +947,8 @@ mod tests {
                     Some("content_block_delta"),
                     r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Commit
         );
         assert_eq!(
@@ -749,16 +958,25 @@ mod tests {
                     Some("content_block_delta"),
                     r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Commit
         );
         assert_eq!(
             classify_frame(
                 ProviderProtocol::Anthropic,
                 &frame(Some("message_stop"), r#"{"type":"message_stop"}"#)
-            ),
+            )
+            .unwrap(),
             FrameDecision::Commit
         );
+        assert!(matches!(
+            classify_frame(
+                ProviderProtocol::Anthropic,
+                &frame(Some("message_start"), r#"{"type":"message_start""#)
+            ),
+            Err(TryRequestError::Other(_))
+        ));
     }
 
     #[test]
@@ -767,7 +985,8 @@ mod tests {
             classify_frame(
                 ProviderProtocol::Openai,
                 &frame(None, r#"{"id":"1","choices":[]}"#)
-            ),
+            )
+            .unwrap(),
             FrameDecision::Preamble
         );
         assert_eq!(
@@ -777,7 +996,8 @@ mod tests {
                     None,
                     r#"{"id":"1","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Preamble
         );
         assert_eq!(
@@ -787,7 +1007,8 @@ mod tests {
                     None,
                     r#"{"id":"1","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Preamble
         );
         assert_eq!(
@@ -797,7 +1018,8 @@ mod tests {
                     None,
                     r#"{"id":"1","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Commit
         );
         assert_eq!(
@@ -807,7 +1029,8 @@ mod tests {
                     None,
                     r#"{"id":"1","choices":[{"index":0,"delta":{"reasoning_content":"step"},"finish_reason":null}]}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Commit
         );
         assert_eq!(
@@ -817,7 +1040,8 @@ mod tests {
                     None,
                     r#"{"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0}]},"finish_reason":null}]}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Commit
         );
         assert_eq!(
@@ -827,11 +1051,12 @@ mod tests {
                     None,
                     r#"{"id":"1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#
                 )
-            ),
+            )
+            .unwrap(),
             FrameDecision::Commit
         );
         assert_eq!(
-            classify_frame(ProviderProtocol::Openai, &frame(None, "[DONE]")),
+            classify_frame(ProviderProtocol::Openai, &frame(None, "[DONE]")).unwrap(),
             FrameDecision::Commit
         );
     }
@@ -871,6 +1096,17 @@ mod tests {
             Some((
                 "1310".to_string(),
                 "Weekly/Monthly Limit Exhausted".to_string()
+            ))
+        );
+        assert_eq!(
+            embedded_stream_error(concat!(
+                "event: error\n",
+                "data: {\"type\":\"error\",\n",
+                "data: \"error\":{\"type\":\"rate_limit_error\",\"message\":\"Split rate limit\"}}\n\n",
+            )),
+            Some((
+                "rate_limit_error".to_string(),
+                "Split rate limit".to_string()
             ))
         );
     }
@@ -979,5 +1215,84 @@ mod tests {
             collected.extend_from_slice(&chunk.unwrap());
         }
         assert_eq!(String::from_utf8_lossy(&collected), sse);
+    }
+
+    #[tokio::test]
+    async fn preamble_only_eof_stream_is_rejected() {
+        if std::net::TcpListener::bind("127.0.0.1:0").is_err() {
+            return;
+        }
+        let sse = concat!(
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m0\",\"content\":[]}}\n\n",
+        );
+        let resp = mock_stream_response(sse).await;
+        let tracker = RateLimitTracker::new();
+        let err = match peek_until_semantic_commit(
+            resp,
+            ProviderProtocol::Anthropic,
+            "tier-0",
+            "p0,m0",
+            &tracker,
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Ok(_) => panic!("preamble-only EOF stream must fail pre-commit"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, TryRequestError::Other(_)));
+    }
+
+    #[tokio::test]
+    async fn truncated_frame_at_eof_is_rejected() {
+        if std::net::TcpListener::bind("127.0.0.1:0").is_err() {
+            return;
+        }
+        let resp = mock_stream_response("data: {\"choices\":[{\"delta\":{\"content\":\"hi").await;
+        let tracker = RateLimitTracker::new();
+        let err = match peek_until_semantic_commit(
+            resp,
+            ProviderProtocol::Openai,
+            "tier-0",
+            "p0,m0",
+            &tracker,
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Ok(_) => panic!("truncated frame at EOF must fail pre-commit"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, TryRequestError::Other(_)));
+    }
+
+    #[tokio::test]
+    async fn multiline_data_embedded_error_sse_fails_precommit() {
+        if std::net::TcpListener::bind("127.0.0.1:0").is_err() {
+            return;
+        }
+        let sse = concat!(
+            "event: error\n",
+            "data: {\"type\":\"error\",\n",
+            "data: \"error\":{\"type\":\"rate_limit_error\",\"message\":\"Split SSE rate limit\"}}\n\n",
+        );
+        let resp = mock_stream_response(sse).await;
+        let tracker = RateLimitTracker::new();
+        let err = match peek_until_semantic_commit(
+            resp,
+            ProviderProtocol::Anthropic,
+            "tier-0",
+            "p0,m0",
+            &tracker,
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Ok(_) => panic!("multiline SSE embedded error must fail pre-commit"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, TryRequestError::RateLimited(_)));
+        assert!(tracker.has_backoff("p0,m0"));
     }
 }

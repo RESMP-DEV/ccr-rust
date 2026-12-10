@@ -98,7 +98,12 @@ SOURCE_ROOT = ROOT / "src"
 # CircuitAttempt (sse/completion.rs + router/{mod,dispatch}.rs +
 # streaming/{anthropic,openai_translated}.rs + routing.rs consecutive_failures).
 # Measured total 55453; no hotspot ceilings changed.
-TOTAL_CEILING = 55_453
+# Re-pinned 2026-12-10 for Phase 2 PR #99 Kilo review hardening:
+# preamble-only EOF rejection, malformed/truncated pre-commit SSE failure,
+# semantic content_block_start gating, boundary-checked 429 + context-window
+# ordering + auth rejection codes, multi-line SSE data: join, and unit tests
+# in router/precommit.rs. Measured total 55762; no hotspot ceilings changed.
+TOTAL_CEILING = 55_762
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
