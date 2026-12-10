@@ -62,6 +62,12 @@ def build_parser() -> argparse.ArgumentParser:
         "If omitted, routes are discovered from /v1/models.",
     )
     parser.add_argument(
+        "--codex-compat",
+        action="store_true",
+        help="Also run Codex /v1/responses compatibility checks (parallel tool-call SSE "
+        "and trailing-assistant continuation).",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Print detailed response snippets for each case.",
@@ -441,6 +447,193 @@ def run_responses_stream(
     )
 
 
+def run_responses_parallel_tools_stream(
+    base_url: str,
+    model: str,
+    api_key: str,
+    timeout_s: int,
+    max_tokens: int,
+) -> ProbeResult:
+    url = f"{base_url.rstrip('/')}/v1/responses"
+    payload = {
+        "model": model,
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "Call exec_command twice in parallel: once with cmd='pwd' and once with cmd='ls'.",
+                    }
+                ],
+            }
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "name": "exec_command",
+                "description": "Run a shell command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"cmd": {"type": "string"}},
+                    "required": ["cmd"],
+                },
+            }
+        ],
+        "max_output_tokens": max(max_tokens, 256),
+        "stream": True,
+    }
+    start = time.time()
+    status, body, stderr = run_curl(url, payload, api_key, timeout_s, streaming=True)
+    latency = time.time() - start
+
+    if status != 200:
+        msg = stderr.strip() or body[:220]
+        return ProbeResult(
+            model,
+            "responses/parallel-tools-stream",
+            False,
+            latency,
+            f"HTTP {status}: {msg}",
+        )
+
+    frames = parse_sse_frames(body)
+    bad = 0
+    completed = 0
+    failed = 0
+    calls: list[dict] = []
+    for frame in frames:
+        data = parse_sse_data(frame)
+        if not data or data.strip() == "[DONE]":
+            continue
+        try:
+            parsed = json.loads(data)
+        except json.JSONDecodeError:
+            bad += 1
+            continue
+        event_type = parsed.get("type")
+        if event_type == "response.completed":
+            completed += 1
+        elif event_type == "response.failed":
+            failed += 1
+        elif event_type == "response.output_item.done":
+            item = parsed.get("item")
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                calls.append(item)
+
+    if bad > 0:
+        return ProbeResult(
+            model,
+            "responses/parallel-tools-stream",
+            False,
+            latency,
+            f"{bad} malformed JSON SSE frame(s)",
+        )
+    if failed > 0 or completed != 1:
+        return ProbeResult(
+            model,
+            "responses/parallel-tools-stream",
+            False,
+            latency,
+            f"completed={completed}, failed={failed}",
+        )
+    if len(calls) < 2:
+        return ProbeResult(
+            model,
+            "responses/parallel-tools-stream",
+            False,
+            latency,
+            f"expected >=2 parallel function_call items, got {len(calls)}",
+        )
+    for call in calls:
+        raw_args = call.get("arguments", "")
+        try:
+            parsed_args = json.loads(raw_args)
+        except (TypeError, json.JSONDecodeError) as exc:
+            return ProbeResult(
+                model,
+                "responses/parallel-tools-stream",
+                False,
+                latency,
+                f"invalid tool arguments for {call.get('call_id')}: {exc}",
+            )
+        if not isinstance(parsed_args, dict):
+            return ProbeResult(
+                model,
+                "responses/parallel-tools-stream",
+                False,
+                latency,
+                f"non-object tool arguments for {call.get('call_id')}",
+            )
+    return ProbeResult(
+        model,
+        "responses/parallel-tools-stream",
+        True,
+        latency,
+        f"ok ({len(calls)} call(s))",
+    )
+
+
+def run_responses_trailing_assistant(
+    base_url: str,
+    model: str,
+    api_key: str,
+    timeout_s: int,
+    max_tokens: int,
+) -> ProbeResult:
+    url = f"{base_url.rstrip('/')}/v1/responses"
+    payload = {
+        "model": model,
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Reply with OK once."}],
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Checking now."}],
+            },
+        ],
+        "max_output_tokens": max_tokens,
+        "stream": False,
+    }
+    start = time.time()
+    status, body, stderr = run_curl(url, payload, api_key, timeout_s, streaming=False)
+    latency = time.time() - start
+
+    if status != 200:
+        msg = stderr.strip() or body[:220]
+        return ProbeResult(
+            model,
+            "responses/trailing-assistant",
+            False,
+            latency,
+            f"HTTP {status}: {msg}",
+        )
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError as exc:
+        return ProbeResult(
+            model,
+            "responses/trailing-assistant",
+            False,
+            latency,
+            f"invalid JSON response: {exc}",
+        )
+    if parsed.get("object") != "response" or parsed.get("status") != "completed":
+        return ProbeResult(
+            model,
+            "responses/trailing-assistant",
+            False,
+            latency,
+            f"unexpected status={parsed.get('status')!r}",
+        )
+    return ProbeResult(model, "responses/trailing-assistant", True, latency, "ok")
+
+
 def parse_models_arg(raw: str) -> list[str]:
     if not raw.strip():
         return []
@@ -528,6 +721,25 @@ def main() -> int:
                 args.max_output_tokens,
             )
         )
+        if args.codex_compat:
+            results.append(
+                run_responses_parallel_tools_stream(
+                    base_url,
+                    model,
+                    args.api_key,
+                    args.timeout,
+                    args.max_output_tokens,
+                )
+            )
+            results.append(
+                run_responses_trailing_assistant(
+                    base_url,
+                    model,
+                    args.api_key,
+                    args.timeout,
+                    args.max_output_tokens,
+                )
+            )
 
     failures = print_results(results, args.verbose)
     passed = len(results) - failures
