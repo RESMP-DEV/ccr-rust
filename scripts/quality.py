@@ -376,7 +376,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     fast_mode = parser.add_mutually_exclusive_group()
     fast_mode.add_argument(
-        "--fast", action="store_true", help="run property invariants only"
+        "--property-only",
+        "--fast",
+        dest="fast",
+        action="store_true",
+        help="run property-invariants only (skips fmt, lint, typecheck, sloc, shellcheck, clippy)",
     )
     fast_mode.add_argument(
         "--coverage", action="store_true", help="run LLVM source coverage"

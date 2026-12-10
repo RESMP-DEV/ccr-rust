@@ -29,6 +29,7 @@ pub async fn stream_anthropic_response_with_tracking(
     let tier_name = verify_ctx.tier_name.clone();
     let local_estimate = verify_ctx.local_estimate;
     let pricing = verify_ctx.pricing;
+    let served_model = verify_ctx.served_model.clone();
 
     tokio::spawn(async move {
         let _active_stream_guard = ActiveStreamGuard::new();
@@ -38,6 +39,7 @@ pub async fn stream_anthropic_response_with_tracking(
         let mut output_tokens: u64 = 0;
         let mut cache_read_tokens: u64 = 0;
         let mut cache_creation_tokens: u64 = 0;
+        let mut reasoning_tokens: u64 = 0;
         let mut accumulated_content_len: usize = 0;
         // TTFT/throughput timing
         let stream_start = verify_ctx.stream_start;
@@ -110,6 +112,9 @@ pub async fn stream_anthropic_response_with_tracking(
                                 cache_creation_tokens = creation;
                             }
                         }
+                        let reported =
+                            crate::router::usage_metrics::anthropic_reasoning_tokens(usage);
+                        reasoning_tokens = reasoning_tokens.max(reported);
                     }
 
                     // Also track content length for estimation fallback
@@ -283,6 +288,8 @@ pub async fn stream_anthropic_response_with_tracking(
             final_output_tokens,
             cache_read_tokens,
             cache_creation_tokens,
+            Some(served_model.as_str()),
+            reasoning_tokens,
         );
         verify_token_usage(&tier_name, local_estimate, raw_prompt_tokens);
         if let Some(cost) = pricing.and_then(|p| {

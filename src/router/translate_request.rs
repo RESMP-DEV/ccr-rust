@@ -79,6 +79,10 @@ pub(super) fn normalize_message_content(content: &serde_json::Value) -> serde_js
                             text_fallback.push_str("</thinking>");
                         }
                     }
+                    "redacted_thinking" => {
+                        // Opaque encrypted reasoning payload cannot be rendered as readable
+                        // text on OpenAI surfaces; drop it rather than stringifying JSON.
+                    }
                     _ => {
                         if !text_fallback.is_empty() {
                             text_fallback.push('\n');
@@ -355,6 +359,7 @@ pub(super) fn translate_request_anthropic_to_openai(
                                 id: Some(id),
                                 tool_type: Some("function".to_string()),
                                 function: Some(OpenAIToolFunction { name, arguments }),
+                                extra_content: None,
                             });
                         }
                         "thinking" => {
@@ -374,6 +379,10 @@ pub(super) fn translate_request_anthropic_to_openai(
                                     signed_reasoning_blocks.push(reasoning_block);
                                 }
                             }
+                        }
+                        "redacted_thinking" => {
+                            // Opaque encrypted reasoning payload cannot be rendered as readable
+                            // text on OpenAI surfaces; drop it rather than stringifying JSON.
                         }
                         _ => filtered_blocks.push(block.clone()),
                     }
@@ -477,7 +486,7 @@ mod tests {
             tools: None,
             thinking: None,
             output_config: None,
-            openai_passthrough_body: None,
+            extra: serde_json::Map::new(),
         };
 
         let converted = translate_request_anthropic_to_openai(&request, "MiniMax-M3.1-Flash");
@@ -558,6 +567,54 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[1]["type"], "image_url");
         assert_eq!(blocks[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn anthropic_to_openai_drops_redacted_thinking_blocks() {
+        let request = AnthropicRequest {
+            model: "claude-sonnet-4-6".to_string(),
+            messages: vec![
+                Message {
+                    role: "assistant".to_string(),
+                    content: json!([
+                        {"type": "redacted_thinking", "data": "secret-opaque-blob-1"},
+                        {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "NYC"}}
+                    ]),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: "assistant".to_string(),
+                    content: json!([
+                        {"type": "redacted_thinking", "data": "secret-opaque-blob-2"},
+                        {"type": "text", "text": "Visible answer"}
+                    ]),
+                    tool_call_id: None,
+                },
+            ],
+            system: None,
+            max_tokens: Some(128),
+            temperature: None,
+            stream: Some(false),
+            tools: None,
+            thinking: None,
+            output_config: None,
+            extra: serde_json::Map::new(),
+        };
+
+        let converted = translate_request_anthropic_to_openai(&request, "gpt-5");
+        let serialized = serde_json::to_string(&converted).unwrap();
+        assert!(!serialized.contains("redacted_thinking"));
+        assert!(!serialized.contains("secret-opaque-blob-1"));
+        assert!(!serialized.contains("secret-opaque-blob-2"));
+
+        assert_eq!(
+            converted.messages[0].tool_calls.as_ref().unwrap()[0]
+                .id
+                .as_deref(),
+            Some("call_1")
+        );
+        assert_eq!(converted.messages[0].content, Some(json!("")));
+        assert_eq!(converted.messages[1].content, Some(json!("Visible answer")));
     }
 }
 

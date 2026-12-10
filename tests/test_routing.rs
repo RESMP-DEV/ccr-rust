@@ -568,6 +568,8 @@ fn build_app(config: ccr_rust::config::Config) -> Router {
         sticky_sessions: std::sync::Arc::new(ccr_rust::stickiness::StickySessionTracker::new(
             std::time::Duration::from_secs(3600),
         )),
+        thought_signatures: std::sync::Arc::new(ccr_rust::router::ThoughtSignatureCache::new()),
+        quota_tracker: std::sync::Arc::new(ccr_rust::quota::QuotaTracker::new()),
         shutdown_timeout: 30,
         debug_capture: None,
     };
@@ -2124,6 +2126,377 @@ fn strict_tier_order_with_top_k_rejected_at_config_load() {
         err.to_string().contains("cannot be combined"),
         "unexpected error: {err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Strict exact-model routing
+// ---------------------------------------------------------------------------
+
+/// POST /v1/messages for `model`, optionally with the strict-model opt-in
+/// header, returning status, response headers, and the parsed body.
+async fn post_messages_with_strict_option(
+    app: &Router,
+    model: &str,
+    strict_header: bool,
+) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+    let body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 100
+    });
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json");
+    if strict_header {
+        builder = builder.header("x-ccr-strict-model", "true");
+    }
+    let resp = app
+        .clone()
+        .oneshot(
+            builder
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        headers,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+fn strict_header_value(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers
+        .get("x-ccr-strict-model")
+        .and_then(|v| v.to_str().ok())
+}
+
+/// A direct pin normally only reorders the chain: the requested tier moves to
+/// the front and every other tier stays a fallback candidate. A strict request
+/// collapses the candidate list to the requested route, so a healthy fallback
+/// tier must never be contacted.
+#[tokio::test]
+async fn strict_header_pins_requested_route_without_fallback() {
+    if skip_if_localhost_bind_unavailable("strict_header_pins_requested_route_without_fallback") {
+        return;
+    }
+    let tier0 = MockServer::start().await;
+    let tier1 = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-tier-0"}}]})),
+        )
+        .expect(0)
+        .mount(&tier0)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-tier-1"}}]})),
+        )
+        .expect(1)
+        .mount(&tier1)
+        .await;
+
+    let app = app_from_config_value(two_provider_tier_config(&tier0.uri(), &tier1.uri(), false));
+    let (status, headers, body) = post_messages_with_strict_option(&app, "tier1,m1", true).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.to_string().contains("from-tier-1"));
+    assert_eq!(strict_header_value(&headers), Some("true"));
+    tier0.verify().await;
+    tier1.verify().await;
+}
+
+/// A rate-limited strict route fails the request instead of cascading into the
+/// fallback chain, so the caller learns the model was unavailable.
+#[tokio::test]
+async fn strict_header_rate_limit_fails_instead_of_falling_back() {
+    if skip_if_localhost_bind_unavailable("strict_header_rate_limit_fails_instead_of_falling_back")
+    {
+        return;
+    }
+    let tier0 = MockServer::start().await;
+    let tier1 = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-tier-0"}}]})),
+        )
+        .expect(0)
+        .mount(&tier0)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "1")
+                .set_body_json(json!({"error": {"message": "rate limited", "code": 429}})),
+        )
+        .expect(1)
+        .mount(&tier1)
+        .await;
+
+    let app = app_from_config_value(two_provider_tier_config(&tier0.uri(), &tier1.uri(), false));
+    let (status, headers, _body) = post_messages_with_strict_option(&app, "tier1,m1", true).await;
+
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(strict_header_value(&headers), Some("true"));
+    tier0.verify().await;
+    tier1.verify().await;
+}
+
+/// The `strict:` model prefix is the model-string form of the same opt-in, for
+/// clients that cannot set request headers.
+#[tokio::test]
+async fn strict_model_prefix_pins_requested_route() {
+    if skip_if_localhost_bind_unavailable("strict_model_prefix_pins_requested_route") {
+        return;
+    }
+    let tier0 = MockServer::start().await;
+    let tier1 = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-tier-0"}}]})),
+        )
+        .expect(0)
+        .mount(&tier0)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-tier-1"}}]})),
+        )
+        .expect(1)
+        .mount(&tier1)
+        .await;
+
+    let app = app_from_config_value(two_provider_tier_config(&tier0.uri(), &tier1.uri(), false));
+    let (status, headers, body) =
+        post_messages_with_strict_option(&app, "strict:tier1,m1", false).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.to_string().contains("from-tier-1"));
+    assert_eq!(strict_header_value(&headers), Some("true"));
+    tier0.verify().await;
+    tier1.verify().await;
+}
+
+/// A bare model id that resolves through `Router.modelAliases` is still an
+/// explicit route request, so the alias target is served exclusively.
+#[tokio::test]
+async fn strict_header_resolves_model_alias_without_fallback() {
+    if skip_if_localhost_bind_unavailable("strict_header_resolves_model_alias_without_fallback") {
+        return;
+    }
+    let fallback = MockServer::start().await;
+    let pinned = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-fallback"}}]})),
+        )
+        .expect(0)
+        .mount(&fallback)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-pinned"}}]})),
+        )
+        .expect(1)
+        .mount(&pinned)
+        .await;
+
+    let config = json!({
+        "Providers": [
+            {
+                "name": "fallback",
+                "api_base_url": fallback.uri(),
+                "api_key": "test-key",
+                "models": ["fallback-model"]
+            },
+            {
+                "name": "pinned",
+                "api_base_url": pinned.uri(),
+                "api_key": "test-key",
+                "models": ["pinned-model"]
+            }
+        ],
+        "Router": {
+            "default": "fallback,fallback-model",
+            "tiers": ["fallback,fallback-model", "pinned,pinned-model"],
+            "strictTierOrder": true,
+            "modelAliases": {"pinned-alias": "pinned,pinned-model"}
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    let app = app_from_config_value(config);
+    let (status, headers, body) =
+        post_messages_with_strict_option(&app, "pinned-alias", true).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.to_string().contains("from-pinned"));
+    assert_eq!(strict_header_value(&headers), Some("true"));
+    fallback.verify().await;
+    pinned.verify().await;
+}
+
+/// A strict request that names no route cannot be honoured, so it fails
+/// closed instead of quietly using the default chain.
+#[tokio::test]
+async fn strict_header_without_route_fails_closed() {
+    if skip_if_localhost_bind_unavailable("strict_header_without_route_fails_closed") {
+        return;
+    }
+    let tier0 = MockServer::start().await;
+    let tier1 = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-tier-0"}}]})),
+        )
+        .expect(0)
+        .mount(&tier0)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-tier-1"}}]})),
+        )
+        .expect(0)
+        .mount(&tier1)
+        .await;
+
+    let app = app_from_config_value(two_provider_tier_config(&tier0.uri(), &tier1.uri(), false));
+    let (status, headers, body) =
+        post_messages_with_strict_option(&app, "no-route-model", true).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "strict_model_requires_route");
+    assert_eq!(strict_header_value(&headers), Some("true"));
+    tier0.verify().await;
+    tier1.verify().await;
+}
+
+/// `Router.strictDirect` makes every explicit route exclusive for the whole
+/// listener, while unpinned traffic keeps the configured fallback chain.
+#[tokio::test]
+async fn strict_direct_config_pins_explicit_routes_only() {
+    if skip_if_localhost_bind_unavailable("strict_direct_config_pins_explicit_routes_only") {
+        return;
+    }
+    let tier0 = MockServer::start().await;
+    let tier1 = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-tier-0"}}]})),
+        )
+        .expect(1)
+        .mount(&tier0)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "from-tier-1"}}]})),
+        )
+        .expect(1)
+        .mount(&tier1)
+        .await;
+
+    let mut config = two_provider_tier_config(&tier0.uri(), &tier1.uri(), true);
+    config["Router"]["strictDirect"] = json!(true);
+    let app = app_from_config_value(config);
+
+    // Unpinned traffic still follows the configured chain.
+    let (status, headers, body) =
+        post_messages_with_strict_option(&app, "no-comma-model", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.to_string().contains("from-tier-0"));
+    assert_eq!(strict_header_value(&headers), None);
+
+    // An explicit route is served exclusively.
+    let (status, headers, body) = post_messages_with_strict_option(&app, "tier1,m1", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.to_string().contains("from-tier-1"));
+    assert_eq!(strict_header_value(&headers), Some("true"));
+
+    tier0.verify().await;
+    tier1.verify().await;
+}
+
+/// Config load rejects strictDirect combined with ignoreDirect: strict
+/// routing needs explicit provider,model targeting, which ignoreDirect
+/// disables.
+#[test]
+fn strict_direct_with_ignore_direct_rejected_at_config_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let config = json!({
+        "Providers": [
+            {"name": "a", "api_base_url": "http://127.0.0.1:1", "api_key": "k", "models": ["m"]}
+        ],
+        "Router": {
+            "default": "a,m",
+            "strictDirect": true,
+            "ignoreDirect": true
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+
+    let err = ccr_rust::config::Config::from_file(config_path.to_str().unwrap())
+        .expect_err("strictDirect + ignoreDirect must be rejected");
+    assert!(
+        err.to_string().contains("cannot be combined"),
+        "unexpected error: {err}"
+    );
+}
+
+/// `Router.strictDirect` defaults to off, so existing listeners keep their
+/// fallback chain until an operator opts in.
+#[test]
+fn router_config_strict_direct_defaults_false() {
+    let cfg: ccr_rust::config::RouterConfig =
+        serde_json::from_value(json!({"default": "a,m"})).unwrap();
+    assert!(!cfg.strict_direct);
+
+    let cfg: ccr_rust::config::RouterConfig =
+        serde_json::from_value(json!({"default": "a,m", "strictDirect": true})).unwrap();
+    assert!(cfg.strict_direct);
 }
 
 #[tokio::test]

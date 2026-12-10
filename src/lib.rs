@@ -12,6 +12,7 @@ pub mod gp_router;
 pub mod mcp;
 pub mod metrics;
 pub mod proxy;
+pub mod quota;
 pub mod ratelimit;
 pub mod retry_budget;
 pub mod router;

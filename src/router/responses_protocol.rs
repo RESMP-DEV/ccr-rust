@@ -144,23 +144,28 @@ fn responses_text_from_chat_format(response_format: &Value) -> Option<Value> {
     Some(json!({"format": format}))
 }
 
+/// Prepare a native Responses API request payload for upstream dispatch on a
+/// specific model, stripping internal passthrough keys and null `tool_choice`.
+pub(super) fn native_responses_request_for_model(
+    native_request: &Value,
+    model: &str,
+) -> Result<Value> {
+    let mut obj = native_request
+        .as_object()
+        .ok_or_else(|| anyhow!("Native Responses request must be a JSON object"))?
+        .clone();
+    obj.remove(super::RESPONSES_REQUEST_PASSTHROUGH_KEY);
+    obj.remove(super::RESPONSES_RESPONSE_PASSTHROUGH_KEY);
+    obj.insert("model".to_string(), Value::String(model.to_string()));
+    obj.insert("stream".to_string(), Value::Bool(false));
+    if obj.get("tool_choice").is_some_and(Value::is_null) {
+        obj.remove("tool_choice");
+    }
+    Ok(Value::Object(obj))
+}
+
 /// Convert an OpenAI Chat Completions request into an upstream Responses request.
 pub(super) fn openai_chat_request_to_responses(request: &Value, model: &str) -> Result<Value> {
-    if let Some(native_request) = request
-        .get(super::RESPONSES_REQUEST_PASSTHROUGH_KEY)
-        .and_then(Value::as_object)
-    {
-        let mut body = Value::Object(native_request.clone());
-        body["model"] = Value::String(model.to_string());
-        body["stream"] = Value::Bool(false);
-        if body.get("tool_choice").is_some_and(Value::is_null) {
-            body.as_object_mut()
-                .expect("native Responses request is an object")
-                .remove("tool_choice");
-        }
-        return Ok(body);
-    }
-
     let messages = request
         .get("messages")
         .and_then(Value::as_array)
@@ -606,11 +611,7 @@ mod tests {
 
     #[test]
     fn preserves_internal_responses_request() {
-        let mut request = json!({
-            "messages": [{"role": "user", "content": "Think"}],
-            "reasoning_effort": "high"
-        });
-        request[super::super::RESPONSES_REQUEST_PASSTHROUGH_KEY] = json!({
+        let native = json!({
             "model": "auto",
             "input": [{"role": "user", "content": [{
                 "type": "input_file",
@@ -618,10 +619,12 @@ mod tests {
             }]}],
             "reasoning": {"effort": "high", "summary": "detailed"},
             "text": {"format": {"type": "json_schema", "name": "answer"}},
-            "stream": true
+            "stream": true,
+            "__ccr_responses_request": {"spoofed": true},
+            "__ccr_responses_response": {"spoofed": true}
         });
 
-        let converted = openai_chat_request_to_responses(&request, "muse").unwrap();
+        let converted = native_responses_request_for_model(&native, "muse").unwrap();
 
         assert_eq!(converted["model"], "muse");
         assert_eq!(converted["stream"], false);
@@ -634,6 +637,9 @@ mod tests {
         assert_eq!(converted["text"]["format"]["type"], "json_schema");
         assert!(converted
             .get(super::super::RESPONSES_REQUEST_PASSTHROUGH_KEY)
+            .is_none());
+        assert!(converted
+            .get(super::super::RESPONSES_RESPONSE_PASSTHROUGH_KEY)
             .is_none());
     }
 

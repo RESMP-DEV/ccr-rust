@@ -61,7 +61,7 @@ async fn translated_live_stream_preserves_usage_token_details() {
     assert_eq!(usage["reasoning_tokens"], 3);
 }
 
-fn tracked_context(
+pub(super) fn tracked_context(
     tracker: &std::sync::Arc<crate::ratelimit::RateLimitTracker>,
 ) -> (
     crate::sse::StreamVerifyCtx,
@@ -73,6 +73,7 @@ fn tracked_context(
         .expect("admission fixture");
     let context = crate::sse::StreamVerifyCtx {
         tier_name: "provider".to_string(),
+        served_model: "model-v1".to_string(),
         ratelimit_key: "provider,model".to_string(),
         ratelimit_generation: tracker.generation("provider,model"),
         local_estimate: 1,

@@ -278,9 +278,22 @@ fn responses_reasoning_item_from_blocks(
     item
 }
 
+#[cfg(test)]
 fn openai_chat_completion_to_responses_json(
     openai: &serde_json::Value,
     preserved_response: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    openai_chat_completion_to_responses_json_with_custom_tools(
+        openai,
+        preserved_response,
+        &std::collections::HashSet::new(),
+    )
+}
+
+fn openai_chat_completion_to_responses_json_with_custom_tools(
+    openai: &serde_json::Value,
+    preserved_response: Option<&serde_json::Value>,
+    custom_tool_names: &std::collections::HashSet<String>,
 ) -> serde_json::Value {
     let response_id = openai
         .get("id")
@@ -384,13 +397,12 @@ fn openai_chat_completion_to_responses_json(
                         .and_then(|v| v.as_str())
                         .unwrap_or("{}");
 
-                    output_items.push(serde_json::json!({
-                        "id": call_id,
-                        "type": "function_call",
-                        "call_id": call_id,
-                        "name": name,
-                        "arguments": arguments
-                    }));
+                    output_items.push(handler::openai_tool_call_to_responses_item(
+                        call_id,
+                        name,
+                        arguments,
+                        custom_tool_names,
+                    ));
                 }
             }
         }
@@ -998,6 +1010,7 @@ pub(super) fn responses_request_to_openai_chat_request(
 async fn convert_openai_json_response_to_responses(response: Response) -> Response {
     let (mut parts, body) = response.into_parts();
     let body_budget = responses_body_budget(&parts);
+    let custom_tool_names = handler::responses_custom_tool_names(&parts);
     let preserved_response = parts
         .extensions
         .get::<super::TrustedResponsesResponse>()
@@ -1032,6 +1045,7 @@ async fn convert_openai_json_response_to_responses(response: Response) -> Respon
                     Body::from(convert_sse_payload_to_responses(
                         &payload,
                         preserved_response.as_ref(),
+                        Some(&custom_tool_names),
                     )),
                 );
             }
@@ -1090,8 +1104,11 @@ async fn convert_openai_json_response_to_responses(response: Response) -> Respon
         return Response::from_parts(parts, Body::from(failed.to_string()));
     }
 
-    let responses_json =
-        openai_chat_completion_to_responses_json(&openai_json, preserved_response.as_ref());
+    let responses_json = openai_chat_completion_to_responses_json_with_custom_tools(
+        &openai_json,
+        preserved_response.as_ref(),
+        &custom_tool_names,
+    );
     parts.headers.insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/json"),
@@ -1102,6 +1119,7 @@ async fn convert_openai_json_response_to_responses(response: Response) -> Respon
 async fn convert_openai_stream_response_to_responses(response: Response) -> Response {
     let (mut parts, body) = response.into_parts();
     let body_budget = responses_body_budget(&parts);
+    let custom_tool_names = handler::responses_custom_tool_names(&parts);
     let preserved_response = parts
         .extensions
         .get::<super::TrustedResponsesResponse>()
@@ -1189,7 +1207,8 @@ async fn convert_openai_stream_response_to_responses(response: Response) -> Resp
     tokio::spawn(async move {
         let mut stream = body.into_data_stream();
         let mut decoder = SseFrameDecoder::new();
-        let mut converter = ResponsesStreamConverter::new(preserved_response);
+        let mut converter = ResponsesStreamConverter::new(preserved_response)
+            .with_custom_tool_names(custom_tool_names);
         let mut received_bytes = 0_usize;
 
         while let Some(chunk) = stream.next().await {
@@ -1413,8 +1432,10 @@ fn add_reasoning_output_item(
 fn convert_sse_payload_to_responses(
     payload: &str,
     preserved_response: Option<&serde_json::Value>,
+    custom_tool_names: Option<&std::collections::HashSet<String>>,
 ) -> String {
-    let mut converter = ResponsesStreamConverter::new(preserved_response.cloned());
+    let mut converter = ResponsesStreamConverter::new(preserved_response.cloned())
+        .with_custom_tool_names(custom_tool_names.cloned().unwrap_or_default());
     let mut output = String::new();
     for (event_type, data) in parse_sse_frames(payload) {
         if data.trim() == "[DONE]" {
@@ -2292,7 +2313,7 @@ mod tests {
             "data: [DONE]\n\n"
         );
 
-        let converted = convert_sse_payload_to_responses(payload, None);
+        let converted = convert_sse_payload_to_responses(payload, None, None);
         let terminal = parse_sse_frames(&converted)
             .into_iter()
             .find(|(event, _)| event.as_deref() == Some("response.incomplete"))
@@ -2376,7 +2397,7 @@ mod tests {
             .collect::<String>();
         payload.push_str("data: [DONE]\n\n");
 
-        let converted = convert_sse_payload_to_responses(&payload, Some(&preserved));
+        let converted = convert_sse_payload_to_responses(&payload, Some(&preserved), None);
         let events = parse_sse_frames(&converted)
             .into_iter()
             .filter_map(|(_, data)| serde_json::from_str::<serde_json::Value>(&data).ok())
@@ -2443,7 +2464,7 @@ mod tests {
                 "model": "muse",
                 "output": output
             });
-            let converted = convert_sse_payload_to_responses(payload, Some(&preserved));
+            let converted = convert_sse_payload_to_responses(payload, Some(&preserved), None);
             let events = parse_sse_frames(&converted)
                 .into_iter()
                 .filter_map(|(_, data)| serde_json::from_str::<serde_json::Value>(&data).ok())
@@ -2484,7 +2505,7 @@ mod tests {
             "data: [DONE]\n\n"
         );
 
-        let converted = convert_sse_payload_to_responses(payload, Some(&preserved));
+        let converted = convert_sse_payload_to_responses(payload, Some(&preserved), None);
         let events = parse_sse_frames(&converted)
             .into_iter()
             .filter_map(|(_, data)| serde_json::from_str::<serde_json::Value>(&data).ok())
@@ -2520,7 +2541,7 @@ mod tests {
                 status
             );
 
-            let converted = convert_sse_payload_to_responses(&payload, None);
+            let converted = convert_sse_payload_to_responses(&payload, None, None);
             let frames = parse_sse_frames(&converted);
             let created: serde_json::Value = serde_json::from_str(&frames[0].1).unwrap();
             let terminal = frames

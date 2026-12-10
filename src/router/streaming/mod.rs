@@ -15,6 +15,8 @@ pub use anthropic::stream_anthropic_response_with_tracking;
 pub use openai_translated::stream_response_translated;
 
 #[cfg(test)]
+mod reasoning_tests;
+#[cfg(test)]
 mod tests;
 
 async fn send_stream_timeout_error(

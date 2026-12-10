@@ -511,9 +511,12 @@ async fn run_server(
         admission_tracker: Arc::new(ccr_rust::admission::AdmissionTracker::new()),
         retry_budget: Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
         sticky_sessions: Arc::new(ccr_rust::stickiness::StickySessionTracker::new(sticky_ttl)),
+        thought_signatures: Arc::new(ccr_rust::router::ThoughtSignatureCache::new()),
+        quota_tracker: Arc::new(ccr_rust::quota::QuotaTracker::new()),
         shutdown_timeout,
         debug_capture,
     };
+    ccr_rust::quota::spawn_quota_pollers(&state.config, state.quota_tracker.clone());
 
     let addr = SocketAddr::from((host.parse::<std::net::IpAddr>()?, port));
     if auth_port == Some(port) {
@@ -1066,6 +1069,8 @@ mod client_listener_tests {
             admission_tracker: Arc::new(ccr_rust::admission::AdmissionTracker::new()),
             retry_budget: Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
             sticky_sessions: Arc::new(ccr_rust::stickiness::StickySessionTracker::new(sticky_ttl)),
+            thought_signatures: Arc::new(ccr_rust::router::ThoughtSignatureCache::new()),
+            quota_tracker: Arc::new(ccr_rust::quota::QuotaTracker::new()),
             shutdown_timeout: 30,
             debug_capture: None,
         };
