@@ -9,7 +9,7 @@ pub(super) const GEMINI_THOUGHT_SIG_BYPASS: &str = "skip_thought_signature_valid
 const CUSTOM_TOOL_DEFAULT_DESCRIPTION: &str =
     "Invoke this custom tool by passing the raw tool text in the 'input' field.";
 
-pub(super) fn is_gemini_openai_endpoint(provider: &Provider) -> bool {
+pub(in crate::router) fn is_gemini_openai_endpoint(provider: &Provider) -> bool {
     provider
         .api_base_url
         .to_ascii_lowercase()

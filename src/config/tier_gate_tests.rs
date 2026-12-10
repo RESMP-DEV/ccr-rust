@@ -355,3 +355,114 @@ fn workload_gate_fields_resolve_across_window_overrides_and_validate_bounds() {
         "{override_max_lt_base_min}"
     );
 }
+
+#[test]
+fn reasoning_policy_serde_overrides_and_validation_rules() {
+    let cfg = load_config_from_router(router_with_gate(serde_json::json!({
+        "quotaSource": "minimax_plan",
+        "reasoningPolicy": {
+            "defaultEffort": "medium",
+            "maxEffort": "xhigh",
+            "toolContinuationMaxEffort": "low",
+            "largePromptTokens": 40_000,
+            "largePromptMaxEffort": "low",
+            "quotaLowIntervalPct": 25.0,
+            "quotaLowMaxEffort": "minimal",
+            "retryStepDown": 1,
+            "hedgeMaxEffort": "low",
+            "highConcurrencyThreshold": 8,
+            "highConcurrencyMaxEffort": "medium",
+            "maxThinkingBudgetTokens": 4096
+        },
+        "windowOverrides": [
+            {
+                "startHourUtc": 15,
+                "endHourUtc": 1,
+                "reasoningPolicy": {
+                    "defaultEffort": "high",
+                    "maxEffort": "max",
+                    "bypassOnStrict": false,
+                    "maxThinkingBudgetTokens": 1024
+                }
+            }
+        ]
+    })))
+    .expect("valid reasoningPolicy config must load");
+
+    let gate = &cfg.router().tier_gates["minimax,MiniMax-M4"];
+    let peak = gate.effective_at_utc_hour(10);
+    let peak_rp = peak.reasoning_policy.expect("base reasoningPolicy");
+    assert_eq!(peak_rp.default_effort, Some(ReasoningEffort::Medium));
+    assert_eq!(peak_rp.max_effort, Some(ReasoningEffort::Max));
+    assert!(peak_rp.bypass_on_strict);
+
+    let offpeak = gate.effective_at_utc_hour(20);
+    let offpeak_rp = offpeak.reasoning_policy.expect("override reasoningPolicy");
+    assert_eq!(offpeak_rp.default_effort, Some(ReasoningEffort::High));
+    assert_eq!(offpeak_rp.max_effort, Some(ReasoningEffort::Max));
+    assert!(!offpeak_rp.bypass_on_strict);
+    assert_eq!(offpeak_rp.max_thinking_budget_tokens, Some(1024));
+
+    for bad_policy in [
+        serde_json::json!({
+            "reasoningPolicy": {"defaultEffort": "high", "maxEffort": "low"}
+        }),
+        serde_json::json!({
+            "reasoningPolicy": {"largePromptTokens": 10_000}
+        }),
+        serde_json::json!({
+            "reasoningPolicy": {"largePromptMaxEffort": "low"}
+        }),
+        serde_json::json!({
+            "reasoningPolicy": {"largePromptTokens": 0, "largePromptMaxEffort": "low"}
+        }),
+        serde_json::json!({
+            "quotaSource": "minimax_plan",
+            "reasoningPolicy": {"quotaLowIntervalPct": 20.0}
+        }),
+        serde_json::json!({
+            "quotaSource": "minimax_plan",
+            "reasoningPolicy": {"quotaLowMaxEffort": "low"}
+        }),
+        serde_json::json!({
+            "quotaSource": "minimax_plan",
+            "reasoningPolicy": {"quotaLowIntervalPct": 0.0, "quotaLowMaxEffort": "low"}
+        }),
+        serde_json::json!({
+            "quotaSource": "minimax_plan",
+            "reasoningPolicy": {"quotaLowIntervalPct": 100.5, "quotaLowMaxEffort": "low"}
+        }),
+        serde_json::json!({
+            "reasoningPolicy": {"quotaLowIntervalPct": 25.0, "quotaLowMaxEffort": "low"}
+        }),
+        serde_json::json!({
+            "reasoningPolicy": {"highConcurrencyThreshold": 4}
+        }),
+        serde_json::json!({
+            "reasoningPolicy": {"highConcurrencyMaxEffort": "low"}
+        }),
+        serde_json::json!({
+            "reasoningPolicy": {"highConcurrencyThreshold": 0, "highConcurrencyMaxEffort": "low"}
+        }),
+        serde_json::json!({
+            "reasoningPolicy": {"retryStepDown": 6}
+        }),
+        serde_json::json!({
+            "reasoningPolicy": {"maxThinkingBudgetTokens": 1023}
+        }),
+        serde_json::json!({
+            "windowOverrides": [
+                {
+                    "startHourUtc": 2,
+                    "endHourUtc": 6,
+                    "reasoningPolicy": {"quotaLowIntervalPct": 15.0, "quotaLowMaxEffort": "low"}
+                }
+            ]
+        }),
+    ] {
+        assert!(
+            load_config_from_router(router_with_gate(bad_policy.clone())).is_err(),
+            "invalid reasoningPolicy must be rejected: {bad_policy}"
+        );
+    }
+}

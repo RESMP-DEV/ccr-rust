@@ -12,8 +12,8 @@ use anyhow::Result;
 use super::model_map;
 use super::plugins::{PluginOnError, PluginStages, PluginsConfig};
 use super::types::{
-    EffectiveTierGate, ModelAliasTarget, Provider, ProviderProtocol, QuotaSourceKind, RouterConfig,
-    TierRetryConfig,
+    EffectiveTierGate, ModelAliasTarget, Provider, ProviderProtocol, QuotaSourceKind,
+    ReasoningPolicyConfig, RouterConfig, TierRetryConfig,
 };
 use super::ConfigFile;
 
@@ -330,8 +330,17 @@ fn validate_quota_and_tier_gates_with_override(
             exclude_tool_continuations: gate.exclude_tool_continuations,
             require_thinking: gate.require_thinking,
             exclude_images: gate.exclude_images,
+            reasoning_policy: gate.reasoning_policy.as_ref(),
         };
         validate_effective_tier_gate(tier_key, "base config", &base_eff)?;
+        if let Some(policy) = gate.reasoning_policy.as_ref() {
+            validate_reasoning_policy(
+                tier_key,
+                "base config",
+                policy,
+                gate.quota_source.is_some(),
+            )?;
+        }
 
         for (idx, ov) in gate.window_overrides.iter().enumerate() {
             let scope = format!("windowOverrides[{idx}]");
@@ -406,6 +415,9 @@ fn validate_quota_and_tier_gates_with_override(
                     ),
                 ],
             )?;
+            if let Some(policy) = ov.reasoning_policy.as_ref() {
+                validate_reasoning_policy(tier_key, &scope, policy, gate.quota_source.is_some())?;
+            }
         }
 
         for hour in 0_u8..24 {
@@ -508,6 +520,68 @@ fn validate_effective_tier_gate(
                 "Router.tierGates '{tier_key}' ({scope}) minIntervalRemainingPctAtReset ({at_reset}) must be <= minIntervalRemainingPct ({base_min})"
             );
         }
+    }
+    Ok(())
+}
+
+fn validate_reasoning_policy(
+    tier_key: &str,
+    scope: &str,
+    policy: &ReasoningPolicyConfig,
+    has_quota_source: bool,
+) -> Result<()> {
+    if let (Some(default_effort), Some(max_effort)) = (policy.default_effort, policy.max_effort) {
+        anyhow::ensure!(
+            default_effort <= max_effort,
+            "Router.tierGates '{tier_key}' ({scope}) reasoningPolicy.defaultEffort ({}) must be <= maxEffort ({})",
+            default_effort.as_canonical_str(),
+            max_effort.as_canonical_str()
+        );
+    }
+    anyhow::ensure!(
+        policy.large_prompt_tokens.is_some() == policy.large_prompt_max_effort.is_some(),
+        "Router.tierGates '{tier_key}' ({scope}) reasoningPolicy.largePromptTokens and largePromptMaxEffort must be set together"
+    );
+    if let Some(tokens) = policy.large_prompt_tokens {
+        anyhow::ensure!(
+            tokens > 0,
+            "Router.tierGates '{tier_key}' ({scope}) reasoningPolicy.largePromptTokens must be > 0"
+        );
+    }
+    anyhow::ensure!(
+        policy.quota_low_interval_pct.is_some() == policy.quota_low_max_effort.is_some(),
+        "Router.tierGates '{tier_key}' ({scope}) reasoningPolicy.quotaLowIntervalPct and quotaLowMaxEffort must be set together"
+    );
+    if let Some(pct) = policy.quota_low_interval_pct {
+        anyhow::ensure!(
+            has_quota_source,
+            "Router.tierGates '{tier_key}' ({scope}) reasoningPolicy.quotaLowIntervalPct requires quotaSource"
+        );
+        anyhow::ensure!(
+            pct.is_finite() && pct > 0.0 && pct <= 100.0,
+            "Router.tierGates '{tier_key}' ({scope}) reasoningPolicy.quotaLowIntervalPct must be finite and within (0.0..=100.0], got {pct}"
+        );
+    }
+    anyhow::ensure!(
+        policy.high_concurrency_threshold.is_some() == policy.high_concurrency_max_effort.is_some(),
+        "Router.tierGates '{tier_key}' ({scope}) reasoningPolicy.highConcurrencyThreshold and highConcurrencyMaxEffort must be set together"
+    );
+    if let Some(threshold) = policy.high_concurrency_threshold {
+        anyhow::ensure!(
+            threshold > 0,
+            "Router.tierGates '{tier_key}' ({scope}) reasoningPolicy.highConcurrencyThreshold must be > 0"
+        );
+    }
+    anyhow::ensure!(
+        policy.retry_step_down <= 5,
+        "Router.tierGates '{tier_key}' ({scope}) reasoningPolicy.retryStepDown ({}) must be <= 5",
+        policy.retry_step_down
+    );
+    if let Some(budget) = policy.max_thinking_budget_tokens {
+        anyhow::ensure!(
+            budget >= 1024,
+            "Router.tierGates '{tier_key}' ({scope}) reasoningPolicy.maxThinkingBudgetTokens ({budget}) must be >= 1024"
+        );
     }
     Ok(())
 }

@@ -17,6 +17,7 @@ pub(crate) use dispatch::{
 };
 mod encoders;
 mod precommit;
+mod reasoning;
 
 mod streaming;
 pub use streaming::{
@@ -98,6 +99,8 @@ async fn execute_attempt<'a>(
     local_estimate: u64,
     client_wants_stream: bool,
     request_deadline: Option<tokio::time::Instant>,
+    workload: selection::RequestWorkload,
+    is_strict: bool,
 ) -> Option<SelectedAttempt<'a>> {
     let config = &policy.config;
     let primary_forced_non_streaming = forced_non_streaming(config, tier);
@@ -147,6 +150,10 @@ async fn execute_attempt<'a>(
         telemetry_frontend,
         sticky_key,
         circuit_attempt,
+        workload,
+        attempt_index: attempt,
+        is_hedge: false,
+        is_strict,
     });
     tokio::pin!(primary_future);
     let _primary_retry_permit = (retry_permit, attempt);
@@ -209,6 +216,10 @@ async fn execute_attempt<'a>(
                 telemetry_frontend,
                 sticky_key,
                 circuit_attempt: hedge_circuit_attempt,
+                workload,
+                attempt_index: attempt,
+                is_hedge: true,
+                is_strict,
             });
             tokio::pin!(hedge_future);
             record_hedge_launched();
@@ -852,6 +863,8 @@ async fn handle_messages_scoped(
                     local_estimate,
                     client_wants_stream,
                     request_deadline,
+                    workload,
+                    strict_model,
                 )
                 .await
                 else {

@@ -139,7 +139,14 @@ SOURCE_ROOT = ROOT / "src"
 # validation (config/validate.rs, config/tier_gate_tests.rs), and pre-quota
 # deterministic workload evaluation (router/selection.rs, router/mod.rs).
 # Measured total 59594; zero hotspot ceilings changed.
-TOTAL_CEILING = 59_594
+# Re-pinned 2026-12-10 for Phase 3.5C dynamic reasoning-load modulation:
+# ReasoningEffort / ReasoningPolicyConfig on TierGateConfig and
+# TierGateWindowOverride (config/types.rs), cross-field validation
+# (config/validate.rs, config/tier_gate_tests.rs), dedicated per-attempt
+# modulation module (router/reasoning.rs, router/reasoning_tests.rs), and
+# dispatch/router wiring (router/mod.rs, router/dispatch.rs).
+# Measured total 60682; zero hotspot ceilings changed.
+TOTAL_CEILING = 60_682
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

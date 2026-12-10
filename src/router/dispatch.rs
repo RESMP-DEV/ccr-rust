@@ -162,6 +162,12 @@ pub(super) struct TryRequestArgs<'a> {
     pub(super) debug_capture: Option<Arc<DebugCapture>>,
     /// Render refusal-only Responses results as text for native Anthropic clients.
     pub(super) render_refusal_as_anthropic_text: bool,
+    pub(super) workload: super::selection::RequestWorkload,
+    pub(super) quota_tracker: Arc<crate::quota::QuotaTracker>,
+    pub(super) attempt_index: usize,
+    pub(super) is_hedge: bool,
+    pub(super) active_requests: usize,
+    pub(super) is_strict: bool,
 }
 
 /// Resolve the model id that goes on the wire for one provider.
@@ -284,6 +290,10 @@ pub(super) struct AttemptDispatchParams<'a, 'b> {
     pub(super) telemetry_frontend: crate::frontend::FrontendType,
     pub(super) sticky_key: Option<&'b str>,
     pub(super) circuit_attempt: CircuitAttempt,
+    pub(super) workload: super::selection::RequestWorkload,
+    pub(super) attempt_index: usize,
+    pub(super) is_hedge: bool,
+    pub(super) is_strict: bool,
 }
 
 pub(super) async fn dispatch_attempt<'a, 'b>(
@@ -320,6 +330,12 @@ pub(super) async fn dispatch_attempt<'a, 'b>(
             debug_capture: params.state.debug_capture.clone(),
             render_refusal_as_anthropic_text: params.frontend
                 == crate::frontend::FrontendType::ClaudeCode,
+            workload: params.workload,
+            quota_tracker: params.state.quota_tracker.clone(),
+            attempt_index: params.attempt_index,
+            is_hedge: params.is_hedge,
+            active_requests: params.state.retry_budget.active_requests(),
+            is_strict: params.is_strict,
         },
         hook,
     )
@@ -390,6 +406,12 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
         admission_permit,
         debug_capture,
         render_refusal_as_anthropic_text,
+        workload,
+        quota_tracker,
+        attempt_index,
+        is_hedge,
+        active_requests,
+        is_strict,
     } = args;
     let provider = config.resolve_provider(tier).ok_or_else(|| {
         TryRequestError::Other(anyhow::anyhow!("Provider not found for tier: {}", tier))
@@ -407,7 +429,7 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
     // canonical name is only what goes on the wire.
     let chain = build_transformer_chain(registry, provider, requested_model_name);
 
-    let encoded = super::encoders::encode_for_provider(
+    let mut encoded = super::encoders::encode_for_provider(
         provider,
         request,
         passthrough,
@@ -418,6 +440,19 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
         &thought_signatures,
     )
     .await?;
+
+    super::reasoning::modulate_attempt_request(
+        config,
+        provider,
+        tier,
+        &mut encoded.body,
+        workload,
+        &quota_tracker,
+        attempt_index,
+        is_hedge,
+        active_requests,
+        is_strict,
+    );
 
     let protocol_args = TryRequestProtocolArgs {
         encoded,
@@ -474,7 +509,7 @@ pub(super) struct TryRequestProtocolArgs<'a> {
 pub(crate) const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 
 mod provider_overrides;
-pub(super) use provider_overrides::apply_provider_request_overrides;
+pub(super) use provider_overrides::{apply_provider_request_overrides, is_gemini_openai_endpoint};
 
 pub(crate) fn provider_endpoint_url(provider: &crate::config::Provider, endpoint: &str) -> String {
     let base = provider.api_base_url.trim_end_matches('/');
