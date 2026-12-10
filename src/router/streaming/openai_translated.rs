@@ -93,6 +93,11 @@ pub async fn stream_response_translated(
     let _model_name = model_name.to_string();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(buffer_size);
     let active_stream_guard = ActiveStreamGuard::from_current_scope();
+    let mut completion = crate::sse::take_stream_completion(
+        verify_ctx
+            .as_mut()
+            .and_then(|ctx| ctx.circuit_attempt.take()),
+    );
 
     tokio::spawn(async move {
         let _active_stream_guard = active_stream_guard;
@@ -123,7 +128,6 @@ pub async fn stream_response_translated(
         let mut saw_openai_terminal = false;
         let mut upstream_completed_cleanly = true;
         let mut transport_error = false;
-        let mut client_disconnected = false;
 
         macro_rules! handle_openai_frame {
             ($frame:expr, $forwarded:ident) => {{
@@ -176,7 +180,7 @@ pub async fn stream_response_translated(
                         }
                         if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
                             upstream_completed_cleanly = false;
-                            client_disconnected = true;
+                            completion = None;
                             break;
                         }
                         $forwarded = true;
@@ -218,7 +222,7 @@ pub async fn stream_response_translated(
                     let sse_data = frame.to_sse_string();
                     if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
                         upstream_completed_cleanly = false;
-                        client_disconnected = true;
+                        completion = None;
                         break;
                     }
                     $forwarded = true;
@@ -254,6 +258,9 @@ pub async fn stream_response_translated(
                         }
                         Err(e) => {
                             upstream_completed_cleanly = false;
+                            if let Some(c) = completion.take() {
+                                c.finish(false);
+                            }
                             // Recover the pending final frame before the
                             // transport error reaches the client, so a
                             // newline-terminated tail is not dropped.
@@ -279,7 +286,7 @@ pub async fn stream_response_translated(
                 _ = tx.closed() => {
                     tracing::debug!("Client disconnected, aborting upstream");
                     upstream_completed_cleanly = false;
-                    client_disconnected = true;
+                    completion = None;
                     break;
                 }
             }
@@ -300,26 +307,19 @@ pub async fn stream_response_translated(
 
         upstream_completed_cleanly &= saw_openai_terminal;
 
-        // Send final stop events
-        let mut usage = if input_tokens > 0 || output_tokens > 0 {
-            Some(AnthropicUsage {
-                input_tokens,
-                output_tokens,
-                cache_read_input_tokens,
-                cache_creation_input_tokens: None,
-                reasoning_tokens,
-            })
+        // Send final stop events (estimate output from content if no usage reported)
+        let resolved_output_tokens = if input_tokens > 0 || output_tokens > 0 {
+            output_tokens
         } else {
-            // Estimate from accumulated content if no usage reported
-            let estimated_output = (accumulated_content.len() + accumulated_reasoning.len()) / 4;
-            Some(AnthropicUsage {
-                input_tokens,
-                output_tokens: estimated_output as u64,
-                cache_read_input_tokens,
-                cache_creation_input_tokens: None,
-                reasoning_tokens,
-            })
+            ((accumulated_content.len() + accumulated_reasoning.len()) / 4) as u64
         };
+        let mut usage = Some(AnthropicUsage {
+            input_tokens,
+            output_tokens: resolved_output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens: None,
+            reasoning_tokens,
+        });
 
         if !chain.is_empty() {
             let mut content_blocks = Vec::new();
@@ -371,8 +371,8 @@ pub async fn stream_response_translated(
         }
 
         if ended_with_timeout {
-            if let Some(a) = verify_ctx.as_mut().and_then(|c| c.circuit_attempt.take()) {
-                a.settle_stream(false, true, false);
+            if let Some(c) = completion.take() {
+                c.finish_timeout();
             }
             // An idle timeout is not a clean completion: close the open
             // content blocks and report truncated tool arguments, but do not
@@ -442,25 +442,23 @@ pub async fn stream_response_translated(
                 }
             }
 
-            if let Some(a) = ctx.circuit_attempt.take() {
-                if !has_invalid_arguments || !upstream_completed_cleanly {
-                    a.settle_stream(upstream_completed_cleanly, false, client_disconnected);
-                }
-            }
             if upstream_completed_cleanly && !has_invalid_arguments {
                 if let Some(permit) = ctx.admission_permit.as_ref() {
                     permit.record_success();
                 }
                 if let Some(ref tracker) = ctx.ratelimit_tracker {
-                    let (rem, reset) = ctx.rate_limit_info.unwrap_or((None, None));
+                    let (remaining, reset_at) = ctx.rate_limit_info.unwrap_or((None, None));
                     tracker.record_success_if_current(
                         &ctx.ratelimit_key,
                         ctx.ratelimit_generation,
-                        rem,
-                        reset,
+                        remaining,
+                        reset_at,
                     );
                 }
             }
+        }
+        if let Some(c) = completion.take() {
+            c.finish_outcome(upstream_completed_cleanly, has_invalid_arguments);
         }
     });
 

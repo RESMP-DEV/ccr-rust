@@ -86,6 +86,7 @@ SOURCE_ROOT = ROOT / "src"
 # circuit-breaker wiring (dispatch/unit_tests.rs and image_transport_tests.rs
 # extracted to keep hotspot ceilings intact), and /v1/responses tx.closed()
 # early-disconnect cancellation (router/responses_api.rs).
+# Measured total 53382; no hotspot ceilings changed.
 # Re-pinned 2026-12-10 for PR #98 review hardening: generation/probe-scoped
 # CircuitAttempt leases, bounded route eviction, checked cooldown deadlines,
 # streaming deferred breaker settlement, live hedge admission, dynamic fail-open
@@ -99,6 +100,11 @@ SOURCE_ROOT = ROOT / "src"
 # arrival sync in supervisor cancellation tests, and cfg!(feature = "gp")
 # alignment in config/policy.rs. Measured total 54932; no hotspot ceilings
 # changed.
+# Re-pinned 2026-12-10 for Phase 2 hardening integration & PR #99 Kilo review
+# fixes reconciled with merged Phase 3A (main 16cb311): semantic pre-commit
+# gate + embedded HTTP 200 classification (router/precommit.rs), deferred
+# stream-completion settlement (sse/completion.rs), and versioned HTTP/1.1+2
+# 429 status matching. Measured total 56716; no hotspot ceilings changed.
 # Re-pinned 2026-12-10 for Phase 3B AppState ArcSwap<RuntimePolicy> snapshot
 # wiring: AppState::from_config + builders (router/types.rs), fail-closed
 # require_client_auth (client_auth.rs), single-snapshot router handlers
@@ -110,13 +116,15 @@ SOURCE_ROOT = ROOT / "src"
 # so router/mod.rs drops to 1435, below its 1927 hotspot ceiling), added
 # boot-time AUTH_PORT/CLIENT_API_KEY guard (main.rs, config/mod.rs test), and
 # preserved the aggregate external-plugin log line in build_transformer_registry
-# (config/policy.rs). Measured total 55174; zero hotspot ceiling breaches.
+# (config/policy.rs). Merged with main (1a42974, Phase 2 PR #99); measured
+# total 56961; zero hotspot ceiling breaches.
 # Re-pinned 2026-12-10 for Phase 3C reload triggers & PR #102 Kilo review fixes
-# merged with PR #101: cancellation-safe ReloadCoordinator::reload via detached
-# ReloadInner task, 500 io_error mapping, loopback-only local_reload_coordinator
-# gating, and bounded SIGHUP/shutdown drain. Measured total 55932; zero hotspot
-# ceilings changed.
-TOTAL_CEILING = 55_932
+# merged with main (4bf9a26, Phase 2 + Phase 3B): cancellation-safe
+# ReloadCoordinator::reload via detached ReloadInner task, 500 io_error mapping,
+# loopback-only local_reload_coordinator gating, and bounded SIGHUP/shutdown
+# drain, plus tracing-core multi-dispatch test stability fix. Measured total
+# 57730; zero hotspot ceilings changed.
+TOTAL_CEILING = 57_730
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

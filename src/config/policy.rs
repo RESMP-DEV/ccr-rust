@@ -665,12 +665,23 @@ mod tests {
         let config = Config::from_file(path.to_str().unwrap()).unwrap();
 
         let writer = BufWriter::default();
+        // Register two active scoped subscribers so tracing-core leaves its
+        // `has_just_one` fast path (`LOCKED_DISPATCHERS.len() > 1`); otherwise a
+        // concurrent test thread with `NoSubscriber` registering this callsite
+        // first can cache `Interest::never()` globally.
+        let _multi_dispatch_guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(std::io::sink)
+                .finish(),
+        );
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_max_level(tracing::Level::INFO)
             .with_writer(writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             let _policy = RuntimePolicy::from_config(config).unwrap();
         });
 

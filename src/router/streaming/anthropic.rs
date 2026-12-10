@@ -31,6 +31,7 @@ pub async fn stream_anthropic_response_with_tracking(
     let pricing = verify_ctx.pricing;
     let served_model = verify_ctx.served_model.clone();
     let active_stream_guard = ActiveStreamGuard::from_current_scope();
+    let mut completion = crate::sse::take_stream_completion(verify_ctx.circuit_attempt.take());
 
     tokio::spawn(async move {
         let _active_stream_guard = active_stream_guard;
@@ -51,7 +52,6 @@ pub async fn stream_anthropic_response_with_tracking(
         let mut ended_with_timeout = false;
         let mut saw_message_stop = false;
         let mut upstream_completed_cleanly = true;
-        let mut client_disconnected = false;
 
         macro_rules! handle_anthropic_frame {
             ($frame:expr, $forwarded:ident) => {{
@@ -120,26 +120,18 @@ pub async fn stream_anthropic_response_with_tracking(
                     }
 
                     // Also track content length for estimation fallback
-                    if let Some(delta) = event.get("delta") {
-                        if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
-                            if first_token_time.is_none() && !text.is_empty() {
-                                first_token_time = Some(std::time::Instant::now());
-                            }
+                    for field in ["delta", "content_block"] {
+                        if let Some(text) = event
+                            .get(field)
+                            .and_then(|v| v.get("text"))
+                            .and_then(|v| v.as_str())
+                        {
                             if !text.is_empty() {
-                                last_token_time = Some(std::time::Instant::now());
+                                let now = std::time::Instant::now();
+                                first_token_time.get_or_insert(now);
+                                last_token_time = Some(now);
+                                accumulated_content_len += text.len();
                             }
-                            accumulated_content_len += text.len();
-                        }
-                    }
-                    if let Some(content_block) = event.get("content_block") {
-                        if let Some(text) = content_block.get("text").and_then(|v| v.as_str()) {
-                            if first_token_time.is_none() && !text.is_empty() {
-                                first_token_time = Some(std::time::Instant::now());
-                            }
-                            if !text.is_empty() {
-                                last_token_time = Some(std::time::Instant::now());
-                            }
-                            accumulated_content_len += text.len();
                         }
                     }
                 }
@@ -176,7 +168,7 @@ pub async fn stream_anthropic_response_with_tracking(
                 }
                 if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
                     upstream_completed_cleanly = false;
-                    client_disconnected = true;
+                    completion = None;
                     break;
                 }
                 $forwarded = true;
@@ -211,6 +203,9 @@ pub async fn stream_anthropic_response_with_tracking(
                         }
                         Err(e) => {
                             upstream_completed_cleanly = false;
+                            if let Some(c) = completion.take() {
+                                c.finish(false);
+                            }
                             // Recover the pending final frame before the
                             // transport error reaches the client, so a
                             // newline-terminated tail is not dropped.
@@ -227,7 +222,7 @@ pub async fn stream_anthropic_response_with_tracking(
                 _ = tx.closed() => {
                     tracing::debug!("Client disconnected, aborting Anthropic upstream");
                     upstream_completed_cleanly = false;
-                    client_disconnected = true;
+                    completion = None;
                     break;
                 }
             }
@@ -243,8 +238,8 @@ pub async fn stream_anthropic_response_with_tracking(
         }
 
         if ended_with_timeout {
-            if let Some(a) = verify_ctx.circuit_attempt.take() {
-                a.settle_stream(false, true, false);
+            if let Some(c) = completion.take() {
+                c.finish_timeout();
             }
             send_stream_timeout_error(&tx, &tier_name, idle_timeout).await;
             return;
@@ -326,9 +321,6 @@ pub async fn stream_anthropic_response_with_tracking(
             }
         }
 
-        if let Some(a) = verify_ctx.circuit_attempt.take() {
-            a.settle_stream(upstream_completed_cleanly, false, client_disconnected);
-        }
         // Update rate limit state; a mid-stream upstream error or client
         // disconnect is not a success signal for the route.
         if upstream_completed_cleanly {
@@ -344,6 +336,9 @@ pub async fn stream_anthropic_response_with_tracking(
                     reset_at,
                 );
             }
+        }
+        if let Some(c) = completion.take() {
+            c.finish(upstream_completed_cleanly);
         }
     });
 
