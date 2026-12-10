@@ -43,7 +43,7 @@ const MAX_LIST_FILES: usize = 100;
 const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Configuration for debug capture.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DebugCaptureConfig {
     /// Enable debug capture globally.
     #[serde(default)]

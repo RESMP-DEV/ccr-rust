@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 pub(crate) mod model_map;
+pub mod policy;
+pub use policy::RuntimePolicy;
 mod types;
 pub use types::*;
 
@@ -334,8 +336,24 @@ impl Config {
 
 impl Config {
     pub fn from_file(path: &str) -> Result<Self> {
-        let raw_content =
-            fs::read_to_string(path).context(format!("Failed to read config file: {}", path))?;
+        Self::from_file_with_client(std::path::Path::new(path), None)
+    }
+
+    /// Load and validate a configuration file while reusing an existing
+    /// `reqwest::Client` connection pool (used by hot-reload).
+    pub fn from_file_reusing_client(
+        path: &std::path::Path,
+        http_client: reqwest::Client,
+    ) -> Result<Self> {
+        Self::from_file_with_client(path, Some(http_client))
+    }
+
+    fn from_file_with_client(
+        path: &std::path::Path,
+        existing_client: Option<reqwest::Client>,
+    ) -> Result<Self> {
+        let raw_content = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
         // Parse the JSON first, then expand ${VAR} references per string value.
         // Expanding into the raw text before parsing breaks the document
         // whenever a substituted value contains JSON-hostile characters such
@@ -375,19 +393,25 @@ impl Config {
         validate_direct_routing_conflicts(&file.router)?;
         file.plugins.validate()?;
 
-        // Build a single shared reqwest::Client with a properly-sized connection pool.
-        let mut client_builder = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(file.api_timeout_ms))
-            .pool_max_idle_per_host(file.pool_max_idle_per_host)
-            .tcp_keepalive(std::time::Duration::from_secs(30))
-            .tcp_nodelay(true);
+        let http_client = match existing_client {
+            Some(client) => client,
+            None => {
+                // Build a single shared reqwest::Client with a properly-sized connection pool.
+                let mut client_builder = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_millis(file.api_timeout_ms))
+                    .pool_max_idle_per_host(file.pool_max_idle_per_host)
+                    .tcp_keepalive(std::time::Duration::from_secs(30))
+                    .tcp_nodelay(true);
 
-        if file.pool_idle_timeout_ms > 0 {
-            client_builder = client_builder
-                .pool_idle_timeout(std::time::Duration::from_millis(file.pool_idle_timeout_ms));
-        }
+                if file.pool_idle_timeout_ms > 0 {
+                    client_builder = client_builder.pool_idle_timeout(
+                        std::time::Duration::from_millis(file.pool_idle_timeout_ms),
+                    );
+                }
 
-        let http_client = client_builder.build()?;
+                client_builder.build()?
+            }
+        };
         let presets = file.presets.clone();
         let effective_max_request_body_bytes =
             compute_max_request_body_bytes(file.max_request_body_bytes);

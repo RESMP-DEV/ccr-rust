@@ -92,19 +92,20 @@ SOURCE_ROOT = ROOT / "src"
 # streaming deferred breaker settlement, live hedge admission, dynamic fail-open
 # fallback, finite uncapped EWMA ceiling, and client-facing SSE guard transfer.
 # Measured total 54026; no hotspot ceilings changed.
-# Re-pinned 2026-12-10 for Phase 2 hardening integration: semantic pre-commit
-# gate and embedded HTTP 200 error classification (router/precommit.rs +
-# precommit/tests.rs), deferred stream-completion settlement unified with
-# CircuitAttempt (sse/completion.rs + router/{mod,dispatch}.rs +
-# streaming/{anthropic,openai_translated}.rs + routing.rs consecutive_failures).
-# Measured total 55453; no hotspot ceilings changed.
-# Re-pinned 2026-12-10 for Phase 2 PR #99 Kilo review hardening:
-# preamble-only EOF rejection, malformed/truncated pre-commit SSE failure,
-# semantic content_block_start + unknown-event gating, status-shaped 429 +
-# context-window-first ordering + auth rejection codes, multi-line SSE data:
-# join, and unit tests in router/precommit.rs. Measured total 55798; no hotspot
-# ceilings changed.
-TOTAL_CEILING = 55_798
+# Re-pinned 2026-12-10 for Phase 3A foundation: src/config/policy.rs,
+# Config::from_file_reusing_client, QuotaPollerSupervisor, and
+# QuotaTracker::retain_sources. Measured total 54865; no hotspot ceilings changed.
+# Re-pinned 2026-12-10 for PR #100 review fixes: O_NONBLOCK handle-based
+# regular-file check and Unix FIFO regression test in quota.rs, in-flight HTTP
+# arrival sync in supervisor cancellation tests, and cfg!(feature = "gp")
+# alignment in config/policy.rs. Measured total 54932; no hotspot ceilings
+# changed.
+# Re-pinned 2026-12-10 for Phase 2 hardening integration & PR #99 Kilo review
+# fixes reconciled with merged Phase 3A (main 16cb311): semantic pre-commit
+# gate + embedded HTTP 200 classification (router/precommit.rs), deferred
+# stream-completion settlement (sse/completion.rs), and versioned HTTP/1.1+2
+# 429 status matching. Measured total 56716; no hotspot ceilings changed.
+TOTAL_CEILING = 56_716
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
