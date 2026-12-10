@@ -16,6 +16,7 @@ pub(crate) use dispatch::{
     build_anthropic_headers, build_openai_headers, canonical_model_name, provider_endpoint_url,
 };
 mod encoders;
+mod precommit;
 
 mod streaming;
 pub use streaming::{
