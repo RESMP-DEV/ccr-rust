@@ -22,7 +22,7 @@ use tracing::warn;
 pub async fn stream_anthropic_response_with_tracking(
     byte_stream: BoxByteStream,
     buffer_size: usize,
-    verify_ctx: StreamVerifyCtx,
+    mut verify_ctx: StreamVerifyCtx,
     chain: TransformerChain,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(buffer_size);
@@ -30,9 +30,10 @@ pub async fn stream_anthropic_response_with_tracking(
     let local_estimate = verify_ctx.local_estimate;
     let pricing = verify_ctx.pricing;
     let served_model = verify_ctx.served_model.clone();
+    let active_stream_guard = ActiveStreamGuard::from_current_scope();
 
     tokio::spawn(async move {
-        let _active_stream_guard = ActiveStreamGuard::new();
+        let _active_stream_guard = active_stream_guard;
         let mut stream = byte_stream;
         let mut decoder = SseFrameDecoder::new();
         let mut input_tokens: u64 = 0;
@@ -50,6 +51,7 @@ pub async fn stream_anthropic_response_with_tracking(
         let mut ended_with_timeout = false;
         let mut saw_message_stop = false;
         let mut upstream_completed_cleanly = true;
+        let mut client_disconnected = false;
 
         macro_rules! handle_anthropic_frame {
             ($frame:expr, $forwarded:ident) => {{
@@ -174,6 +176,7 @@ pub async fn stream_anthropic_response_with_tracking(
                 }
                 if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
                     upstream_completed_cleanly = false;
+                    client_disconnected = true;
                     break;
                 }
                 $forwarded = true;
@@ -224,6 +227,7 @@ pub async fn stream_anthropic_response_with_tracking(
                 _ = tx.closed() => {
                     tracing::debug!("Client disconnected, aborting Anthropic upstream");
                     upstream_completed_cleanly = false;
+                    client_disconnected = true;
                     break;
                 }
             }
@@ -239,6 +243,9 @@ pub async fn stream_anthropic_response_with_tracking(
         }
 
         if ended_with_timeout {
+            if let Some(a) = verify_ctx.circuit_attempt.take() {
+                a.settle_stream(false, true, false);
+            }
             send_stream_timeout_error(&tx, &tier_name, idle_timeout).await;
             return;
         }
@@ -319,6 +326,9 @@ pub async fn stream_anthropic_response_with_tracking(
             }
         }
 
+        if let Some(a) = verify_ctx.circuit_attempt.take() {
+            a.settle_stream(upstream_completed_cleanly, false, client_disconnected);
+        }
         // Update rate limit state; a mid-stream upstream error or client
         // disconnect is not a success signal for the route.
         if upstream_completed_cleanly {
@@ -326,21 +336,13 @@ pub async fn stream_anthropic_response_with_tracking(
                 permit.record_success();
             }
             if let Some(ref tracker) = verify_ctx.ratelimit_tracker {
-                if let Some((remaining, reset_at)) = &verify_ctx.rate_limit_info {
-                    tracker.record_success_if_current(
-                        &verify_ctx.ratelimit_key,
-                        verify_ctx.ratelimit_generation,
-                        *remaining,
-                        *reset_at,
-                    );
-                } else {
-                    tracker.record_success_if_current(
-                        &verify_ctx.ratelimit_key,
-                        verify_ctx.ratelimit_generation,
-                        None,
-                        None,
-                    );
-                }
+                let (remaining, reset_at) = verify_ctx.rate_limit_info.unwrap_or((None, None));
+                tracker.record_success_if_current(
+                    &verify_ctx.ratelimit_key,
+                    verify_ctx.ratelimit_generation,
+                    remaining,
+                    reset_at,
+                );
             }
         }
     });
@@ -539,10 +541,7 @@ pub(super) fn emit_anthropic_sse_events(
         }
 
         // content_block_stop (common to all block types)
-        let stop = serde_json::json!({
-            "type": "content_block_stop",
-            "index": idx
-        });
+        let stop = serde_json::json!({"type": "content_block_stop", "index": idx});
         events.push(format!("event: content_block_stop\ndata: {}\n\n", stop));
     }
 

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 pub use super::thought_signatures::ThoughtSignatureCache;
 use crate::admission::AdmissionTracker;
+use crate::circuit_breaker::CircuitBreaker;
 use crate::config::Config;
 use crate::debug_capture::DebugCapture;
 #[cfg(feature = "gp")]
@@ -81,6 +82,7 @@ pub struct AppState {
     pub active_streams: Arc<AtomicUsize>,
     pub max_streams: usize,
     pub ratelimit_tracker: Arc<RateLimitTracker>,
+    pub circuit_breaker: Arc<CircuitBreaker>,
     pub admission_tracker: Arc<AdmissionTracker>,
     pub retry_budget: Arc<RetryBudget>,
     pub sticky_sessions: Arc<StickySessionTracker>,
@@ -467,4 +469,110 @@ pub struct AnthropicStreamEvent {
     pub usage: Option<AnthropicUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+}
+
+/// RAII guard that decrements `ccr_active_requests` and `RetryBudget` when dropped,
+/// optionally carrying an [`ActiveStreamGuard`] for JSON-to-SSE fallback streams.
+pub(crate) struct ActiveRequestGuard {
+    _retry_budget: crate::retry_budget::ActiveRequest,
+    _stream_guard: Option<crate::metrics::ActiveStreamGuard>,
+}
+
+impl ActiveRequestGuard {
+    pub(crate) fn new(retry_budget: &Arc<RetryBudget>) -> Self {
+        crate::metrics::increment_active_requests(1);
+        Self {
+            _retry_budget: retry_budget.request_started(),
+            _stream_guard: None,
+        }
+    }
+
+    pub(crate) fn with_stream_guard_if_sse(mut self, response: &axum::response::Response) -> Self {
+        let is_sse = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
+        if is_sse && self._stream_guard.is_none() {
+            self._stream_guard = Some(crate::metrics::ActiveStreamGuard::from_current_scope());
+        }
+        self
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        crate::metrics::increment_active_requests(-1);
+        // `_retry_budget` and `_stream_guard` drop after this method.
+    }
+}
+
+#[derive(Clone)]
+struct PendingRequestGuard(Arc<parking_lot::Mutex<Option<ActiveRequestGuard>>>);
+
+/// Body stream wrapper that holds an [`ActiveRequestGuard`] until the stream
+/// reaches EOF or the response body is dropped on client disconnect.
+struct GuardedBodyStream {
+    inner: std::pin::Pin<Box<axum::body::BodyDataStream>>,
+    guard: Arc<parking_lot::Mutex<Option<ActiveRequestGuard>>>,
+}
+
+impl futures::Stream for GuardedBodyStream {
+    type Item = Result<bytes::Bytes, axum::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let poll = self.inner.as_mut().poll_next(cx);
+        if matches!(poll, std::task::Poll::Ready(None)) {
+            *self.guard.lock() = None;
+        }
+        poll
+    }
+}
+
+/// Remove an inherited [`ActiveRequestGuard`] from an intermediate SSE response
+/// so a downstream format converter can move it onto the client-facing body.
+pub(super) fn take_request_guard(
+    parts: &mut axum::http::response::Parts,
+) -> Option<ActiveRequestGuard> {
+    parts
+        .extensions
+        .remove::<PendingRequestGuard>()
+        .and_then(|pending| pending.0.lock().take())
+}
+
+pub(super) fn reattach_request_guard(
+    response: axum::response::Response,
+    guard: Option<ActiveRequestGuard>,
+) -> axum::response::Response {
+    match guard {
+        Some(guard) => maybe_attach_request_guard(response, guard),
+        None => response,
+    }
+}
+
+/// Attach `guard` to `response` when it is an SSE stream so `ccr_active_requests`
+/// and `RetryBudget` stay elevated for the full streaming lifetime.
+pub(super) fn maybe_attach_request_guard(
+    response: axum::response::Response,
+    guard: ActiveRequestGuard,
+) -> axum::response::Response {
+    let is_sse = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if !is_sse {
+        return response;
+    }
+    let shared = Arc::new(parking_lot::Mutex::new(Some(guard)));
+    let (mut parts, body) = response.into_parts();
+    parts.extensions.insert(PendingRequestGuard(shared.clone()));
+    let guarded = GuardedBodyStream {
+        inner: Box::pin(body.into_data_stream()),
+        guard: shared,
+    };
+    axum::response::Response::from_parts(parts, axum::body::Body::from_stream(guarded))
 }

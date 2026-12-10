@@ -86,15 +86,16 @@ async fn send_translated_terminal_events(
 pub async fn stream_response_translated(
     byte_stream: BoxByteStream,
     buffer_size: usize,
-    verify_ctx: Option<StreamVerifyCtx>,
+    mut verify_ctx: Option<StreamVerifyCtx>,
     model_name: &str,
     chain: TransformerChain,
 ) -> Response {
     let _model_name = model_name.to_string();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(buffer_size);
+    let active_stream_guard = ActiveStreamGuard::from_current_scope();
 
     tokio::spawn(async move {
-        let _active_stream_guard = ActiveStreamGuard::new();
+        let _active_stream_guard = active_stream_guard;
         let mut stream = byte_stream;
         let mut decoder = SseFrameDecoder::new();
         let mut translation_state = StreamTranslationState::new();
@@ -122,6 +123,7 @@ pub async fn stream_response_translated(
         let mut saw_openai_terminal = false;
         let mut upstream_completed_cleanly = true;
         let mut transport_error = false;
+        let mut client_disconnected = false;
 
         macro_rules! handle_openai_frame {
             ($frame:expr, $forwarded:ident) => {{
@@ -174,6 +176,7 @@ pub async fn stream_response_translated(
                         }
                         if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
                             upstream_completed_cleanly = false;
+                            client_disconnected = true;
                             break;
                         }
                         $forwarded = true;
@@ -215,6 +218,7 @@ pub async fn stream_response_translated(
                     let sse_data = frame.to_sse_string();
                     if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
                         upstream_completed_cleanly = false;
+                        client_disconnected = true;
                         break;
                     }
                     $forwarded = true;
@@ -275,6 +279,7 @@ pub async fn stream_response_translated(
                 _ = tx.closed() => {
                     tracing::debug!("Client disconnected, aborting upstream");
                     upstream_completed_cleanly = false;
+                    client_disconnected = true;
                     break;
                 }
             }
@@ -366,6 +371,9 @@ pub async fn stream_response_translated(
         }
 
         if ended_with_timeout {
+            if let Some(a) = verify_ctx.as_mut().and_then(|c| c.circuit_attempt.take()) {
+                a.settle_stream(false, true, false);
+            }
             // An idle timeout is not a clean completion: close the open
             // content blocks and report truncated tool arguments, but do not
             // emit a success-shaped `message_delta`/`message_stop` terminal,
@@ -386,7 +394,7 @@ pub async fn stream_response_translated(
         }
 
         // Record usage and verify token drift if we have context
-        if let Some(ctx) = &verify_ctx {
+        if let Some(ref mut ctx) = verify_ctx {
             if let Some(ref usage) = usage {
                 // usage.input_tokens was normalized against the pre-request
                 // estimate above. Drift verification receives the raw
@@ -434,28 +442,23 @@ pub async fn stream_response_translated(
                 }
             }
 
-            // Clear rate limit backoff and update rate limit state on successful stream completion.
-            // A mid-stream upstream error or client disconnect is not a success signal for the route.
+            if let Some(a) = ctx.circuit_attempt.take() {
+                if !has_invalid_arguments || !upstream_completed_cleanly {
+                    a.settle_stream(upstream_completed_cleanly, false, client_disconnected);
+                }
+            }
             if upstream_completed_cleanly && !has_invalid_arguments {
                 if let Some(permit) = ctx.admission_permit.as_ref() {
                     permit.record_success();
                 }
                 if let Some(ref tracker) = ctx.ratelimit_tracker {
-                    if let Some((remaining, reset_at)) = &ctx.rate_limit_info {
-                        tracker.record_success_if_current(
-                            &ctx.ratelimit_key,
-                            ctx.ratelimit_generation,
-                            *remaining,
-                            *reset_at,
-                        );
-                    } else {
-                        tracker.record_success_if_current(
-                            &ctx.ratelimit_key,
-                            ctx.ratelimit_generation,
-                            None,
-                            None,
-                        );
-                    }
+                    let (rem, reset) = ctx.rate_limit_info.unwrap_or((None, None));
+                    tracker.record_success_if_current(
+                        &ctx.ratelimit_key,
+                        ctx.ratelimit_generation,
+                        rem,
+                        reset,
+                    );
                 }
             }
         }

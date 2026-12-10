@@ -1,6 +1,7 @@
 use futures::StreamExt;
 
 use super::*;
+use crate::sse::StreamVerifyCtx;
 use crate::transformer::TransformerChain;
 
 #[tokio::test]
@@ -64,25 +65,23 @@ async fn translated_live_stream_preserves_usage_token_details() {
 pub(super) fn tracked_context(
     tracker: &std::sync::Arc<crate::ratelimit::RateLimitTracker>,
 ) -> (
-    crate::sse::StreamVerifyCtx,
+    StreamVerifyCtx,
     std::sync::Arc<crate::admission::AdmissionTracker>,
 ) {
     let admission = std::sync::Arc::new(crate::admission::AdmissionTracker::new());
-    let permit = admission
-        .acquire("provider,model", Some(8), 1, None)
-        .expect("admission fixture");
-    let context = crate::sse::StreamVerifyCtx {
+    let context = StreamVerifyCtx {
         tier_name: "provider".to_string(),
         served_model: "model-v1".to_string(),
         ratelimit_key: "provider,model".to_string(),
         ratelimit_generation: tracker.generation("provider,model"),
         local_estimate: 1,
         ratelimit_tracker: Some(tracker.clone()),
-        admission_permit: Some(permit),
+        admission_permit: admission.acquire("provider,model", Some(8), 1, None),
         rate_limit_info: None,
         stream_start: std::time::Instant::now(),
         stream_idle_timeout: std::time::Duration::from_secs(5),
         pricing: None,
+        circuit_attempt: None,
     };
     (context, admission)
 }

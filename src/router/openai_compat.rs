@@ -20,7 +20,6 @@ use tracing::error;
 use crate::frontend::codex::CodexFrontend;
 use crate::frontend::detect_frontend;
 use crate::frontend::Frontend;
-use crate::metrics::ActiveStreamGuard;
 use crate::sse::SseFrameDecoder;
 use crate::transform::anthropic_to_openai::AnthropicToOpenAiResponseTransformer;
 use crate::transformer::Transformer;
@@ -384,6 +383,7 @@ fn remap_anthropic_tool_call_index(
 
 async fn convert_anthropic_stream_response_to_openai(response: Response) -> Response {
     let (mut parts, body) = response.into_parts();
+    let request_guard = super::types::take_request_guard(&mut parts);
 
     if parts.status != StatusCode::OK {
         // For error responses, read the whole body (it's likely small)
@@ -435,7 +435,10 @@ async fn convert_anthropic_stream_response_to_openai(response: Response) -> Resp
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(100);
 
     tokio::spawn(async move {
-        let _active_stream_guard = ActiveStreamGuard::new();
+        // The upstream stream task (`stream_anthropic_response_with_tracking` or
+        // `stream_response_translated`) owns the single `ActiveStreamGuard` so
+        // translated `/v1/chat/completions` and `/v1/responses` streams are not
+        // double-counted.
         let mut stream = body.into_data_stream();
         let mut decoder = SseFrameDecoder::new();
         let transformer = AnthropicToOpenAiResponseTransformer;
@@ -636,7 +639,10 @@ async fn convert_anthropic_stream_response_to_openai(response: Response) -> Resp
         let _ = tx.send(Ok(Bytes::from("data: [DONE]\n\n"))).await;
     });
 
-    Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx)))
+    super::types::reattach_request_guard(
+        Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx))),
+        request_guard,
+    )
 }
 
 /// Handle OpenAI-format chat completion requests.

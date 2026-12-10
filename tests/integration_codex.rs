@@ -91,6 +91,7 @@ fn build_app(config: ccr_rust::config::Config) -> Router {
         active_streams,
         max_streams: 0,
         ratelimit_tracker,
+        circuit_breaker: std::sync::Arc::new(ccr_rust::circuit_breaker::CircuitBreaker::new()),
         admission_tracker: std::sync::Arc::new(ccr_rust::admission::AdmissionTracker::new()),
         retry_budget: std::sync::Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
         sticky_sessions: std::sync::Arc::new(ccr_rust::stickiness::StickySessionTracker::new(
@@ -1247,7 +1248,7 @@ async fn test_codex_backend_error_propagation() {
                 "code": "internal_error"
             }
         })))
-        .expect(4) // Initial + 3 retries
+        .expect(3) // Circuit breaker opens on the 3rd 500, halting the 4th retry
         .mount(&mock_server)
         .await;
 

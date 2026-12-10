@@ -19,7 +19,8 @@ use prometheus::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
 use tiktoken_rs::cl100k_base;
 use tracing::info;
@@ -571,15 +572,28 @@ pub fn increment_active_streams(delta: i64) {
     }
 }
 
+tokio::task_local! {
+    static ACTIVE_STREAM_COUNTER: Arc<AtomicUsize>;
+}
+
+/// Run `fut` with `counter` bound as the task-local active-stream counter.
+pub async fn scope_active_stream_counter<F, T>(counter: Arc<AtomicUsize>, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    ACTIVE_STREAM_COUNTER.scope(counter, fut).await
+}
+
 /// RAII active-stream marker.
 ///
-/// Creating the guard increments the gauge once; dropping it on any early
-/// return, timeout, client disconnect, or task completion decrements exactly
-/// once. Streaming tasks must create it inside the spawned task so the gauge
-/// covers the actual producer lifetime rather than only response construction.
+/// Creating the guard increments `ccr_active_streams` (and the optional
+/// `AppState.active_streams` counter) once; dropping it on any early return,
+/// timeout, client disconnect, or task completion decrements both exactly once.
+/// Streaming tasks must hold it in the spawned producer task so the gauges
+/// cover the actual producer lifetime rather than only response construction.
 #[derive(Debug)]
 pub struct ActiveStreamGuard {
-    _private: (),
+    counter: Option<Arc<AtomicUsize>>,
 }
 
 impl ActiveStreamGuard {
@@ -587,14 +601,37 @@ impl ActiveStreamGuard {
     // construction has an observable metrics side effect.
     #[expect(clippy::new_without_default)]
     pub fn new() -> Self {
+        Self::with_optional_counter(None)
+    }
+
+    /// Create an active-stream guard that keeps `counter` (`AppState.active_streams`)
+    /// in lockstep with `ccr_active_streams`.
+    pub fn with_counter(counter: Arc<AtomicUsize>) -> Self {
+        Self::with_optional_counter(Some(counter))
+    }
+
+    /// Create an active-stream guard with an optional shared stream counter.
+    pub fn with_optional_counter(counter: Option<Arc<AtomicUsize>>) -> Self {
         increment_active_streams(1);
-        Self { _private: () }
+        if let Some(ref counter) = counter {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        Self { counter }
+    }
+
+    /// Create an active-stream guard bound to the current task-local counter, if any.
+    pub fn from_current_scope() -> Self {
+        let counter = ACTIVE_STREAM_COUNTER.try_with(Clone::clone).ok();
+        Self::with_optional_counter(counter)
     }
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
         increment_active_streams(-1);
+        if let Some(ref counter) = self.counter {
+            counter.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1036,7 +1073,8 @@ pub fn verify_token_usage(tier: &str, local_estimate: u64, upstream_input: u64) 
 mod tests {
     use super::{
         estimate_request_tokens, key_matches_persistence_prefix, record_pre_request_tokens,
-        record_usage, AUDIT_LOG, REASONING_TOKENS_TOTAL, SERVED_MODEL_REQUESTS_TOTAL,
+        record_usage, ActiveStreamGuard, Arc, AtomicUsize, Ordering, AUDIT_LOG,
+        REASONING_TOKENS_TOTAL, SERVED_MODEL_REQUESTS_TOTAL,
     };
 
     /// The router can fall back to another tier, so the served model is
@@ -1249,5 +1287,31 @@ mod tests {
             Some(60),
             "total_tokens should be 60"
         );
+    }
+
+    #[test]
+    fn active_stream_guard_tracks_atomic_counter() {
+        let counter = Arc::new(AtomicUsize::new(0));
+
+        {
+            let _guard = ActiveStreamGuard::with_counter(counter.clone());
+            assert_eq!(counter.load(Ordering::Relaxed), 1);
+        }
+
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn active_stream_guard_decrements_counter_on_panic_unwind() {
+        let counter = Arc::new(AtomicUsize::new(0));
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ActiveStreamGuard::with_counter(counter.clone());
+            assert_eq!(counter.load(Ordering::Relaxed), 1);
+            panic!("simulated stream task panic");
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 }

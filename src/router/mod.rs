@@ -70,34 +70,13 @@ use crate::config::ModelAliasTarget;
 use crate::frontend::{detect_frontend, FrontendType};
 use crate::metrics::record_deterministic_rejection;
 use crate::metrics::{
-    estimate_request_tokens, increment_active_requests, record_anthropic_request_tools,
+    estimate_request_tokens, record_anthropic_request_tools,
     record_anthropic_response_tools_from_response, record_failure, record_hedge_launched,
     record_hedge_win, record_hold_wait, record_pre_request_tokens, record_primary_hedge_win,
     record_request_duration_with_frontend, record_request_with_frontend, record_retry_sweep,
     sync_ewma_gauge,
 };
 use crate::routing::AttemptTimer;
-
-/// RAII guard that decrements active_requests when dropped.
-struct ActiveRequestGuard {
-    _retry_budget: crate::retry_budget::ActiveRequest,
-}
-
-impl ActiveRequestGuard {
-    fn new(retry_budget: &std::sync::Arc<crate::retry_budget::RetryBudget>) -> Self {
-        increment_active_requests(1);
-        Self {
-            _retry_budget: retry_budget.request_started(),
-        }
-    }
-}
-
-impl Drop for ActiveRequestGuard {
-    fn drop(&mut self) {
-        increment_active_requests(-1);
-        // `_retry_budget` drops after this method and decrements its own count.
-    }
-}
 
 struct SelectedAttempt<'a> {
     result: Result<Response, TryRequestError>,
@@ -128,6 +107,7 @@ async fn execute_attempt<'a>(
     tier_name: &str,
     hedge_tier: Option<(&str, &str)>,
     retry_permit: Option<crate::retry_budget::RetryPermit>,
+    circuit_attempt: crate::circuit_breaker::CircuitAttempt,
     attempt: usize,
     frontend: FrontendType,
     local_estimate: u64,
@@ -176,6 +156,7 @@ async fn execute_attempt<'a>(
         stream_idle_timeout: retry_config.stream_idle_timeout(),
         attempt_timeout,
         ratelimit_tracker: state.ratelimit_tracker.clone(),
+        circuit_attempt,
         thought_signatures: state.thought_signatures.clone(),
         admission_permit,
         debug_capture: state.debug_capture.clone(),
@@ -214,33 +195,22 @@ async fn execute_attempt<'a>(
             hedge_launched: false,
         }),
         _ = &mut hedge_sleep => {
-            let Some(hedge_retry_permit) = state
+            let hedge_launch = state
                 .retry_budget
                 .acquire_retry(config.router().retry_budget_percent)
-            else {
-                let result = primary_future.await;
-                return Some(SelectedAttempt {
-                    result,
-                    tier: tier.to_string(),
-                    tier_name: tier_name.to_string(),
-                    forced_non_streaming: primary_forced_non_streaming,
-                    timer,
-                    hedge_launched: false,
+                .and_then(|retry_permit| {
+                    let hedge_provider = config.resolve_provider(hedge_tier);
+                    let admission_permit = state.admission_tracker.acquire(
+                        hedge_tier,
+                        hedge_provider.and_then(|p| p.max_inflight),
+                        local_estimate,
+                        hedge_provider.and_then(|p| p.max_inflight_tokens),
+                    )?;
+                    let circuit_attempt = state.circuit_breaker.acquire_attempt(hedge_tier).ok()?;
+                    Some((retry_permit, admission_permit, circuit_attempt))
                 });
-            };
-            let _hedge_retry_permit = hedge_retry_permit;
-            let hedge_provider = config.resolve_provider(hedge_tier);
-            let hedge_provider_limit = hedge_provider.and_then(|provider| provider.max_inflight);
-            let hedge_provider_token_limit =
-                hedge_provider.and_then(|provider| provider.max_inflight_tokens);
-            let Some(hedge_admission_permit) = state
-                .admission_tracker
-                .acquire(
-                    hedge_tier,
-                    hedge_provider_limit,
-                    local_estimate,
-                    hedge_provider_token_limit,
-                )
+            let Some((_hedge_retry_permit, hedge_admission_permit, hedge_circuit_attempt)) =
+                hedge_launch
             else {
                 let result = primary_future.await;
                 return Some(SelectedAttempt {
@@ -271,6 +241,7 @@ async fn execute_attempt<'a>(
                 stream_idle_timeout: hedge_retry_config.stream_idle_timeout(),
                 attempt_timeout,
                 ratelimit_tracker: state.ratelimit_tracker.clone(),
+                circuit_attempt: hedge_circuit_attempt,
                 thought_signatures: state.thought_signatures.clone(),
                 admission_permit: hedge_admission_permit,
                 debug_capture: state.debug_capture.clone(),
@@ -527,7 +498,22 @@ async fn handle_messages_inner(
     passthrough: InboundPassthrough,
     frontend_override: Option<FrontendType>,
 ) -> Response {
-    let _guard = ActiveRequestGuard::new(&state.retry_budget);
+    let active_streams = state.active_streams.clone();
+    crate::metrics::scope_active_stream_counter(
+        active_streams,
+        handle_messages_scoped(state, headers, request, passthrough, frontend_override),
+    )
+    .await
+}
+
+async fn handle_messages_scoped(
+    state: AppState,
+    headers: HeaderMap,
+    request: AnthropicRequest,
+    passthrough: InboundPassthrough,
+    frontend_override: Option<FrontendType>,
+) -> Response {
+    let guard = ActiveRequestGuard::new(&state.retry_budget);
     let start = std::time::Instant::now();
     let config = &state.config;
     let tiers = config.backend_tiers();
@@ -734,13 +720,45 @@ async fn handle_messages_inner(
         }
         let all_admission_deferred =
             !ordered.is_empty() && admission_deferred.len() == ordered.len();
+        let ready_len = admission_ready.len();
         let pass_order: Vec<&(String, String)> = admission_ready
             .into_iter()
             .chain(admission_deferred.iter().copied())
             .collect();
+        let mut circuit_skipped: Vec<(bool, &(String, String))> = Vec::new();
+        let mut pass_cursor = 0usize;
+        let mut in_fail_open_fallback = false;
 
-        // Try each tier with retries.
-        for (pass_index, (tier, tier_name)) in pass_order.iter().enumerate() {
+        // Try each tier with retries, then fail open over skipped cooling routes if needed.
+        loop {
+            let (pass_index, entry, mut initial_circuit) = if !in_fail_open_fallback {
+                if pass_cursor < pass_order.len() {
+                    let idx = pass_cursor;
+                    pass_cursor += 1;
+                    (idx, pass_order[idx], None)
+                } else if !circuit_skipped.is_empty() && !deadline_exhausted {
+                    in_fail_open_fallback = true;
+                    continue;
+                } else {
+                    break;
+                }
+            } else {
+                if request_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    deadline_exhausted = true;
+                    saw_retryable_failure = true;
+                    break;
+                }
+                let Some((entry, attempt)) = state.circuit_breaker.acquire_fallback_attempt(
+                    &mut circuit_skipped,
+                    &rejected_tiers,
+                    &state.ratelimit_tracker,
+                    config,
+                ) else {
+                    break;
+                };
+                (pass_order.len(), entry, Some(attempt))
+            };
+            let (tier, tier_name) = entry;
             if rejected_tiers.contains(tier) {
                 tracing::debug!(tier = %tier_name, "Skipping deterministically rejected tier");
                 continue;
@@ -789,6 +807,22 @@ async fn handle_messages_inner(
                 tracing::debug!(tier = %tier_name, "Skipping rate-limited tier");
                 continue;
             }
+            if initial_circuit.is_none() {
+                match state.circuit_breaker.acquire_attempt(tier.as_str()) {
+                    Ok(attempt) => initial_circuit = Some(attempt),
+                    Err(retry_after) => {
+                        tracing::debug!(
+                            tier = %tier_name,
+                            retry_after_secs = retry_after.as_secs(),
+                            "Skipping circuit-open tier"
+                        );
+                        saw_non_rate_limit_failure = true;
+                        saw_retryable_failure = true;
+                        circuit_skipped.push((pass_index < ready_len, entry));
+                        continue;
+                    }
+                }
+            }
             // Pre-request token audit: estimate input tokens before dispatching
             let local_estimate = record_pre_request_tokens(
                 tier_name,
@@ -799,7 +833,7 @@ async fn handle_messages_inner(
 
             let retry_config = config.get_tier_retry(tier_name);
             let max_retries = retry_config.max_retries;
-            let hedge_tier = if config.router().hedging.enabled {
+            let hedge_tier = if !in_fail_open_fallback && config.router().hedging.enabled {
                 pass_order
                     .get(pass_index + 1)
                     .map(|(next_tier, next_tier_name)| (next_tier.clone(), next_tier_name.clone()))
@@ -809,6 +843,15 @@ async fn handle_messages_inner(
             };
 
             for attempt in 0..=max_retries {
+                let attempt_circuit = match initial_circuit.take() {
+                    Some(c) => c,
+                    None => match state.circuit_breaker.acquire_attempt(tier.as_str()) {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    },
+                };
+                let is_probe = attempt_circuit.is_probe();
+                let is_fail_open = attempt_circuit.is_fail_open();
                 // The retry budget bounds retry amplification, which is the
                 // repeated attempt on a tier that already failed. A cascade
                 // to a different tier is not amplification: it is the
@@ -863,6 +906,7 @@ async fn handle_messages_inner(
                         .as_ref()
                         .map(|(tier, name)| (tier.as_str(), name.as_str())),
                     retry_permit,
+                    attempt_circuit,
                     attempt,
                     frontend,
                     local_estimate,
@@ -875,6 +919,9 @@ async fn handle_messages_inner(
                     // must not be reported as an upstream attempt.
                     saw_non_rate_limit_failure = true;
                     saw_retryable_failure = true;
+                    if is_fail_open {
+                        break;
+                    }
                     continue;
                 };
                 total_attempts += 1;
@@ -996,14 +1043,15 @@ async fn handle_messages_inner(
                             if strict_model {
                                 strict_model::mark_response(&mut response);
                             }
-                            return response;
+                            let guard = guard.with_stream_guard_if_sse(&response);
+                            return maybe_attach_request_guard(response, guard);
                         }
 
                         let mut response = response;
                         if strict_model {
                             strict_model::mark_response(&mut response);
                         }
-                        return response;
+                        return maybe_attach_request_guard(response, guard);
                     }
                     Err(TryRequestError::RateLimited(retry_after)) => {
                         // Dispatch records the 429 (tracker, hit and backoff
@@ -1100,6 +1148,9 @@ async fn handle_messages_inner(
                         sync_ewma_gauge(&state.ewma_tracker);
                         warn!("Failed {} attempt {}: {}", tier_name, attempt + 1, e);
                         record_failure(tier_name, "request_failed");
+                        if is_probe || is_fail_open || state.circuit_breaker.is_open(tier) {
+                            break;
+                        }
 
                         if attempt < max_retries {
                             // Get current EWMA for this tier for dynamic backoff scaling
@@ -1981,71 +2032,5 @@ mod tests {
     }
 }
 
-/// End-to-end image transport: a `/v1/responses` request containing an
-/// `input_image` must reach Anthropic-protocol providers as a native
-/// Anthropic `image` block, both on the first turn (no tool messages) and
-/// after the tool-loop normalization round-trip.
 #[cfg(test)]
-mod image_transport_tests {
-    use super::openai_compat::internal_request_to_anthropic_request;
-    use super::responses_api::responses_request_to_openai_chat_request;
-    use super::translate_request::translate_request_anthropic_to_openai;
-    use crate::frontend::codex::CodexFrontend;
-    use crate::frontend::Frontend;
-    use crate::transform::openai_to_anthropic::OpenAiToAnthropicTransformer;
-    use crate::transformer::Transformer;
-
-    #[test]
-    fn responses_image_requests_deliver_anthropic_image_blocks() {
-        let responses_body = serde_json::json!({
-            "model": "glm-5.3",
-            "stream": false,
-            "input": [
-                {"type": "message", "role": "user", "content": [
-                    {"type": "input_text", "text": "what is in this image?"},
-                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
-                ]}
-            ]
-        });
-
-        // Full /v1/responses pipeline: Responses -> chat -> frontend -> anthropic.
-        let chat = responses_request_to_openai_chat_request(&responses_body)
-            .expect("responses conversion");
-        let internal = CodexFrontend::new()
-            .parse_request(chat)
-            .expect("frontend parse");
-        let anthropic = internal_request_to_anthropic_request(internal);
-        let content = &anthropic.messages[0].content;
-        let blocks = content.as_array().expect("array content");
-        assert_eq!(blocks[0]["type"], "text");
-        assert_eq!(
-            blocks[1]["type"], "image",
-            "first-turn image must be Anthropic-shaped, got: {content}"
-        );
-        assert_eq!(blocks[1]["source"]["type"], "base64");
-        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
-        assert_eq!(blocks[1]["source"]["data"], "AAAA");
-
-        // Tool-loop normalization round-trip (the needs_normalization path).
-        let roundtrip_openai = translate_request_anthropic_to_openai(&anthropic, "glm-5.3");
-        let roundtrip_value = serde_json::to_value(&roundtrip_openai).unwrap();
-        let transformed = OpenAiToAnthropicTransformer
-            .transform_request(roundtrip_value)
-            .expect("transform");
-        let message = &transformed["messages"][0];
-        let roundtrip_blocks = message["content"]
-            .as_array()
-            .expect("round-trip array content");
-        let image_blocks: Vec<_> = roundtrip_blocks
-            .iter()
-            .filter(|b| b["type"] == "image")
-            .collect();
-        assert_eq!(
-            image_blocks.len(),
-            1,
-            "image must survive the tool round-trip, got: {message}"
-        );
-        assert_eq!(image_blocks[0]["source"]["media_type"], "image/png");
-        assert_eq!(image_blocks[0]["source"]["data"], "AAAA");
-    }
-}
+mod image_transport_tests;

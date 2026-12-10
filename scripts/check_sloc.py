@@ -80,7 +80,18 @@ SOURCE_ROOT = ROOT / "src"
 # parallel_tool_calls=false mapping (router/openai_compat.rs), and iterative
 # namespace traversal in collect_custom_tool_names (router/responses_api/handler.rs).
 # Measured total 52516; no hotspot ceilings changed.
-TOTAL_CEILING = 52_516
+# Re-pinned 2026-12-10 for Phase 1 hardening integration: per-route
+# CircuitBreaker (src/circuit_breaker.rs), EwmaTracker failure seeding,
+# single-count stream and SSE-lifetime request guards, router/dispatch
+# circuit-breaker wiring (dispatch/unit_tests.rs and image_transport_tests.rs
+# extracted to keep hotspot ceilings intact), and /v1/responses tx.closed()
+# early-disconnect cancellation (router/responses_api.rs).
+# Re-pinned 2026-12-10 for PR #98 review hardening: generation/probe-scoped
+# CircuitAttempt leases, bounded route eviction, checked cooldown deadlines,
+# streaming deferred breaker settlement, live hedge admission, dynamic fail-open
+# fallback, finite uncapped EWMA ceiling, and client-facing SSE guard transfer.
+# Measured total 54026; no hotspot ceilings changed.
+TOTAL_CEILING = 54_026
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
