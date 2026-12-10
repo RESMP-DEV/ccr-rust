@@ -7,9 +7,7 @@ use std::time::Duration;
 use tracing::{trace, warn};
 
 use super::responses_protocol::responses_response_to_openai_chat;
-use super::streaming::{
-    stream_anthropic_response_with_tracking, stream_response_translated, BoxByteStream,
-};
+use super::streaming::{stream_anthropic_response_with_tracking, stream_response_translated};
 use super::translate_response::{build_transformer_chain, translate_response_openai_to_anthropic};
 use super::types::*;
 use crate::circuit_breaker::{CircuitAttempt, CircuitFailureKind};
@@ -19,10 +17,9 @@ use crate::metrics::{
     record_cost, record_rate_limit_backoff, record_rate_limit_hit, record_usage, verify_token_usage,
 };
 use crate::ratelimit::RateLimitTracker;
-use crate::sse::{SseFrameDecoder, StreamVerifyCtx};
+use crate::sse::StreamVerifyCtx;
 use crate::transform::minimax::{is_m3_model, is_minimax_provider_name, MINIMAX_M3_1_FLASH};
 use crate::transformer::{TransformerChain, TransformerRegistry};
-use futures::StreamExt;
 
 fn sanitized_capture_headers(headers: &reqwest::header::HeaderMap) -> serde_json::Value {
     let mut values = serde_json::Map::new();
@@ -101,169 +98,16 @@ async fn persist_debug_capture(
     }
 }
 
-/// Peek at the first chunk of a streaming response to detect error payloads
-/// wrapped in HTTP 200 (e.g. Z.AI returns quota errors as raw JSON in a
-/// `text/event-stream` body).  Returns `Err` if an error is found, or a
-/// `BoxByteStream` with the peeked bytes prepended for normal processing.
-///
-/// Uses a short timeout so that legitimate slow-start streams are not
-/// penalised — error responses arrive near-instantly whereas real model
-/// inference may take seconds for the first token.
-///
-/// Accumulates bytes in a loop (within the timeout window) to handle TCP
-/// fragmentation — a single `resp.chunk()` may not contain a complete SSE
-/// frame or JSON object.
-const MAX_STREAM_PEEK_BYTES: usize = 1024 * 1024;
+#[cfg(test)]
+use super::precommit::embedded_stream_error;
+use super::precommit::{
+    check_body_for_embedded_error as check_body_for_embedded_error_with_tracker,
+    is_context_window_rejection, peek_until_semantic_commit,
+};
 
-fn embedded_stream_error(payload: &str) -> Option<(String, String)> {
-    let trimmed = payload.trim();
-    let json_candidate = if trimmed.starts_with('{') {
-        Some(trimmed.to_string())
-    } else {
-        trimmed
-            .lines()
-            .find_map(|line| line.strip_prefix("data: "))
-            .filter(|d| d.starts_with('{'))
-            .map(|d| d.to_string())
-    };
-
-    let candidate = json_candidate?;
-    let json = serde_json::from_str::<serde_json::Value>(&candidate).ok()?;
-    let error = json.get("error").filter(|error| !error.is_null())?;
-    let msg = error["message"]
-        .as_str()
-        .or_else(|| error.as_str())
-        .unwrap_or("Unknown error in stream body")
-        .to_string();
-    let code = error["code"]
-        .as_str()
-        .map(str::to_string)
-        .or_else(|| error.get("code").map(serde_json::Value::to_string))
-        .unwrap_or_else(|| "unknown".to_string());
-    Some((code, msg))
-}
-
-async fn check_stream_for_embedded_error(
-    mut resp: reqwest::Response,
-    tier_name: &str,
-    first_event_timeout: Duration,
-) -> Result<BoxByteStream, TryRequestError> {
-    let deadline = tokio::time::Instant::now() + first_event_timeout;
-    let mut buf = Vec::new();
-    let mut decoder = SseFrameDecoder::new();
-
-    loop {
-        match tokio::time::timeout_at(deadline, resp.chunk()).await {
-            Ok(Ok(Some(bytes))) => {
-                buf.extend_from_slice(&bytes);
-                if buf.len() > MAX_STREAM_PEEK_BYTES {
-                    return Err(TryRequestError::Other(anyhow::anyhow!(
-                        "CCR stream first event peek exceeded {} bytes on {}",
-                        MAX_STREAM_PEEK_BYTES,
-                        tier_name
-                    )));
-                }
-                let text = String::from_utf8_lossy(&buf);
-                let trimmed = text.trim();
-
-                if trimmed.starts_with('{') && trimmed.ends_with('}') {
-                    break;
-                }
-
-                let mut saw_data_frame = false;
-                for frame in decoder.push(&bytes) {
-                    let data = frame.data.trim();
-                    if data.is_empty() {
-                        continue;
-                    }
-                    saw_data_frame = true;
-                    if let Some((code, msg)) = embedded_stream_error(data) {
-                        warn!(
-                            tier = tier_name,
-                            error_code = code,
-                            "Provider returned error in 200 stream body: {}",
-                            msg
-                        );
-                        return Err(TryRequestError::Other(anyhow::anyhow!(
-                            "Provider error in 200 stream (code {}): {}",
-                            code,
-                            msg
-                        )));
-                    }
-                }
-                if saw_data_frame {
-                    break;
-                }
-            }
-            Ok(Ok(None)) => {
-                if buf.is_empty() {
-                    return Err(TryRequestError::Other(anyhow::anyhow!(
-                        "CCR stream ended before first event on {}",
-                        tier_name
-                    )));
-                }
-                break;
-            }
-            Ok(Err(e)) => return Err(TryRequestError::Other(e.into())),
-            Err(_timeout) => {
-                return Err(TryRequestError::Other(anyhow::anyhow!(
-                    "CCR stream first event timeout on {} after {}ms",
-                    tier_name,
-                    first_event_timeout.as_millis()
-                )));
-            }
-        }
-    }
-
-    let text = String::from_utf8_lossy(&buf);
-    if let Some((code, msg)) = embedded_stream_error(&text) {
-        warn!(
-            tier = tier_name,
-            error_code = code,
-            "Provider returned error in 200 stream body: {}",
-            msg
-        );
-        return Err(TryRequestError::Other(anyhow::anyhow!(
-            "Provider error in 200 stream (code {}): {}",
-            code,
-            msg
-        )));
-    }
-
-    let peeked = bytes::Bytes::from(buf);
-    let rest = resp.bytes_stream();
-    let first = futures::stream::once(async move { Ok(peeked) });
-    let stream: BoxByteStream = Box::pin(first.chain(rest));
-    Ok(stream)
-}
-
-/// Check a non-streaming response body for an embedded error in a 200.
+#[cfg(test)]
 fn check_body_for_embedded_error(body: &[u8], tier_name: &str) -> Result<(), TryRequestError> {
-    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
-        if let Some(error) = json.get("error").filter(|error| !error.is_null()) {
-            let msg = error["message"]
-                .as_str()
-                .or_else(|| error.as_str())
-                .unwrap_or("Unknown error in response body");
-            let code = error["code"]
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| error.get("code").map(serde_json::Value::to_string))
-                .unwrap_or_else(|| "unknown".to_string());
-            warn!(
-                tier = tier_name,
-                error_code = %code,
-                "Provider returned error in 200 body: {}",
-                msg
-            );
-            return Err(TryRequestError::Other(anyhow::anyhow!(
-                "Provider error in 200 body (code {}): {}",
-                code,
-                msg
-            )));
-        }
-    }
-    Ok(())
+    check_body_for_embedded_error_with_tracker(body, tier_name, None)
 }
 
 /// Extract rate limit information from upstream response headers.
@@ -392,6 +236,138 @@ pub(crate) async fn apply_response_offloaded(
             TryRequestError::Other(anyhow::anyhow!("transformer stage join error: {error}"))
         })?
         .map_err(map_transform_error)
+}
+
+pub(super) struct SelectedAttempt<'a> {
+    pub(super) result: Result<Response, TryRequestError>,
+    pub(super) tier: String,
+    pub(super) tier_name: String,
+    pub(super) forced_non_streaming: bool,
+    pub(super) timer: crate::routing::AttemptTimer<'a>,
+    pub(super) hedge_launched: bool,
+    pub(super) stream_deferred: bool,
+}
+
+impl<'a> SelectedAttempt<'a> {
+    pub(super) fn with_hedge(mut self) -> Self {
+        self.hedge_launched = true;
+        self
+    }
+}
+
+pub(super) fn forced_non_streaming(config: &Config, tier: &str) -> bool {
+    config
+        .resolve_provider(tier)
+        .map(|provider| {
+            provider.protocol == ProviderProtocol::Responses
+                || (config.router().force_non_streaming && !provider.allow_streaming)
+        })
+        .unwrap_or(false)
+}
+
+pub(super) struct AttemptDispatchParams<'a, 'b> {
+    pub(super) state: &'a AppState,
+    pub(super) config: &'b Config,
+    pub(super) request: &'b AnthropicRequest,
+    pub(super) passthrough: &'b InboundPassthrough,
+    pub(super) tier: &'b str,
+    pub(super) tier_name: &'b str,
+    pub(super) effective_stream: bool,
+    pub(super) forced_non_streaming: bool,
+    pub(super) local_estimate: u64,
+    pub(super) stream_first_event_timeout: Duration,
+    pub(super) stream_idle_timeout: Duration,
+    pub(super) attempt_timeout: Option<Duration>,
+    pub(super) admission_permit: crate::admission::AdmissionPermit,
+    pub(super) frontend: crate::frontend::FrontendType,
+    pub(super) telemetry_frontend: crate::frontend::FrontendType,
+    pub(super) sticky_key: Option<&'b str>,
+    pub(super) circuit_attempt: CircuitAttempt,
+}
+
+pub(super) async fn dispatch_attempt<'a, 'b>(
+    params: AttemptDispatchParams<'a, 'b>,
+) -> SelectedAttempt<'a> {
+    let timer = crate::routing::AttemptTimer::start(&params.state.ewma_tracker, params.tier_name);
+    let hook = params.effective_stream.then(|| {
+        build_stream_completion_hook(
+            params.state,
+            params.config,
+            params.tier,
+            params.tier_name,
+            params.sticky_key,
+            params.telemetry_frontend,
+        )
+    });
+    let (result, stream_deferred) = try_request_scoped(
+        TryRequestArgs {
+            config: params.config,
+            registry: &params.state.transformer_registry,
+            request: params.request,
+            passthrough: params.passthrough,
+            effective_stream: params.effective_stream,
+            tier: params.tier,
+            tier_name: params.tier_name,
+            local_estimate: params.local_estimate,
+            stream_first_event_timeout: params.stream_first_event_timeout,
+            stream_idle_timeout: params.stream_idle_timeout,
+            attempt_timeout: params.attempt_timeout,
+            ratelimit_tracker: params.state.ratelimit_tracker.clone(),
+            circuit_attempt: params.circuit_attempt,
+            thought_signatures: params.state.thought_signatures.clone(),
+            admission_permit: params.admission_permit,
+            debug_capture: params.state.debug_capture.clone(),
+            render_refusal_as_anthropic_text: params.frontend
+                == crate::frontend::FrontendType::ClaudeCode,
+        },
+        hook,
+    )
+    .await;
+    SelectedAttempt {
+        result,
+        tier: params.tier.to_string(),
+        tier_name: params.tier_name.to_string(),
+        forced_non_streaming: params.forced_non_streaming,
+        timer,
+        hedge_launched: false,
+        stream_deferred,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_stream_completion_hook(
+    state: &AppState,
+    config: &Config,
+    route: &str,
+    tier_name: &str,
+    sticky_key: Option<&str>,
+    frontend: crate::frontend::FrontendType,
+) -> crate::sse::StreamCompletionHook {
+    crate::sse::StreamCompletionHook::new(crate::sse::StreamCompletionInit {
+        ewma_tracker: state.ewma_tracker.clone(),
+        sticky_sessions: state.sticky_sessions.clone(),
+        sticky_key: sticky_key.map(str::to_string),
+        sticky_provider: config.resolve_provider(route).map(|p| p.name.clone()),
+        route: route.to_string(),
+        tier_name: tier_name.to_string(),
+        started_at: std::time::Instant::now(),
+        max_duration_secs: config.api_timeout_ms() as f64 / 1000.0,
+        frontend,
+        circuit_attempt: None,
+    })
+}
+
+pub(super) async fn try_request_scoped(
+    args: TryRequestArgs<'_>,
+    completion_hook: Option<crate::sse::StreamCompletionHook>,
+) -> (Result<Response, TryRequestError>, bool) {
+    let Some(hook) = completion_hook else {
+        return (try_request(args).await, false);
+    };
+    let slot = Arc::new(parking_lot::Mutex::new(Some(hook)));
+    let result = crate::sse::scope_stream_completion(slot.clone(), try_request(args)).await;
+    let stream_deferred = result.is_ok() && slot.lock().is_none();
+    (result, stream_deferred)
 }
 
 pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, TryRequestError> {
@@ -665,33 +641,6 @@ pub(crate) fn build_anthropic_headers(
     Ok(headers)
 }
 
-/// Build the upstream failure error, appending the credential-placeholder
-/// hint on 401s. Shared by both protocol paths so their messages stay in
-/// lockstep.
-fn is_context_window_rejection(body: &str) -> bool {
-    let normalized = body.to_ascii_lowercase();
-    [
-        "prompt is too long",
-        "context_length_exceeded",
-        "maximum context length",
-        "context window",
-        // The Strata server rejects an oversized prompt with its own wording
-        // instead of truncating it: "prompt (29786 tokens) + max tokens (4096)
-        // exceeds the context (16384); requests are never truncated. Send a
-        // smaller max_tokens (at most 0 here), or add \"fit_max_tokens\": true
-        // to the model strata-<model>.json to shorten it to the room left".
-        // None of those phrasings match the signatures above, so a genuine
-        // context-window overflow used to be classified as a deterministic
-        // rejection and the request died on that tier instead of moving to a
-        // larger-context later tier.
-        "exceeds the context",
-        "requests are never truncated",
-        "fit_max_tokens",
-    ]
-    .iter()
-    .any(|signature| normalized.contains(signature))
-}
-
 fn provider_upstream_error(
     status: reqwest::StatusCode,
     url: &str,
@@ -737,14 +686,23 @@ fn credential_placeholder_hint(provider: &crate::config::Provider) -> Option<&'s
     )
 }
 
-fn embedded_or_stream_failure_kind(err: &TryRequestError) -> CircuitFailureKind {
-    let msg = err.to_string();
-    if is_context_window_rejection(&msg) || msg.contains("(code invalid_request_error)") {
-        CircuitFailureKind::ClientRejected
-    } else if msg.contains("timeout") {
-        CircuitFailureKind::Timeout
-    } else {
-        CircuitFailureKind::ConnectionOrTransport
+fn embedded_or_stream_failure_kind(err: &TryRequestError) -> Option<CircuitFailureKind> {
+    match err {
+        TryRequestError::RateLimited(_) | TryRequestError::PluginRejected(_) => None,
+        TryRequestError::Rejected(401 | 402 | 404 | 408, _) => {
+            Some(CircuitFailureKind::EndpointAuthOrMissing)
+        }
+        TryRequestError::Rejected(_, _) => Some(CircuitFailureKind::ClientRejected),
+        TryRequestError::Other(e) => {
+            let msg = e.to_string();
+            if is_context_window_rejection(&msg) || msg.contains("(code invalid_request_error)") {
+                Some(CircuitFailureKind::ClientRejected)
+            } else if msg.contains("timeout") {
+                Some(CircuitFailureKind::Timeout)
+            } else {
+                Some(CircuitFailureKind::ConnectionOrTransport)
+            }
+        }
     }
 }
 
@@ -903,17 +861,22 @@ pub(super) async fn try_request_via_openai_protocol(
             .filter(|capture| capture.headers_enabled())
             .map(|_| sanitized_capture_headers(resp.headers()));
 
-        // Peek at first chunk to detect errors embedded in 200 streams.
-        let byte_stream = match check_stream_for_embedded_error(
+        // Peek until semantic commit or embedded error in 200 stream.
+        let byte_stream = match peek_until_semantic_commit(
             resp,
+            provider.protocol,
             tier_name,
+            ratelimit_key,
+            &ratelimit_tracker,
             stream_first_event_timeout,
         )
         .await
         {
             Ok(stream) => stream,
             Err(error) => {
-                circuit_attempt.record_failure(embedded_or_stream_failure_kind(&error));
+                if let Some(kind) = embedded_or_stream_failure_kind(&error) {
+                    circuit_attempt.record_failure(kind);
+                }
                 persist_debug_capture(
                     debug_capture.as_ref(),
                     capture_builder,
@@ -974,8 +937,14 @@ pub(super) async fn try_request_via_openai_protocol(
         // Check for embedded error in 200 body BEFORE recording success,
         // otherwise a failed request corrupts tier rate-limit state.
         if !preserve_responses_response {
-            if let Err(error) = check_body_for_embedded_error(&body, tier_name) {
-                circuit_attempt.record_failure(embedded_or_stream_failure_kind(&error));
+            if let Err(error) = check_body_for_embedded_error_with_tracker(
+                &body,
+                tier_name,
+                Some((ratelimit_key, &ratelimit_tracker)),
+            ) {
+                if let Some(kind) = embedded_or_stream_failure_kind(&error) {
+                    circuit_attempt.record_failure(kind);
+                }
                 let body_str = String::from_utf8_lossy(&raw_body);
                 persist_debug_capture(
                     debug_capture.as_ref(),
@@ -1315,17 +1284,22 @@ pub(super) async fn try_request_via_anthropic_protocol(
             .filter(|capture| capture.headers_enabled())
             .map(|_| sanitized_capture_headers(resp.headers()));
 
-        // Peek at first chunk to detect errors embedded in 200 streams.
-        let byte_stream = match check_stream_for_embedded_error(
+        // Peek until semantic commit or embedded error in 200 stream.
+        let byte_stream = match peek_until_semantic_commit(
             resp,
+            provider.protocol,
             tier_name,
+            ratelimit_key,
+            &ratelimit_tracker,
             stream_first_event_timeout,
         )
         .await
         {
             Ok(stream) => stream,
             Err(error) => {
-                circuit_attempt.record_failure(embedded_or_stream_failure_kind(&error));
+                if let Some(kind) = embedded_or_stream_failure_kind(&error) {
+                    circuit_attempt.record_failure(kind);
+                }
                 persist_debug_capture(
                     debug_capture.as_ref(),
                     capture_builder,
@@ -1378,8 +1352,14 @@ pub(super) async fn try_request_via_anthropic_protocol(
         })?;
 
         // Check for embedded error before recording success.
-        if let Err(error) = check_body_for_embedded_error(&body, tier_name) {
-            circuit_attempt.record_failure(embedded_or_stream_failure_kind(&error));
+        if let Err(error) = check_body_for_embedded_error_with_tracker(
+            &body,
+            tier_name,
+            Some((ratelimit_key, &ratelimit_tracker)),
+        ) {
+            if let Some(kind) = embedded_or_stream_failure_kind(&error) {
+                circuit_attempt.record_failure(kind);
+            }
             let body_str = String::from_utf8_lossy(&body);
             persist_debug_capture(
                 debug_capture.as_ref(),

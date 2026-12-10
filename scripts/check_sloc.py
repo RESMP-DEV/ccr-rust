@@ -86,6 +86,7 @@ SOURCE_ROOT = ROOT / "src"
 # circuit-breaker wiring (dispatch/unit_tests.rs and image_transport_tests.rs
 # extracted to keep hotspot ceilings intact), and /v1/responses tx.closed()
 # early-disconnect cancellation (router/responses_api.rs).
+# Measured total 53382; no hotspot ceilings changed.
 # Re-pinned 2026-12-10 for PR #98 review hardening: generation/probe-scoped
 # CircuitAttempt leases, bounded route eviction, checked cooldown deadlines,
 # streaming deferred breaker settlement, live hedge admission, dynamic fail-open
@@ -99,7 +100,12 @@ SOURCE_ROOT = ROOT / "src"
 # arrival sync in supervisor cancellation tests, and cfg!(feature = "gp")
 # alignment in config/policy.rs. Measured total 54932; no hotspot ceilings
 # changed.
-TOTAL_CEILING = 54_932
+# Re-pinned 2026-12-10 for Phase 2 hardening integration & PR #99 Kilo review
+# fixes reconciled with merged Phase 3A (main 16cb311): semantic pre-commit
+# gate + embedded HTTP 200 classification (router/precommit.rs), deferred
+# stream-completion settlement (sse/completion.rs), and versioned HTTP/1.1+2
+# 429 status matching. Measured total 56716; no hotspot ceilings changed.
+TOTAL_CEILING = 56_716
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

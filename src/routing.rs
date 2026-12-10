@@ -120,6 +120,25 @@ impl EwmaTracker {
         );
     }
 
+    /// Record a successful request's latency while clamping against an upstream
+    /// timeout bound. Negative bounds are ignored so an invalid timeout cannot
+    /// synthesize a zero-latency sample.
+    pub fn record_success_with_limit(
+        &self,
+        tier: &str,
+        duration_secs: f64,
+        max_duration_secs: f64,
+    ) -> f64 {
+        let max_duration_secs = if max_duration_secs < 0.0 {
+            f64::INFINITY
+        } else {
+            max_duration_secs
+        };
+        let bounded = duration_secs.min(max_duration_secs);
+        self.record_success(tier, bounded);
+        bounded
+    }
+
     /// Record a failed request for a tier. Applies a penalty to the EWMA
     /// without requiring a wall-clock duration (failures often hit timeouts
     /// that don't reflect backend speed).
@@ -181,6 +200,12 @@ impl EwmaTracker {
     pub fn get_latency(&self, tier: &str) -> Option<(f64, u64)> {
         let state = self.state.read();
         state.get(tier).map(|s| (s.ewma, s.samples))
+    }
+
+    /// Get the current consecutive failure count for a specific tier.
+    pub fn consecutive_failures(&self, tier: &str) -> u64 {
+        let state = self.state.read();
+        state.get(tier).map_or(0, |s| s.consecutive_failures)
     }
 
     /// Get latencies for all tracked tiers.
@@ -415,15 +440,20 @@ impl<'a> AttemptTimer<'a> {
     /// upstream timeout bound. A negative bound is ignored so a bad timeout
     /// cannot synthesize a zero-latency observation.
     pub fn finish_success_with_limit(mut self, max_duration_secs: f64) -> f64 {
-        let max_duration_secs = if max_duration_secs < 0.0 {
-            f64::INFINITY
-        } else {
-            max_duration_secs
-        };
-        let duration = self.start.elapsed().as_secs_f64().min(max_duration_secs);
-        self.tracker.record_success(&self.tier, duration);
+        let duration = self.tracker.record_success_with_limit(
+            &self.tier,
+            self.start.elapsed().as_secs_f64(),
+            max_duration_secs,
+        );
         self.recorded = true;
         duration
+    }
+
+    /// Disarm this timer without recording success or failure, returning
+    /// `(start, tier)` so an async stream completion hook can settle EWMA later.
+    pub fn disarm(&mut self) -> (Instant, String) {
+        self.recorded = true;
+        (self.start, self.tier.clone())
     }
 
     /// Record a failed attempt. Applies the failure penalty to the EWMA
@@ -638,6 +668,30 @@ mod tests {
 
         let (_, count) = tracker.get_latency("tier-0").unwrap();
         assert_eq!(count, 2, "drop should have recorded a failure");
+    }
+
+    #[test]
+    fn test_attempt_timer_disarm_prevents_drop_failure() {
+        let tracker = EwmaTracker::new();
+        tracker.record_success("tier-0", 1.0);
+
+        let disarmed_tier = {
+            let mut timer = AttemptTimer::start(&tracker, "tier-0");
+            let (_start, tier) = timer.disarm();
+            tier
+        };
+
+        assert_eq!(disarmed_tier, "tier-0");
+        let (ewma, count) = tracker.get_latency("tier-0").unwrap();
+        assert_eq!(ewma, 1.0);
+        assert_eq!(count, 1, "disarmed drop must not record a failure");
+
+        let cold_tracker = EwmaTracker::new();
+        {
+            let mut timer = AttemptTimer::start(&cold_tracker, "cold-tier");
+            let _ = timer.disarm();
+        }
+        assert!(cold_tracker.get_latency("cold-tier").is_none());
     }
 
     #[test]
