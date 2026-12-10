@@ -33,7 +33,7 @@ before it.
 
 | Window (CST) | Model | Tokens | Credits (published formula) | Credits per 1M tokens | Cached share of input |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 11-21 00:00 to 11-23 12:00 (37 h) | GLM-5.3 | 1,886,792,273 | 357,466 | 189.5 | 97.2% |
+| 11-22 00:00 to 11-23 12:00 (37 h) | GLM-5.3 | 1,886,792,273 | 357,466 | 189.5 | 97.2% |
 | 11-23 13:00 to 11-24 14:00 (26 h) | GLM-5.4 | 910,701,233 | 144,731 | 158.9 | 92.2% |
 
 Absolute burn fell from **9,661 credits/hour to 5,567 credits/hour (-42%)**
