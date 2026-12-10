@@ -1118,6 +1118,7 @@ async fn convert_openai_json_response_to_responses(response: Response) -> Respon
 
 async fn convert_openai_stream_response_to_responses(response: Response) -> Response {
     let (mut parts, body) = response.into_parts();
+    let request_guard = super::types::take_request_guard(&mut parts);
     let body_budget = responses_body_budget(&parts);
     let custom_tool_names = handler::responses_custom_tool_names(&parts);
     let preserved_response = parts
@@ -1263,7 +1264,10 @@ async fn convert_openai_stream_response_to_responses(response: Response) -> Resp
         }
     });
 
-    Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx)))
+    super::types::reattach_request_guard(
+        Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx))),
+        request_guard,
+    )
 }
 
 fn responses_stream_adapter_failed_event(response_id: &str, message: &str) -> String {

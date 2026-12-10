@@ -86,8 +86,12 @@ SOURCE_ROOT = ROOT / "src"
 # circuit-breaker wiring (dispatch/unit_tests.rs and image_transport_tests.rs
 # extracted to keep hotspot ceilings intact), and /v1/responses tx.closed()
 # early-disconnect cancellation (router/responses_api.rs).
-# Measured total 53382; no hotspot ceilings changed.
-TOTAL_CEILING = 53_382
+# Re-pinned 2026-12-10 for PR #98 review hardening: generation/probe-scoped
+# CircuitAttempt leases, bounded route eviction, checked cooldown deadlines,
+# streaming deferred breaker settlement, live hedge admission, dynamic fail-open
+# fallback, finite uncapped EWMA ceiling, and client-facing SSE guard transfer.
+# Measured total 54026; no hotspot ceilings changed.
+TOTAL_CEILING = 54_026
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

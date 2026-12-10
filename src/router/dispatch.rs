@@ -12,7 +12,7 @@ use super::streaming::{
 };
 use super::translate_response::{build_transformer_chain, translate_response_openai_to_anthropic};
 use super::types::*;
-use crate::circuit_breaker::{CircuitBreaker, CircuitFailureKind};
+use crate::circuit_breaker::{CircuitAttempt, CircuitFailureKind};
 use crate::config::{Config, ProviderProtocol};
 use crate::debug_capture::{CaptureBuilder, DebugCapture};
 use crate::metrics::{
@@ -197,9 +197,10 @@ async fn check_stream_for_embedded_error(
             }
             Ok(Ok(None)) => {
                 if buf.is_empty() {
-                    let empty: BoxByteStream =
-                        Box::pin(futures::stream::empty::<Result<bytes::Bytes, reqwest::Error>>());
-                    return Ok(empty);
+                    return Err(TryRequestError::Other(anyhow::anyhow!(
+                        "CCR stream ended before first event on {}",
+                        tier_name
+                    )));
                 }
                 break;
             }
@@ -311,7 +312,7 @@ pub(super) struct TryRequestArgs<'a> {
     /// cannot outlive the cascade deadline. None when no deadline is set.
     pub(super) attempt_timeout: Option<Duration>,
     pub(super) ratelimit_tracker: Arc<RateLimitTracker>,
-    pub(super) circuit_breaker: &'a CircuitBreaker,
+    pub(super) circuit_attempt: CircuitAttempt,
     pub(super) thought_signatures: Arc<super::ThoughtSignatureCache>,
     pub(super) admission_permit: crate::admission::AdmissionPermit,
     pub(super) debug_capture: Option<Arc<DebugCapture>>,
@@ -407,7 +408,7 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
         stream_idle_timeout,
         attempt_timeout,
         ratelimit_tracker,
-        circuit_breaker,
+        circuit_attempt,
         thought_signatures,
         admission_permit,
         debug_capture,
@@ -451,7 +452,7 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
         stream_idle_timeout,
         attempt_timeout,
         ratelimit_tracker,
-        circuit_breaker,
+        circuit_attempt,
         thought_signatures,
         admission_permit,
         chain,
@@ -485,7 +486,7 @@ pub(super) struct TryRequestProtocolArgs<'a> {
     /// timeout. None when no deadline is set.
     pub(super) attempt_timeout: Option<Duration>,
     pub(super) ratelimit_tracker: Arc<RateLimitTracker>,
-    pub(super) circuit_breaker: &'a CircuitBreaker,
+    pub(super) circuit_attempt: CircuitAttempt,
     pub(super) thought_signatures: Arc<super::ThoughtSignatureCache>,
     pub(super) admission_permit: crate::admission::AdmissionPermit,
     pub(super) chain: TransformerChain,
@@ -736,8 +737,11 @@ fn credential_placeholder_hint(provider: &crate::config::Provider) -> Option<&'s
     )
 }
 
-fn stream_peek_failure_kind(err: &TryRequestError) -> CircuitFailureKind {
-    if err.to_string().contains("timeout") {
+fn embedded_or_stream_failure_kind(err: &TryRequestError) -> CircuitFailureKind {
+    let msg = err.to_string();
+    if is_context_window_rejection(&msg) || msg.contains("(code invalid_request_error)") {
+        CircuitFailureKind::ClientRejected
+    } else if msg.contains("timeout") {
         CircuitFailureKind::Timeout
     } else {
         CircuitFailureKind::ConnectionOrTransport
@@ -759,7 +763,7 @@ pub(super) async fn try_request_via_openai_protocol(
         stream_idle_timeout,
         attempt_timeout,
         ratelimit_tracker,
-        circuit_breaker,
+        circuit_attempt,
         thought_signatures,
         admission_permit,
         chain,
@@ -818,7 +822,7 @@ pub(super) async fn try_request_via_openai_protocol(
     let resp = match resp {
         Ok(r) => r,
         Err(e) => {
-            circuit_breaker.record_reqwest_error(ratelimit_key, &e);
+            circuit_attempt.record_reqwest_error(&e);
             // Record capture on connection failure
             if let (Some(builder), Some(capture)) = (capture_builder, debug_capture) {
                 let interaction = builder.complete_with_error(e.to_string());
@@ -845,7 +849,7 @@ pub(super) async fn try_request_via_openai_protocol(
         let body = match resp.text().await {
             Ok(body) => body,
             Err(error) => {
-                circuit_breaker.record_http_status(ratelimit_key, status, false);
+                circuit_attempt.record_http_status(status, false);
                 persist_debug_capture(
                     debug_capture.as_ref(),
                     capture_builder,
@@ -866,11 +870,7 @@ pub(super) async fn try_request_via_openai_protocol(
                 ));
             }
         };
-        circuit_breaker.record_http_status(
-            ratelimit_key,
-            status,
-            is_context_window_rejection(&body),
-        );
+        circuit_attempt.record_http_status(status, is_context_window_rejection(&body));
         let provider_error = format!("Provider returned {status} from {url}");
         persist_debug_capture(
             debug_capture.as_ref(),
@@ -913,7 +913,7 @@ pub(super) async fn try_request_via_openai_protocol(
         {
             Ok(stream) => stream,
             Err(error) => {
-                circuit_breaker.record_failure(ratelimit_key, stream_peek_failure_kind(&error));
+                circuit_attempt.record_failure(embedded_or_stream_failure_kind(&error));
                 persist_debug_capture(
                     debug_capture.as_ref(),
                     capture_builder,
@@ -926,7 +926,6 @@ pub(super) async fn try_request_via_openai_protocol(
                 return Err(error);
             }
         };
-        circuit_breaker.record_success(ratelimit_key);
 
         let byte_stream = if provider_overrides::is_gemini_openai_endpoint(provider) {
             super::thought_signatures::tap_gemini_sse_stream(byte_stream, thought_signatures)
@@ -946,6 +945,7 @@ pub(super) async fn try_request_via_openai_protocol(
             stream_start: std::time::Instant::now(),
             stream_idle_timeout,
             pricing: provider.pricing_for_model(model_name).copied(),
+            circuit_attempt: Some(circuit_attempt),
         };
         Ok(stream_response_translated(
             byte_stream,
@@ -966,7 +966,7 @@ pub(super) async fn try_request_via_openai_protocol(
             .filter(|capture| capture.headers_enabled())
             .map(|_| sanitized_capture_headers(resp.headers()));
         let raw_body = resp.bytes().await.map_err(|e| {
-            circuit_breaker.record_reqwest_error(ratelimit_key, &e);
+            circuit_attempt.record_reqwest_error(&e);
             TryRequestError::Other(e.into())
         })?;
         let body = normalize_openai_response_body(raw_body.clone());
@@ -975,8 +975,7 @@ pub(super) async fn try_request_via_openai_protocol(
         // otherwise a failed request corrupts tier rate-limit state.
         if !preserve_responses_response {
             if let Err(error) = check_body_for_embedded_error(&body, tier_name) {
-                circuit_breaker
-                    .record_failure(ratelimit_key, CircuitFailureKind::ConnectionOrTransport);
+                circuit_attempt.record_failure(embedded_or_stream_failure_kind(&error));
                 let body_str = String::from_utf8_lossy(&raw_body);
                 persist_debug_capture(
                     debug_capture.as_ref(),
@@ -1018,8 +1017,7 @@ pub(super) async fn try_request_via_openai_protocol(
         let body = match body_result {
             Ok(body) => body,
             Err(error) => {
-                circuit_breaker
-                    .record_failure(ratelimit_key, CircuitFailureKind::ConnectionOrTransport);
+                circuit_attempt.record_failure(CircuitFailureKind::ConnectionOrTransport);
                 let body_str = String::from_utf8_lossy(&raw_body);
                 persist_debug_capture(
                     debug_capture.as_ref(),
@@ -1051,7 +1049,7 @@ pub(super) async fn try_request_via_openai_protocol(
             rate_limit_info.1,
         );
         admission_permit.record_success();
-        circuit_breaker.record_success(ratelimit_key);
+        circuit_attempt.record_success();
 
         // Try to parse as OpenAI response and translate.
         if let Ok(openai_resp) = serde_json::from_slice::<OpenAIResponse>(&body) {
@@ -1180,7 +1178,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
         stream_idle_timeout,
         attempt_timeout,
         ratelimit_tracker,
-        circuit_breaker,
+        circuit_attempt,
         thought_signatures: _,
         admission_permit,
         chain,
@@ -1236,7 +1234,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
     let resp = match resp {
         Ok(r) => r,
         Err(e) => {
-            circuit_breaker.record_reqwest_error(ratelimit_key, &e);
+            circuit_attempt.record_reqwest_error(&e);
             // Record capture on connection failure
             if let (Some(builder), Some(capture)) = (capture_builder, debug_capture) {
                 let interaction = builder.complete_with_error(e.to_string());
@@ -1263,7 +1261,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
         let body = match resp.text().await {
             Ok(body) => body,
             Err(error) => {
-                circuit_breaker.record_http_status(ratelimit_key, status, false);
+                circuit_attempt.record_http_status(status, false);
                 persist_debug_capture(
                     debug_capture.as_ref(),
                     capture_builder,
@@ -1284,11 +1282,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
                 ));
             }
         };
-        circuit_breaker.record_http_status(
-            ratelimit_key,
-            status,
-            is_context_window_rejection(&body),
-        );
+        circuit_attempt.record_http_status(status, is_context_window_rejection(&body));
         let provider_error = format!("Provider returned {status} from {url}");
         persist_debug_capture(
             debug_capture.as_ref(),
@@ -1331,7 +1325,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
         {
             Ok(stream) => stream,
             Err(error) => {
-                circuit_breaker.record_failure(ratelimit_key, stream_peek_failure_kind(&error));
+                circuit_attempt.record_failure(embedded_or_stream_failure_kind(&error));
                 persist_debug_capture(
                     debug_capture.as_ref(),
                     capture_builder,
@@ -1344,7 +1338,6 @@ pub(super) async fn try_request_via_anthropic_protocol(
                 return Err(error);
             }
         };
-        circuit_breaker.record_success(ratelimit_key);
 
         let ctx = StreamVerifyCtx {
             tier_name: tier_name.to_string(),
@@ -1358,6 +1351,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
             stream_start: std::time::Instant::now(),
             stream_idle_timeout,
             pricing: provider.pricing_for_model(model_name).copied(),
+            circuit_attempt: Some(circuit_attempt),
         };
 
         let mut response = stream_anthropic_response_with_tracking(
@@ -1379,14 +1373,13 @@ pub(super) async fn try_request_via_anthropic_protocol(
             .filter(|capture| capture.headers_enabled())
             .map(|_| sanitized_capture_headers(resp.headers()));
         let body = resp.bytes().await.map_err(|e| {
-            circuit_breaker.record_reqwest_error(ratelimit_key, &e);
+            circuit_attempt.record_reqwest_error(&e);
             TryRequestError::Other(e.into())
         })?;
 
         // Check for embedded error before recording success.
         if let Err(error) = check_body_for_embedded_error(&body, tier_name) {
-            circuit_breaker
-                .record_failure(ratelimit_key, CircuitFailureKind::ConnectionOrTransport);
+            circuit_attempt.record_failure(embedded_or_stream_failure_kind(&error));
             let body_str = String::from_utf8_lossy(&body);
             persist_debug_capture(
                 debug_capture.as_ref(),
@@ -1407,7 +1400,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
             rate_limit_info.1,
         );
         admission_permit.record_success();
-        circuit_breaker.record_success(ratelimit_key);
+        circuit_attempt.record_success();
 
         let body_str = String::from_utf8_lossy(&body);
 

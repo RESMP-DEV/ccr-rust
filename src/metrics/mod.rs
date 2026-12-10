@@ -1072,9 +1072,9 @@ pub fn verify_token_usage(tier: &str, local_estimate: u64, upstream_input: u64) 
 #[cfg(test)]
 mod tests {
     use super::{
-        estimate_request_tokens, get_active_streams, key_matches_persistence_prefix,
-        record_pre_request_tokens, record_usage, ActiveStreamGuard, Arc, AtomicUsize, Ordering,
-        AUDIT_LOG, REASONING_TOKENS_TOTAL, SERVED_MODEL_REQUESTS_TOTAL,
+        estimate_request_tokens, key_matches_persistence_prefix, record_pre_request_tokens,
+        record_usage, ActiveStreamGuard, Arc, AtomicUsize, Ordering, AUDIT_LOG,
+        REASONING_TOKENS_TOTAL, SERVED_MODEL_REQUESTS_TOTAL,
     };
 
     /// The router can fall back to another tier, so the served model is
@@ -1289,39 +1289,29 @@ mod tests {
         );
     }
 
-    static ACTIVE_STREAM_GAUGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
-    fn active_stream_guard_tracks_atomic_counter_and_gauge() {
-        let _lock = ACTIVE_STREAM_GAUGE_TEST_LOCK.lock().unwrap();
+    fn active_stream_guard_tracks_atomic_counter() {
         let counter = Arc::new(AtomicUsize::new(0));
-        let baseline = get_active_streams();
 
         {
             let _guard = ActiveStreamGuard::with_counter(counter.clone());
             assert_eq!(counter.load(Ordering::Relaxed), 1);
-            assert_eq!(get_active_streams(), baseline + 1.0);
         }
 
         assert_eq!(counter.load(Ordering::Relaxed), 0);
-        assert_eq!(get_active_streams(), baseline);
     }
 
     #[test]
     fn active_stream_guard_decrements_counter_on_panic_unwind() {
-        let _lock = ACTIVE_STREAM_GAUGE_TEST_LOCK.lock().unwrap();
         let counter = Arc::new(AtomicUsize::new(0));
-        let baseline = get_active_streams();
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = ActiveStreamGuard::with_counter(counter.clone());
             assert_eq!(counter.load(Ordering::Relaxed), 1);
-            assert_eq!(get_active_streams(), baseline + 1.0);
             panic!("simulated stream task panic");
         }));
 
         assert!(result.is_err());
         assert_eq!(counter.load(Ordering::Relaxed), 0);
-        assert_eq!(get_active_streams(), baseline);
     }
 }

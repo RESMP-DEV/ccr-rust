@@ -1179,7 +1179,7 @@ async fn test_responses_stream_maps_errors_to_response_failed() {
                 "message": "upstream failed"
             }
         })))
-        .expect(4)
+        .expect(3)
         .mount(&mock_server)
         .await;
 

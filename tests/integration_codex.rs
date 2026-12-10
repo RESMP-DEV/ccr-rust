@@ -1248,7 +1248,7 @@ async fn test_codex_backend_error_propagation() {
                 "code": "internal_error"
             }
         })))
-        .expect(4) // Initial + 3 retries
+        .expect(3) // Circuit breaker opens on the 3rd 500, halting the 4th retry
         .mount(&mock_server)
         .await;
 

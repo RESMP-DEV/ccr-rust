@@ -689,3 +689,210 @@ async fn non_streaming_response_drops_active_request_guard_synchronously() {
     assert_eq!(state.active_streams.load(Ordering::Relaxed), 0);
     assert_eq!(state.retry_budget.active_requests(), 0);
 }
+
+#[tokio::test]
+async fn active_stream_guard_tracks_global_gauge_and_unwinds_on_panic() {
+    let _lock = STREAM_GUARD_TEST_LOCK.lock().await;
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let baseline = get_active_streams();
+
+    {
+        let _guard = ccr_rust::metrics::ActiveStreamGuard::with_counter(counter.clone());
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        assert_eq!(get_active_streams(), baseline + 1.0);
+    }
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+    assert_eq!(get_active_streams(), baseline);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = ccr_rust::metrics::ActiveStreamGuard::with_counter(counter.clone());
+        assert_eq!(get_active_streams(), baseline + 1.0);
+        panic!("simulated stream task panic");
+    }));
+    assert!(result.is_err());
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+    assert_eq!(get_active_streams(), baseline);
+}
+
+#[tokio::test]
+async fn translated_short_sse_keeps_request_guard_after_upstream_eof_until_client_drains() {
+    if skip_if_localhost_bind_unavailable(
+        "translated_short_sse_keeps_request_guard_after_upstream_eof_until_client_drains",
+    ) {
+        return;
+    }
+    let _lock = STREAM_GUARD_TEST_LOCK.lock().await;
+    let req_baseline = get_active_requests();
+    let stream_baseline = get_active_streams();
+
+    let upstream_eof_sent = Arc::new(AtomicBool::new(false));
+    let eof_flag = upstream_eof_sent.clone();
+    let app_mock = Router::new().route(
+        "/messages",
+        post(move || {
+            let eof_flag = eof_flag.clone();
+            async move {
+                let payload = concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_short\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"test-model\",\"stop_reason\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"short\"}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                );
+                eof_flag.store(true, Ordering::SeqCst);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(payload))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app_mock).await;
+    });
+
+    for (uri, payload) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "mock,test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "mock,test-model",
+                "input": "hi",
+                "stream": true
+            }),
+        ),
+    ] {
+        upstream_eof_sent.store(false, Ordering::SeqCst);
+        let state = build_test_state(load_test_config(&format!("http://{addr}"), "anthropic"));
+        let app = build_app(state.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(upstream_eof_sent.load(Ordering::SeqCst));
+
+        // Hold the client-facing Response undrained while allowing background converter
+        // tasks to read the entire internal body into the channel.
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            get_active_requests(),
+            req_baseline + 1.0,
+            "{uri} must keep request guard until client drains"
+        );
+        assert_eq!(state.retry_budget.active_requests(), 1);
+
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        wait_for_guards_to_settle(&state, req_baseline, stream_baseline).await;
+    }
+}
+
+#[tokio::test]
+async fn forced_non_streaming_json_to_sse_fallback_counts_active_stream_until_drained() {
+    if skip_if_localhost_bind_unavailable(
+        "forced_non_streaming_json_to_sse_fallback_counts_active_stream_until_drained",
+    ) {
+        return;
+    }
+    let _lock = STREAM_GUARD_TEST_LOCK.lock().await;
+    let req_baseline = get_active_requests();
+    let stream_baseline = get_active_streams();
+
+    let app_mock = Router::new().route(
+        "/messages",
+        post(|| async move {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": "msg_fallback",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "test-model",
+                        "content": [{"type": "text", "text": "fallback"}],
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 3, "output_tokens": 1}
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app_mock).await;
+    });
+
+    let config_json = json!({
+        "Providers": [{
+            "name": "mock",
+            "api_base_url": format!("http://{addr}"),
+            "api_key": "test-key",
+            "models": ["test-model"],
+            "protocol": "anthropic",
+            "anthropic_version": "2023-06-01"
+        }],
+        "Router": { "default": "mock,test-model", "forceNonStreaming": true },
+        "API_TIMEOUT_MS": 5000
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    std::fs::write(&config_path, serde_json::to_vec(&config_json).unwrap()).unwrap();
+    let cfg = Config::from_file(config_path.to_str().unwrap()).unwrap();
+
+    let state = build_test_state(cfg);
+    let app = build_app(state.clone());
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "mock,test-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    sleep(Duration::from_millis(30)).await;
+    assert_eq!(get_active_requests(), req_baseline + 1.0);
+    assert_eq!(get_active_streams(), stream_baseline + 1.0);
+    assert_eq!(state.active_streams.load(Ordering::Relaxed), 1);
+
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(body.contains("fallback"));
+    wait_for_guards_to_settle(&state, req_baseline, stream_baseline).await;
+}

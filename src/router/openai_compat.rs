@@ -383,6 +383,7 @@ fn remap_anthropic_tool_call_index(
 
 async fn convert_anthropic_stream_response_to_openai(response: Response) -> Response {
     let (mut parts, body) = response.into_parts();
+    let request_guard = super::types::take_request_guard(&mut parts);
 
     if parts.status != StatusCode::OK {
         // For error responses, read the whole body (it's likely small)
@@ -638,7 +639,10 @@ async fn convert_anthropic_stream_response_to_openai(response: Response) -> Resp
         let _ = tx.send(Ok(Bytes::from("data: [DONE]\n\n"))).await;
     });
 
-    Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx)))
+    super::types::reattach_request_guard(
+        Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx))),
+        request_guard,
+    )
 }
 
 /// Handle OpenAI-format chat completion requests.
