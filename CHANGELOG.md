@@ -13,6 +13,450 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Removed two dead tiers from the shared fallback chain on 2026-12-09, and
+  taught the anomaly monitor to report them as capacity-unavailable instead
+  of letting them look healthy:
+  - `zai-alt,glm-5.4` left `MACHINE_ROUTE_CHAIN` because the Z.AI weekly
+    window behind that second key is exhausted until 2026-12-12 11:25. The
+    router's own stderr logs record 669 attempts between 2026-12-07 and
+    2026-12-09 with 466 rate limits and no success.
+  - `local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4` left
+    `MACHINE_ROUTE_CHAIN` because the resident server cannot start while
+    torch-guard raises `LocalTorchBlockedError` inside
+    `importlib.util.find_spec("torch")` during the `transformers` import, so
+    `127.0.0.1:8082` refused all 1,099 attempts in the same window.
+  - Both providers stay registered but unrouted. The restore condition of
+    each is recorded in the new `MACHINE_REGISTERED_NOT_ROUTED` map in
+    `scripts/ccr_fallback_policy.py`, and a new policy gate rejects a
+    registered-not-routed provider that appears in the route chain.
+  - The remaining tiers keep their order and definitions. The policy body
+    changed only in its routes list, so the integrity pin moved from
+    `b1b6497666665d125fa43a6ecf4695f438d96747aef0995483dbd8b953bc9072` to
+    `3931d619190962dff79aa7111db3ec55a6a7374d37f9cd92fcdfaadd155b020f`.
+  - `scripts/ccr_anomaly.py` gained two capacity checks: a registered
+    provider that no route references and whose endpoint refuses the
+    connection is reported as `capacity_provider_endpoint_refused`, and a
+    provider whose every recorded outcome since its last success is a rate
+    limit is reported as `capacity_tier_continuously_rate_limited`. Both are
+    severity-high findings carrying `capacity: unavailable`.
+
+- Fixed Gemini (`gemini-4-hydrogen`) custom tool round-trips, Anthropic
+  `thinking` forwarding, and `tool_use` stop-reason mapping:
+  - Converted inbound Responses `"type": "custom"` tools (such as
+    `apply_patch`) to `{input: string}` function tools on OpenAI-compat and
+    Anthropic upstreams, normalized `"type": "custom"` `tool_choice` entries,
+    wrapped custom tool history `arguments` as `{"input": ...}`, and unwrapped
+    `input` back into `type: "custom_tool_call"` items on streaming and
+    non-streaming `/v1/responses` outputs.
+  - Stripped Anthropic `"thinking"` fields in `normalize_gemini_openai_request`
+    for `generativelanguage.googleapis.com` OpenAI-compat upstreams.
+  - Mapped OpenAI `finish_reason: "stop"` with `tool_calls` to Anthropic
+    `stop_reason: "tool_use"` across streaming and non-streaming `/v1/messages`
+    responses.
+  - Integration coverage added in `tests/test_gemini_thought_signatures.rs`
+    (`custom_tool_apply_patch_round_trip_streams_custom_tool_call_and_replays_history`,
+    `messages_gemini_strips_thinking_and_maps_stop_with_tool_calls_to_tool_use`).
+
+- Added a true per-request cascade deadline (`Router.requestDeadlineMs`,
+  `src/config/types.rs`) on 2026-12-07. Per-tier `streamFirstEventTimeoutMs`
+  budgets only bounded each attempt, so a fully hung nine-tier cascade summed
+  past the review profile (600 + 600 + 5 * 120 = 1800 s) with no total cap,
+  since `retrySweeps.maxHoldMs` exempts the first cascade. The new deadline is
+  validated to clear the largest per-tier first-event budget, clamps every
+  attempt's budget to the remaining time (streaming first-event and a
+  per-request reqwest timeout for non-streaming), clamps the re-sweep cooldown,
+  and stops the cascade between tiers. `scripts/ccr_fallback_policy.py` now
+  writes `requestDeadlineMs = 1800000` (the review profile budget).
+  Integration coverage is in `tests/test_retry_sweeps.rs`
+  (`request_deadline_bounds_a_hung_first_cascade`,
+  `request_deadline_allows_a_fast_healthy_response`). Deployment requires a
+  rebuilt binary, a policy sync, then an idle-gated listener restart.
+
+- Fixed Codex `/v1/responses` fallback onto Gemini (`gemini-4-hydrogen`)
+  parallel tool-call SSE and trailing assistant-turn rejections:
+  - Added `OpenAiToolSlotTracker` (`src/router/types.rs`) and wired it through
+    `translate_stream_chunk_to_anthropic`, `stream_response_translated`, and
+    `ResponsesStreamConverter` so indexless or colliding `delta.tool_calls`
+    with distinct `id`s stay in separate slots instead of concatenating JSON
+    arguments (`trailing characters at line 1 column N`).
+  - Validated accumulated `tool.arguments` in `ResponsesStreamConverter::finish()`
+    before emitting `response.output_item.done` so a failed tool stream never
+    commits a preceding assistant message into Codex history.
+  - Guarded `normalize_gemini_openai_request` (`src/router/dispatch/provider_overrides.rs`)
+    to strip empty no-op trailing assistant turns and append a continuation
+    user turn when a Gemini request still ends on a non-tool-call assistant turn
+    (`"Requests ending with a model turn are not supported."`).
+- Removed the launcher-level Qoder primary lane. `ccr-worker` now runs every
+  worker on the governed MiniMax-first CCR chain, with no separate primary.
+  The lane code (`qoder_lane.py`, `qoder_write.py`) and its tests were
+  removed from `ccr-worker-launcher`; the launcher keeps `--no-qoder-primary`
+  as an accepted no-op so existing callers keep working, and `--owned-path`
+  validation moved into `worker.py` as a receipt contract rather than an
+  isolated-worktree write lane. The `qoder_primary_requested`,
+  `qoder_bypass_reason`, and `qoder_attempt_outcome` receipt fields, the
+  `Qoder:` human-rendering line, and the `qoder_lane` usage counters were
+  removed from the inspector and from `ccr-worker-usage`. The archive of the
+  removed lane lives on B550 at
+  `/home/kearm/backups/qoder-lane-20261207T072647Z/`.
+- Promoted `minimax,MiniMax-M4` to the front of the main and auth candidate
+  order for friendly-alias requests (`promoteToFront: true`) with a 100K prompt
+  ceiling, keeping the 50% 5h / 20% weekly MiniMax reserve floors so the
+  M3.1-Flash workers keep headroom. Explicit `provider,model` pins and
+  `strict:` requests stay pinned. Live-verified on :3456 and :3461: a `glm-5.4`
+  alias request was served by `MiniMax-M4`.
+- Fixed Codex `/v1/responses` fallback onto OpenAI Chat Completions and Gemini
+  `/v1beta/openai/chat/completions` (`src/router/dispatch/provider_overrides.rs`):
+  - wraps flat Responses-style `{"type": "function", "name": ...}` tools and
+    `tool_choice` into standard Chat Completions `{"type": "function", "function": ...}`,
+    flattens `namespace` tool arrays, and drops non-function Responses-only tools
+    (`custom`, `web_search`, etc.);
+  - strips Responses-only `previous_response_id` on `ProviderProtocol::Openai`
+    dispatches;
+  - on Gemini OpenAI-compatible endpoints (`generativelanguage.googleapis.com`),
+    maps unsupported `reasoning_effort: "max"` to `"xhigh"`, injects Google's
+    documented `extra_content.google.thought_signature = "skip_thought_signature_validator"`
+    on cross-provider assistant `tool_calls` lacking a signature, and wraps
+    non-JSON-object `function.arguments` strings (e.g. Codex `apply_patch`) in
+    `{"input": ...}`.
+  - SLOC total re-pinned to `47621` in `scripts/check_sloc.py` with no hotspot
+    changes.
+
+- Removed `minimax,MiniMax-M4` from the shared fallback chain and off the
+  `glm-workers.json` primary, seated it on `config.json` and `config-auth.json`
+  strictly behind both Z.AI tiers (`zai,glm-5.4` -> `zai,glm-5.3-flash` ->
+  `minimax,MiniMax-M4`) so primary sessions fall over to M4 only when Z.AI is
+  out (keeping it direct-only on `glm-workers.json` and absent from
+  `ocr-reviewers.json`), and restored `minimax,MiniMax-M3.1-Flash` as the
+  flat-rate task-worker primary and shared cloud tier ahead of `zai,glm-5.4`
+  (~15-17x more tokens per MiniMax quota unit than M4). Live calibration on the
+  legacy MiniMax Token Plan Max measured the M4 budget at ~$3.20/5h (~$32/week)
+  versus ~$10.90/5h (~$109/week) on M3.1-Flash. Also fixed `derive()` in
+  `scripts/ccr_fallback_policy.py` to overwrite `ccr-primary` on primary
+  rotation instead of preserving a stale alias via `setdefault`. The governed
+  five-route shared chain is now `zai,glm-5.3-flash`,
+  `minimax,MiniMax-M3.1-Flash`, `zai,glm-5.4`, `gemini-api,gemini-4-hydrogen`
+  (last cloud fallback ahead of local because it is paid per query), and the
+  resident `local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4` server on
+  `127.0.0.1:8082` (it replaced `local27,qwen3.8-27b-mxfp4` as the final
+  crawl-back on 2026-12-04; the 27B provider stays registered for explicit
+  pins); `glm-workers.json` defaults to `minimax,MiniMax-M3.1-Flash`,
+  `config.json`/`config-auth.json`/`ocr-reviewers.json` keep `zai,glm-5.4`,
+  and the policy integrity pin is
+  `e620d19b0f4d8a5dfd84a1b82da80cbbc8fbd733cb7db016d6f657ce53b2f1f0`
+  (current after the M4 promotion above).
+  Evidence: `evidence/m4-judgment-direct-only-20261204.md`.
+
+- Removed `strata-b550,qwen3.8-flash-next-coder` from the automatic shared
+  chain to uplift the sub-agent floor. Strata is a one-in-flight FIFO server
+  with a 16384-token context and cannot hold the observed 77K-token worker
+  shape; `local27,qwen3.8-27b-mxfp4` has 262144 context and remains the free
+  crawl-back. The Strata provider stays registered but unrouted, so an
+  explicit pin still resolves. The five-route chain is
+  `gemini-api,gemini-4-hydrogen`, `minimax,MiniMax-M4`, `zai,glm-5.3-flash`,
+  `zai,glm-5.4`, and `local27,qwen3.8-27b-mxfp4`; the policy integrity pin is
+  recomputed to
+  `69ba4874956bfe4b68f83acfcac8d04d0505fb583b4466a68437d244d3bf55ef`.
+  Verification: `ruff check` on both owned script files passes (exit 0), and
+  all 45 `PolicyTests` in the fallback-policy suite pass (exit 0) under
+  `uv run --no-project python -m unittest discover -s scripts -p
+  'test_ccr_fallback_*.py' -k PolicyTests`; the sandboxed worker could not
+  bind the suite's `127.0.0.1` test listeners (7 tests, 10 setUp errors), so
+  the exact discover command and the live routing surface remain unverified
+  here. Evidence: `evidence/strata-floor-removal-20261204.md`.
+- Replaced the M4-first shared chain with a per-use routing design. The shared
+  chain is now `gemini-api,gemini-4-hydrogen`, `minimax,MiniMax-M4`,
+  `zai,glm-5.3-flash`, `zai,glm-5.4`, and `local27,qwen3.8-27b-mxfp4`.
+  The main, auth, and OCR consumers keep `zai,glm-5.4` as their primary; the
+  worker consumer `glm-workers.json` uses `minimax,MiniMax-M4` as its primary
+  and adds `zai,glm-5.3-flash` as its only additional route.
+  `minimax,MiniMax-M3.1-Flash` is removed from every route and from the
+  `minimax` provider's model list, and that provider gains a `modelMap` that
+  rewrites an explicit `MiniMax-M3.1-Flash` pin onto `MiniMax-M4`, because
+  dispatch matches provider names rather than model membership. The `zai`
+  `modelMap` no longer rewrites `glm-5.3-flash`, so that model is a real route
+  rather than an alias for `glm-5.4`; `glm-5.3` and `glm-5.3-flashx` are still
+  rewritten onto `glm-5.4`. The policy integrity pin is recomputed for the
+  latest five-route body (see the Strata removal above).
+  Verification: `uv run --no-project python -m unittest discover -s scripts
+  -p 'test_ccr_fallback_*.py'` passes 52 tests (OK, exit 0),
+  `uv run --no-project ruff check scripts/ccr_fallback_policy.py
+  scripts/test_ccr_fallback_policy.py` passes (exit 0), and
+  `uv run --no-project python scripts/ccr_fallback_policy.py preflight --json`
+  exits 0 with no failures. `sync --json` changed all four consumers,
+  `check --json` reported `changed: []`, and idle-gated restarts of the main,
+  worker, auth, and ocr listeners all reported health true. Live served-model
+  proof: port 3457 served `MiniMax-M4` for the worker route, port 3456 served
+  `glm-5.3-flash` for `zai,glm-5.3-flash`, and an explicit
+  `minimax,MiniMax-M3.1-Flash` pin served `MiniMax-M4`.
+  A dispatch-level M3-family guard in `canonical_model_name`
+  (`src/router/dispatch.rs`) closes the alias hole that the single
+  `MiniMax-M3.1-Flash` `modelMap` key cannot cover: an M3-family request
+  resolves to `MiniMax-M3.1-Flash` only when the provider lists that id in
+  `models`, otherwise to the provider's first configured model, or to the
+  requested name when the provider has no models. A provider-level `modelMap`
+  still resolves first and wins over the guard, so the governed provider's
+  explicit `MiniMax-M3.1-Flash` pin keeps its rewrite while `MiniMax-M3`,
+  `minimax-m3`, `MiniMax-M3.1`, and `MiniMax-M3.1-Flash-Preview` now resolve
+  to `MiniMax-M4` instead of serving the removed model.
+  The dispatch canonicalization tests moved to
+  `src/router/dispatch/tests.rs` to hold `src/router/dispatch.rs` at 1818
+  nonblank lines, and the Rust SLOC ratchet is re-pinned to a measured total
+  of 47288 with a dated 2026-12-04 comment naming the guard and the test
+  split. The default offline quality matrix passes all 12 checks on this
+  change. Live served-model proof on the new binary through port 3456: the
+  four M3-family aliases above plus `MiniMax-M4` all served `MiniMax-M4`, and
+  `zai,glm-5.3-flash` served `glm-5.3-flash`. The worker, main, and auth
+  listeners run that binary; the ocr listener never went idle for a restart
+  and still runs the previous one. Evidence:
+  `evidence/routing-per-use-redesign-20261204.md`; the superseded M4-first
+  qualification stays in `evidence/minimax-m4-qualification-20261204.md`.
+- Added `gemini-api,gemini-4-hydrogen` as a cloud fallback behind MiniMax in
+  the shared chain; the 2026-12-04 per-use redesign moved it to the front of
+  that chain. The provider uses the Gemini Developer API's
+  OpenAI-compatible endpoint and leaves `reasoning_effort` dynamic per request;
+  it sets no transformer and no static `force_reasoning_effort`. Verification:
+  `uv run --no-project python -m unittest discover -s scripts -p
+  'test_ccr_fallback_*.py'` passes 51 tests, and
+  `uv run --no-project ruff check scripts/ccr_fallback_policy.py
+  scripts/test_ccr_fallback_policy.py` passes. Live qualification:
+  `ccr-fallback-policy preflight --json` returned `gemini-api` ok 200,
+  `sync --json` updated all four consumers, `check --json` returned
+  `changed: []`, and idle-gated restarts of main, worker, auth, and ocr all
+  reported health true. An explicit router request served
+  `gemini-4-hydrogen` with text `OK`.
+- Removed `deepseek,deepseek-flash` and `meta,muse-spark-1.3` from the shared
+  chain for now to reduce fallback noise. Their provider definitions and
+  credentials remain registered but unrouted, so a dated re-approval restores
+  them without rewiring keys. The chain was Z.AI, MiniMax, Gemini, Strata,
+  and local27 across all four consumers, reordered as described above by the
+  2026-12-04 per-use redesign; preflight reports `ok: true` with DeepSeek and
+  Meta in `registered_not_routed`.
+- Added strict exact-model routing so a caller can require the model it named
+  and fail instead of falling back. A request opts in with the
+  `x-ccr-strict-model: true` header or a `strict:provider,model` model string;
+  `Router.strictDirect: true` makes every explicit route on the listener
+  strict. A strict request collapses the candidate list to the resolved
+  `provider,model` route, so a 429 or 5xx cannot be answered by MiniMax or
+  another fallback tier; same-tier retries and retry sweeps still retry the
+  same model. Bare model ids resolve through `modelAliases` first, and a strict
+  request that names no route fails with 400 instead of using the default
+  chain. `strictDirect` and `ignoreDirect` are rejected together at config
+  load. Responses on the strict path carry `x-ccr-strict-model: true`.
+  Verification: `cargo test --all-features --locked --test test_routing strict_`
+  passes 15 tests, including in-list pins, 429 fail-closed behavior, the
+  `strict:` prefix, alias resolution, `strictDirect`, and the config-load
+  conflict.
+- Made delegation and receipt discipline tool-enforced. The `ah-require-toolbelt`
+  PreToolUse gate blocks raw shell that duplicates a cataloged tool, `ah search`
+  and `ah tool` expose retrievable definitions, and `agent-receipts` records
+  parent/child provenance with a Stop hook that blocks unreceipted changes. The
+  worker guides now keep the split in briefs and receipts instead of emitting a
+  visible decomposition ledger or policy markup.
+- Recorded the served model and reasoning volume per request. `record_usage`
+  now carries the canonicalized wire model and the provider-reported reasoning
+  token count, and emits one log line per call naming tier, served model, input,
+  cached input, output, and reasoning, so an operator can prove which model
+  answered instead of inferring it from the requested route. Adds
+  `ccr_reasoning_tokens_total{tier}` and
+  `ccr_served_model_requests_total{tier,served_model}`; reasoning is counted as
+  a labeled subset of output and is never subtracted from it. The metrics are
+  in-process Prometheus counters and reset on restart; they are not persisted.
+  The existing `x-ccr-tier` response header and `/v1/usage` are unchanged.
+- Closed the last path that still served GLM-5.3, and forced every governed
+  lane onto GLM-5.4. `Provider.models` turned out to be an advertisement
+  rather than an access control: an explicit client pin such as
+  `zai,glm-5.3` was dispatched to that provider with that model id on the
+  wire, and the retired model answered it. Measured on the live listener,
+  `zai,glm-5.3`, `zai,glm-5.3-flash`, and `zai,glm-5.2` were each answered by
+  the named upstream model, and the OCR review poller was running its
+  `glm-5-3-flashx` profile against `zai,glm-5.3-flash`.
+  `Provider.model_map` is the new mechanism: a per-provider map from a
+  requested model id onto the upstream model id, deserialized from the JSON
+  key `modelMap`, applied in `canonical_model_name` before the built-in
+  MiniMax pinning. That function is the single place the wire model id is
+  chosen for the OpenAI passthrough, the Anthropic-compatible, and the
+  Responses protocol paths. Load-time validation rejects a map target the
+  provider does not list and rejects an entry that maps a model onto itself.
+  The deployed Z.AI provider now carries
+  `{"glm-5.3": "glm-5.4", "glm-5.3-flash": "glm-5.4", "glm-5.3-flashx": "glm-5.4"}`,
+  and every consumer primary moved to `zai,glm-5.4`: the scoped worker drops
+  its MiniMax primary and the OCR lane drops its OpenRouter primary, while
+  MiniMax and OpenRouter stay in the shared chain and as a direct-only seat,
+  so an exhausted Z.AI window degrades a lane instead of ending it. The OCR
+  review poller pin moved to `zai,glm-5.4` to match. Verification: with the
+  installed binary and a mock upstream that records the model field it
+  received, requests for `zai,glm-5.3`, `zai,glm-5.3-flash`,
+  `zai,glm-5.3-flashx`, and `zai,glm-5.4` all arrived as `glm-5.4`; all four
+  listeners report `ok` and advertise `glm-5.4` only. Evidence:
+  `evidence/glm54-cutover-20261123.md`.
+- Made `zai,glm-5.4` the canonical Z.AI coding-plan model in the governed
+  fallback policy, superseding GLM-5.3 and GLM-5.3 Flash. The `config.json`
+  and `config-auth.json` primaries now serve `zai,glm-5.4`, the shared Z.AI
+  chain tier moved from `zai,glm-5.3-flash` to `zai,glm-5.4` for the worker
+  and OCR lanes, and the `zai` provider registers `glm-5.4` next to the
+  superseded ids, which stay registered but unrouted so a dated re-approval
+  restores them without rewiring credentials. Derived aliases follow the
+  tiers: the bare `glm-5.4` id and the stable `ccr-primary` handle point at
+  `zai,glm-5.4`, and a stale `glm-5.3` alias is dropped rather than left
+  pointing at a route the router no longer serves. GLM-5.4 was qualified
+  live on the exact Responses endpoint CCR uses: a two-color PNG probe
+  returned `left=red, right=blue` and `left=green, right=yellow`, while
+  `glm-5.3` answered the same image with a text-only refusal. Evidence:
+  `evidence/glm54-vision-qualification-20261123.md`. The Codex catalog
+  builder now takes its metadata donor from the `glm-5.4` entry and retires
+  the GLM-5.3 slugs; a live catalog without a real `glm-5.4` entry fails the
+  sync with a structured error instead of cloning GLM-5.3's context window
+  and modalities onto a slug nobody measured. The machine policy integrity
+  pin is recomputed to
+  `b90d82e5dcc12ea370fd11551466e0219f04e6ae4582f0f4863a2d5f0b768104`.
+- Cordoned `tetra-vllm` as registered but unrouted for the GLM-5.4 rollout.
+  The provider definition, credential reference, single-flight limits, and
+  prepared tunnel assets remain intact, but no generated consumer route can
+  dispatch to Tetra until live host authorization, the SSH tunnel, credential
+  resolution, and endpoint health are restored together. This avoids making a
+  currently unavailable guest endpoint the final route behind the new primary.
+- Added an objective per-model benchmark harness for the local CCR HTTP API.
+  `python3 scripts/ccr_model_benchmark.py --models zai,glm-5.4` sends a fixed
+  five-scenario suite (exact instruction following, strict JSON conformance, a
+  deterministic Python bug fix whose returned snippet is executed locally, a
+  multi-step arithmetic word problem, and a two-color vision question) to an
+  explicit route, repeats it, and writes one scorecard per route to
+  `build/reports/model-benchmark/<slug>.json`. Each run records pass or fail,
+  TTFT, wall time, output and input tokens, error class, and output text
+  length; each route aggregates accuracy, median TTFT, median wall time,
+  tokens per second, stability, and failure rate, with correctness kept
+  separate from speed. The vision scenario is skipped with an explicit reason
+  for routes that are not declared vision-capable, the code-fix scenario is
+  skipped under `--no-exec` instead of executing returned snippets, and
+  `--dry-run` parses the whole suite without contacting the router. The
+  harness is Python standard library only, changes no Rust, routing, or
+  configuration, and its offline tests run inside the existing Python helper
+  gate. It measures this fixed suite on this machine and network path; it does
+  not measure general model quality and does not prove which route suits a
+  real workflow.
+- Recorded tier provenance in the per-model benchmark harness so a scorecard
+  no longer credits fallback output to the requested model. The transport now
+  captures the `x-ccr-tier` and `x-ccr-rate-limited-tiers` response headers
+  that CCR already emits, every run record and every serialized scorecard run
+  carries them, and each route's scorecard gains a `summary.tier_provenance`
+  block with the requested provider, the counts of runs served by another
+  provider, the counts of runs that observed rate limited tiers, the
+  combined contaminated-run count, the served-tier histogram, and a `clean`
+  flag that is true only when no run was contaminated and every attempted run
+  reported its served tier. A run with no served tier is counted as unknown
+  provenance rather than as a fallback, and the exit code contract and the
+  scorecard schema are unchanged, because the new fields are additive. A
+  clean per-model comparison should use a single-tier listener or inspect
+  the served-tier fields: a multi-tier listener answers the requested model
+  only while that model serves the request, so accuracy measured across a
+  fallback window describes the chain that served it rather than the
+  requested model.
+- Exposed Qoder lane fields in `ccr-rust workers list` and `workers show`.
+  List entries and show detail now carry `engine`, `served_route`,
+  `model_identity`, `qoder_primary_requested`, `qoder_bypass_reason`, and
+  `qoder_attempt_outcome` from the saved launcher receipt; absent fields, or
+  fields with unexpected types, stay `null`, so legacy receipts keep working.
+  Human output adds one compact `Qoder:` line that names served, fallback,
+  bypass, requested, not-requested, recorded, or not-recorded lane state, and
+  list output annotates runs only when Qoder evidence exists. These are
+  recorded receipt values, not live provider verification.
+- Extended `ccr-worker-usage` telemetry for Qoder outcomes and interactive
+  Codex parents. `qoder_lane` counts receipts with a non-empty
+  `qoder_primary_attempt` as `attempted`; `served` counts an attempt whose
+  receipt records `engine` as `qoder` or a `served_route` that is `qoder` or
+  `qoder`-prefixed (begins with `qoder,`), and `fell_back` counts every other
+  attempted receipt, so `attempted` equals `served` plus `fell_back`.
+  `outcome:<value>` counters preserve the recorded attempt outcome, `attempted`
+  remains the total attempt count, and `eligible_not_attempted` covers receipts
+  that requested Qoder without recording an attempt or bypass reason. A Qoder
+  success bypasses the listener, so listener tier counters cannot show it. The
+  opt-in `--parent-sessions --sessions-root` mode scans local Codex JSONL
+  rollouts from `codex-tui` originators and reports per-session cwd, turns,
+  tool and shell calls, `codex-ccr-worker` and `create_thread` launches,
+  ledger-bearing assistant messages, and a `native_child` flag derived from the
+  first `task_started` event: a `user` `turn_attribution.turn_trigger` marks a
+  root parent, while an absent or null trigger marks a native child. Aggregates
+  add `root_parent_sessions`, `native_child_sessions`, and
+  `native_child_tool_calls`; `sessions` still counts every selected `codex-tui`
+  rollout, and `sessions_with_no_worker_launch` counts only root parents, so
+  `create_thread` child rollouts are no longer mistaken for roots. It is
+  metadata-only and never stores or prints user prompt text.
+- Closed the parent-only escape hatches in the worker-delegation contract:
+  path, symbol, and entry-point discovery is a bounded read-only worker brief,
+  source audit, patch authoring, test running, log and evidence collection,
+  and drafting findings are worker work, every actionable user turn starts a
+  fresh split before progress-making tools, and `Parent-only:` is an explicit
+  closed list.
+  `create_thread` and native Codex child tasks are never a delegation
+  mechanism; `Workers:` means `codex-ccr-worker` or the named judgment tier.
+  Qoder ineligibility selects another worker lane instead of parent work:
+  command-requiring verify or repair briefs pass `--no-qoder-primary`, while
+  offline source audits and scoped patch generation use Qoder first. The
+  doc-enforcement tests pin the new wording.
+- Added Qoder bypass-reason reporting to `ccr-worker-usage`: it aggregates each
+  receipt as `qoder_bypass_reasons` in text and JSON output. A Qoder attempt is
+  reported as `attempted`; otherwise the launcher's bypass reason is used, and
+  legacy receipts without attempt or reason evidence are `not_recorded`.
+- Documented the private split contract in the worker-delegation guides and
+  shared fallback policy: the split lives in briefs and receipts, never in the
+  conversation; mixed tasks split into a network fetch, offline Qoder analysis
+  or exact-path scoped writes, and parent acceptance. The Qoder lane is stated
+  uniformly as `DeepSeek-Flash` / `dfmodel`.
+- Updated the documented launcher-level Qoder primary to DeepSeek V4.1 Flash:
+  `DeepSeek-Flash` / `dfmodel`, with maximum reasoning. The launcher owns this
+  identity and strict model-usage validation; it remains outside shared fallback
+  policy.
+- Added Elliot's Tetra vLLM service as the final shared rescue tier behind
+  local27. The OpenAI-compatible endpoint stays loopback-only on Tetra and is
+  reached through a KeepAlive LaunchAgent that owns the named SSH forward
+  `127.0.0.1:18317 -> tetra:127.0.0.1:8317`. The governed provider is
+  single-flight, non-thinking, and injects a missing 32768-token output limit;
+  it never claims ownership of the remote guest engine.
+- Documented the installed launcher-level Qoder primary lane for scoped
+  worker delegation. Fresh offline briefs and offline read-only resumes first
+  request Qoder `Qwen4-Max-Preview` (`qmodel_latest`) with maximum reasoning;
+  clean results bypass CCR while every other path retains the governed
+  MiniMax-first `Router.tiers` chain. Qoder deliberately remains outside shared
+  fallback policy because it is an agent CLI, not an HTTP provider. It has no
+  synthetic attempt-count budget; local concurrency, task deadlines, explicit
+  opt-out, and real provider errors govern execution.
+- Extended the launcher-level Qoder lane to narrowly scoped writes. With
+  `--write-workspace` plus one or more `--owned-path` declarations, the
+  launcher runs Qoder in an isolated git worktree with Read/Glob/Grep/Write/
+  Edit, no Bash or network, and copies only the declared paths back;
+  out-of-scope or deleted paths are rejected and the worker falls back to the
+  MiniMax-first chain. Read-only briefs keep the original Read/Glob/Grep
+  contract, and parent Qoder Agent SDK environment variables are sanitized
+  before the CLI starts.
+- Documented the opt-in judgment tier for delegated sub-agents: Gemini 4 Argon
+  through the Antigravity CLI (`agy`), separate from the bulk
+  `codex-ccr-worker` lane. The tier sits outside `Router.tiers` and the shared
+  fallback policy, is pinned per call by model and effort, and leaves the
+  decision with the parent; it is not a bulk work tier. The code-review bot's
+  Gemini 3.8 Flash (`gemini-3-8-flash`) profile is being retired, and Gemini 4
+  Argon is not a substitute for that review volume. Availability and
+  schema-constrained output were live-qualified on 2026-10-24.
+
+- Fixed long-context turns failing every tier when the primary is rate-limited.
+  A provider's `maxInflightTokens` budget was applied as a hard per-request
+  ceiling, so a request larger than the whole budget (for example a 675K-token
+  Codex turn against MiniMax's 250K collision budget) was refused locally even
+  when the route was idle; with Z.AI's 5-hour window exhausted and the smaller
+  tiers unavailable, every sweep failed and the client got a 503 that ended the
+  turn. Admission now lets an oversized request run alone when nothing is
+  reserved on that route, and the solo reservation blocks concurrent acquires
+  until it completes. Live-qualified on the main listener: a 308,594-token
+  request was admitted on the first MiniMax attempt and returned 200 in 27s.
+
+- Removed MiniMax's static prefill-token budget and stopped cross-tier
+  rate-limit pacing from stalling deferred work. The 250K `maxInflightTokens`
+  budget (briefly 1.2M) assumed deferred large prefills could fall into a
+  healthy chain; while Z.AI's 5-hour window was exhausted, deferral became
+  queueing and 400-560K Codex turns serialized MiniMax behind one request.
+  The governed MiniMax provider now has no token budget: count AIMD bounds
+  request concurrency, and a sweep with any admission-deferred route uses the
+  jittered base cooldown instead of another tier's rate-limit window.
+  Rate-limited tiers keep their own per-route backoff.
 - Stopped dropping the tail of a streamed tool call. The Anthropic-upstream to
   chat-completions translation discarded every frame that arrived after the
   upstream `message_stop` or a `[DONE]` marker, and never called the decoder's
@@ -944,8 +1388,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The optional sindexer integration is pinned to its reviewed task-aware
   embedding-prefix release on `main`.
 
-### Added
-
 - **Quickstart-oriented documentation** — README restructured around a
   two-minute quickstart, installation (source + Docker), usage examples, and a
   troubleshooting FAQ. New `examples/` directory with minimal and multi-tier
@@ -999,8 +1441,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Provider request transformations** — Both `glm` and `minimax` transformers now include
   `transform_request` methods that strip Anthropic-specific passthrough fields (`metadata`,
   `anthropic-beta`, `anthropic-version`) to ensure clean upstream requests.
-
-### Changed
 
 - **Rust dependency security refresh** — Updated `quinn-proto`,
   `crossbeam-epoch`, `anyhow`, and `memmap2` to patched releases and added a
@@ -1094,8 +1534,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   responses that already include `reasoning_content` in the OpenAI format, merging legacy
   `` tag extractions with modern API responses when both are present.
 
-### Added
-
 - **LongCat Thinking response normalization** — Added a `longcat-thinking`
   transformer and changed native Anthropic response dispatch to apply response
   transformers before strict deserialization. This lets CCR-Rust normalize
@@ -1114,8 +1552,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to opt into worker access from other machines.
 - **`--pyright-root` flag for MCP daemon** — Sets the project root for Pyright workspace
   preparation. Gated: tool only registers when the flag or `PYRIGHT_PROJECT_ROOT` env var is set.
-
-### Fixed
 
 - **Security dependency refresh** — Pinned `openssl` to `0.10.80`, `rand`
   to `0.8.6`, and upgraded `ratatui` to `0.30.0` so the router lockfile can

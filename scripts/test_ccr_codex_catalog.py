@@ -14,14 +14,29 @@ class CodexCatalogTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.path = self.root / "catalog.json"
+        self.policy: dict[str, object] = {
+            "version": 1,
+            "routes": [
+                "zai,glm-5.4",
+                "minimax,MiniMax-M3.1-Flash",
+                "deepseek,deepseek-flash",
+            ],
+            "consumers": {
+                "config.json": {"direct_routes": ["holo4,holo4-35b-a3b"]},
+                "glm-workers.json": {
+                    "direct_routes": ["sensenova-vision,sensenova-6.8-flash-lite"]
+                },
+            },
+        }
         self.source: dict[str, object] = {
-            "slug": "glm-5.3",
-            "id": "glm-5.3",
-            "model": "glm-5.3",
-            "displayName": "GLM 5.3",
-            "display_name": "GLM 5.3",
+            "slug": "glm-5.4",
+            "id": "glm-5.4",
+            "model": "glm-5.4",
+            "displayName": "GLM 5.4",
+            "display_name": "GLM 5.4",
             "description": "source",
             "context_window": 1048576,
+            "input_modalities": ["text", "image"],
             "supports_parallel_tool_calls": True,
         }
         self.write_catalog([self.source])
@@ -33,37 +48,100 @@ class CodexCatalogTests(unittest.TestCase):
         retired = [
             {**self.source, "slug": slug, "id": slug} for slug in catalog.RETIRED_SLUGS
         ]
-        self.write_catalog([self.source, *retired])
+        stale = {
+            **self.source,
+            "slug": "qwen,qwen3.8-flash",
+            "id": "qwen,qwen3.8-flash",
+            "model": "qwen,qwen3.8-flash",
+        }
+        self.write_catalog([self.source, *retired, stale])
         result = catalog.catalog_sync(
             self.path,
             apply=True,
             snapshot_root=self.root / "snapshots",
             take_snapshot=False,
+            policy=self.policy,
         )
         document = json.loads(self.path.read_text())
         slugs = [entry["slug"] for entry in document["models"]]
         self.assertIn("ccr-primary", slugs)
+        self.assertIn("glm-5.4", slugs)
+        self.assertIn("zai,glm-5.4", slugs)
         self.assertIn("minimax,MiniMax-M3.1-Flash", slugs)
-        self.assertIn("qwen,qwen3.8-flash", slugs)
-        self.assertIn("qwen,qwen3.8-max", slugs)
-        self.assertIn("qwen,deepseek-v4.1-flash-1017", slugs)
-        self.assertIn("qwen,deepseek-v4.1-flash", slugs)
+        self.assertIn("MiniMax-M3.1-Flash", slugs)
+        self.assertIn("deepseek,deepseek-flash", slugs)
+        self.assertIn("deepseek-flash", slugs)
+        self.assertIn("holo4,holo4-35b-a3b", slugs)
+        self.assertIn("sensenova-vision,sensenova-6.8-flash-lite", slugs)
+        # Retired checkpoints are no longer served by the policy and must not
+        # be re-added by a stale hardcoded target list.
+        self.assertNotIn("qwen,qwen3.8-flash", slugs)
+        self.assertNotIn("qwen,deepseek-v4.1-flash", slugs)
+        # 2026-11-23: GLM-5.4 supersedes GLM-5.3 and GLM-5.3 Flash, so their
+        # slugs are retired rather than advertised as routes.
+        self.assertNotIn("glm-5.3", slugs)
+        self.assertNotIn("zai,glm-5.3", slugs)
+        self.assertNotIn("glm-5.3-flash", slugs)
+        self.assertNotIn("zai,glm-5.3-flash", slugs)
         self.assertNotIn("glm-5.3-flashx", slugs)
         self.assertNotIn("MiniMax-M3.1-Flash-Preview", slugs)
         self.assertNotIn("minimax,MiniMax-M3.1-Flash-Preview", slugs)
         self.assertTrue(result["ok"])
 
+    def test_strata_slugs_declare_their_measured_1m_profile(self) -> None:
+        # The Strata Qwen4-35B server advertises the model's native
+        # 1,048,576-token context with a 99 percent usable margin and no Codex
+        # freeform patch tool. The cloned donor would publish the same window
+        # with no margin and a freeform tool the server does not have.
+        self.source.update(
+            {
+                "effective_context_window_percent": 95,
+                "apply_patch_tool_type": "freeform",
+                "experimental_supported_tools": ["send_user_message_async"],
+            }
+        )
+        self.write_catalog([self.source])
+        self.policy["routes"].append("strata-b550,qwen4-35b-a3b-strata")
+        result = catalog.catalog_sync(
+            self.path, apply=True, take_snapshot=False, policy=self.policy
+        )
+        document = json.loads(self.path.read_text())
+        entries = {entry["slug"]: entry for entry in document["models"]}
+        self.assertTrue(result["ok"])
+        for slug in ("strata-b550,qwen4-35b-a3b-strata", "qwen4-35b-a3b-strata"):
+            self.assertIn(slug, entries)
+            entry = entries[slug]
+            self.assertEqual(entry["context_window"], 1048576)
+            self.assertEqual(entry["max_context_window"], 1048576)
+            self.assertEqual(entry["effective_context_window_percent"], 99)
+            self.assertIsNone(entry["apply_patch_tool_type"])
+            self.assertIsNone(entry["multi_agent_version"])
+            self.assertEqual(entry["experimental_supported_tools"], [])
+        # Every other slug keeps the donor profile untouched.
+        for slug in ("zai,glm-5.4", "glm-5.4", "minimax,MiniMax-M3.1-Flash"):
+            with self.subTest(slug=slug):
+                self.assertEqual(entries[slug]["context_window"], 1048576)
+                self.assertEqual(entries[slug]["effective_context_window_percent"], 95)
+                self.assertEqual(entries[slug]["apply_patch_tool_type"], "freeform")
+                self.assertEqual(
+                    entries[slug]["experimental_supported_tools"],
+                    ["send_user_message_async"],
+                )
+                self.assertNotIn("multi_agent_version", entries[slug])
+
     def test_check_reports_drift_without_writing(self) -> None:
         before = self.path.read_text()
-        result = catalog.catalog_sync(self.path, apply=False)
+        result = catalog.catalog_sync(self.path, apply=False, policy=self.policy)
         after = self.path.read_text()
         self.assertFalse(result["ok"])
         self.assertTrue(result["changes"])
         self.assertEqual(before, after)
 
     def test_second_run_is_stable(self) -> None:
-        first = catalog.catalog_sync(self.path, apply=True, take_snapshot=False)
-        second = catalog.catalog_sync(self.path, apply=False)
+        first = catalog.catalog_sync(
+            self.path, apply=True, take_snapshot=False, policy=self.policy
+        )
+        second = catalog.catalog_sync(self.path, apply=False, policy=self.policy)
         self.assertTrue(first["ok"])
         self.assertTrue(second["ok"])
         self.assertEqual(second["changes"], [])
@@ -78,7 +156,9 @@ class CodexCatalogTests(unittest.TestCase):
         )
         self.write_catalog([self.source])
 
-        result = catalog.catalog_sync(self.path, apply=True, take_snapshot=False)
+        result = catalog.catalog_sync(
+            self.path, apply=True, take_snapshot=False, policy=self.policy
+        )
         document = json.loads(self.path.read_text())
         source = next(
             entry
@@ -103,12 +183,14 @@ class CodexCatalogTests(unittest.TestCase):
         )
 
     def test_apply_with_no_changes_neither_snapshots_nor_writes(self) -> None:
-        catalog.catalog_sync(self.path, apply=True, take_snapshot=False)
+        catalog.catalog_sync(
+            self.path, apply=True, take_snapshot=False, policy=self.policy
+        )
         with (
             mock.patch("ccr_codex_catalog.write_catalog") as write,
             mock.patch("ccr_codex_catalog.take_pre_write_snapshot") as snapshot,
         ):
-            result = catalog.catalog_sync(self.path, apply=True)
+            result = catalog.catalog_sync(self.path, apply=True, policy=self.policy)
         self.assertTrue(result["ok"])
         self.assertEqual(result["changes"], [])
         self.assertFalse(write.called)
@@ -116,23 +198,90 @@ class CodexCatalogTests(unittest.TestCase):
 
     def test_missing_source_is_an_error(self) -> None:
         self.write_catalog([])
-        result = catalog.catalog_sync(self.path, apply=True, take_snapshot=False)
+        result = catalog.catalog_sync(
+            self.path, apply=True, take_snapshot=False, policy=self.policy
+        )
         self.assertFalse(result["ok"])
         self.assertIn("source model metadata is absent", result["errors"][0])
 
+    def test_missing_glm54_metadata_is_not_replaced_by_another_profile(
+        self,
+    ) -> None:
+        # 2026-11-23: the donor is glm-5.4. A live catalog without a real
+        # glm-5.4 entry fails the sync instead of cloning GLM-5.3's context
+        # window and modalities onto a slug nobody measured.
+        legacy = {
+            **self.source,
+            "slug": "glm-5.3",
+            "id": "glm-5.3",
+            "model": "glm-5.3",
+            "input_modalities": ["text"],
+        }
+        self.write_catalog([legacy])
+        result = catalog.catalog_sync(
+            self.path, apply=True, take_snapshot=False, policy=self.policy
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("source model metadata is absent", result["errors"][0])
+        document = json.loads(self.path.read_text())
+        slugs = [entry["slug"] for entry in document["models"]]
+        self.assertNotIn("glm-5.4", slugs)
+        self.assertNotIn("zai,glm-5.4", slugs)
+        self.assertNotIn("ccr-primary", slugs)
+        self.assertIn("glm-5.3", slugs)
+
     def test_duplicate_slug_is_rejected(self) -> None:
         duplicate = copy.deepcopy(self.source)
-        duplicate["slug"] = catalog.ENTRIES[0]["slug"]
+        duplicate["slug"] = "ccr-primary"
         self.write_catalog([self.source, duplicate, dict(duplicate)])
-        result = catalog.catalog_sync(self.path, apply=True, take_snapshot=False)
+        result = catalog.catalog_sync(
+            self.path, apply=True, take_snapshot=False, policy=self.policy
+        )
         self.assertFalse(result["ok"])
         self.assertIn("duplicate catalog slug: ccr-primary", result["errors"][0])
 
     def test_malformed_model_entry_is_a_structured_error(self) -> None:
         self.write_catalog([self.source, "not-an-object"])
-        result = catalog.catalog_sync(self.path, apply=True, take_snapshot=False)
+        result = catalog.catalog_sync(
+            self.path, apply=True, take_snapshot=False, policy=self.policy
+        )
         self.assertFalse(result["ok"])
         self.assertIn("every catalog model entry", result["errors"][0])
+
+    def test_sync_includes_consumer_primaries_and_additional_only_routes(self) -> None:
+        self.policy["consumers"]["config.json"] = {
+            "primary": "zai,glm-5.4-primary-only",
+            "additional_routes": ["minimax,MiniMax-M4-Additional-Only"],
+            "direct_routes": ["holo4,holo4-35b-a3b"],
+        }
+        result = catalog.catalog_sync(
+            self.path,
+            apply=True,
+            snapshot_root=self.root / "snapshots",
+            take_snapshot=False,
+            policy=self.policy,
+        )
+        self.assertTrue(result["ok"])
+        document = json.loads(self.path.read_text())
+        slugs = {entry["slug"] for entry in document["models"]}
+        self.assertIn("zai,glm-5.4-primary-only", slugs)
+        self.assertIn("glm-5.4-primary-only", slugs)
+        self.assertIn("minimax,MiniMax-M4-Additional-Only", slugs)
+        self.assertIn("MiniMax-M4-Additional-Only", slugs)
+
+    def test_sync_computes_served_targets_once_per_run(self) -> None:
+        with mock.patch(
+            "ccr_codex_catalog.served_targets", wraps=catalog.served_targets
+        ) as wrapped:
+            result = catalog.catalog_sync(
+                self.path,
+                apply=True,
+                snapshot_root=self.root / "snapshots",
+                take_snapshot=False,
+                policy=self.policy,
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(wrapped.call_count, 1)
 
 
 if __name__ == "__main__":

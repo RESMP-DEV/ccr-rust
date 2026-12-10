@@ -52,7 +52,6 @@ class RunUsage:
     network_allowed: int
     requested_routes: dict[str, int]
     elapsed_seconds_total: float
-    qoder_lane: dict[str, int]
 
 
 @dataclass(frozen=True)
@@ -146,39 +145,6 @@ def run_date(run_dir: Path) -> date | None:
         return None
 
 
-def qoder_requested(status: dict[str, object]) -> bool:
-    if status.get("qoder_primary_requested") is True:
-        return True
-    route = status.get("requested_route")
-    return isinstance(route, str) and (route == "qoder" or route.startswith("qoder,"))
-
-
-def qoder_served(status: dict[str, object]) -> bool:
-    if status.get("engine") == "qoder":
-        return True
-    route = status.get("served_route")
-    return isinstance(route, str) and (route == "qoder" or route.startswith("qoder,"))
-
-
-def summarize_qoder_lane(status: dict[str, object], qoder_lane: Counter[str]) -> None:
-    attempt = status.get("qoder_primary_attempt")
-    if attempt:
-        qoder_lane["attempted"] += 1
-        outcome = attempt.get("outcome") if isinstance(attempt, dict) else None
-        if isinstance(outcome, str) and outcome:
-            qoder_lane[f"outcome:{outcome}"] += 1
-        if qoder_served(status):
-            qoder_lane["served"] += 1
-        else:
-            qoder_lane["fell_back"] += 1
-    elif status.get("qoder_bypass_reason"):
-        qoder_lane[str(status["qoder_bypass_reason"])] += 1
-    elif qoder_requested(status) and status.get("outcome") != "running":
-        qoder_lane["eligible_not_attempted"] += 1
-    else:
-        qoder_lane["not_recorded"] += 1
-
-
 def summarize_runs(runs_dir: Path, days: int) -> RunUsage:
     if days < 1:
         raise ValueError("--days must be positive")
@@ -188,7 +154,6 @@ def summarize_runs(runs_dir: Path, days: int) -> RunUsage:
     outcomes: Counter[str] = Counter()
     profiles: Counter[str] = Counter()
     routes: Counter[str] = Counter()
-    qoder_lane: Counter[str] = Counter()
     read_only = 0
     network_allowed = 0
     elapsed_total = 0.0
@@ -214,7 +179,6 @@ def summarize_runs(runs_dir: Path, days: int) -> RunUsage:
         outcomes[str(status.get("outcome") or "receipt_pending")] += 1
         profiles[str(status.get("timeout_profile") or "unspecified")] += 1
         routes[str(status.get("requested_route") or "unassigned")] += 1
-        summarize_qoder_lane(status, qoder_lane)
         read_only += int(bool(status.get("read_only")))
         network_allowed += int(bool(status.get("network_allowed")))
         elapsed_total += elapsed
@@ -228,7 +192,6 @@ def summarize_runs(runs_dir: Path, days: int) -> RunUsage:
         network_allowed=network_allowed,
         requested_routes=dict(sorted(routes.items())),
         elapsed_seconds_total=round(elapsed_total, 3),
-        qoder_lane=dict(sorted(qoder_lane.items())),
     )
 
 
@@ -502,7 +465,6 @@ def print_usage(
         print(
             f"  requested_routes: {json.dumps(runs.requested_routes, sort_keys=True)}"
         )
-        print(f"  qoder_lane: {json.dumps(runs.qoder_lane, sort_keys=True)}")
         print(
             "  permissions: "
             f"read_only={runs.read_only}, network_allowed={runs.network_allowed}"

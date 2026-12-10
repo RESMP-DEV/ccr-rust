@@ -7,48 +7,25 @@ local helper; this feature does not install or modify it.
 
 ## Agent workflow
 
-Decide delegation by decomposing before exploring. Enumerate the task's pieces
-from the task text, durable instructions, and prior worker reports. If an
-owned path, entry point, or acceptance command is unknown, that unknown is a
-bounded discovery worker brief. Send every piece that can be a bounded work
-order with its own scope, ownership, acceptance check, and finish line. A
-one-piece task is still delegated. Keep only live conversation, credentials or
-another irreversible action, live-service coordination, a parent-harness
-capability no worker lane exposes, final accept/reject/commit/merge authority,
-or cross-piece conflict resolution. Source audit, patch authoring, test
-running, log collection, and evidence gathering are worker work; a Qoder lane
-limitation selects another worker lane, never parent execution. Do not use
-size, file count, elapsed time, or effort already spent as the trigger.
+Decide delegation by decomposing before exploring. Enumerate the task's
+pieces, reading only what the briefs need, then send every piece that can be a
+bounded work order with its own scope, ownership, acceptance check, and finish
+line. A one-piece task is still delegated. Path, symbol, and entry-point
+discovery is a bounded discovery worker brief, not parent exploration: a
+parent grep, a file read for orientation, or broad shell discovery is a
+delegated piece that was not delegated. Source audit, patch authoring, test
+running, log and evidence collection, and drafting findings are worker work
+even when the parent could do them faster. Route judgment-heavy pieces to the
+judgment tier below; send the remaining bounded pieces to a worker.
+Parent-only work is a closed list: live conversation, credentials or other
+irreversible action, live-service coordination, parent-harness-only
+capability, final accept/reject/commit/merge, and cross-piece conflict
+resolution. Do not use size, file count, elapsed time, or effort already
+spent as the trigger.
 
 `create_thread` and native Codex child tasks are never a delegation
 mechanism; `Workers:` means a `codex-ccr-worker` run or the named judgment
 tier.
-
-Write a fresh visible decomposition ledger with three lines at the start of
-every actionable user turn, before any progress-making tool: `Workers:` every
-bounded brief, owned surface, acceptance evidence, and finish line;
-`Parent-only:` the closed list above; and `Terminal budget:` the parent
-terminal actions reserved for constructing briefs, launching workers,
-inspecting their receipts, and performing the named parent-only work. The
-ledger is a work contract, not narration: every parent terminal action maps to
-`Parent-only` or to launching and accepting a worker. An action that maps to
-neither is delegated, not justified.
-
-Delegation starts with the launcher-level Qoder lane for every eligible fresh
-read-only worker, offline read-only resume, and narrowly scoped write. It
-requests Qoder `DeepSeek-Flash` for DeepSeek V4.1 Flash (internal key
-`dfmodel`) with maximum reasoning. Scoped writes must name exact task-owned
-paths, an explicit finish line, and acceptance evidence; Qoder never writes
-production configuration, model routing, credentials, git remotes, or live
-services, never performs destructive cleanup, and runs with no Bash or
-network. A clean, in-scope Qoder result bypasses the Responses listener;
-network authorization, a command-bearing brief, an unsupported write resume, a
-missing owned path, a real provider rate limit, or an out-of-scope write uses
-the governed MiniMax-first chain as another worker lane, never parent
-execution. Qoder ineligibility changes the selected worker lane, never the
-decision to delegate: command-requiring verify or repair briefs pass
-`--no-qoder-primary`, while offline source audits and scoped patch generation
-use Qoder first.
 
 State the split before launching: which pieces are workers, which stay with
 the parent and under which parent-only condition, and why. Launch the workers
@@ -57,14 +34,137 @@ collapse several delegable pieces into one broader interactive pass because
 they share a theme, and do not ask permission to launch a worker the user's
 task already authorizes.
 
+Split the request at the start of every actionable user turn, before any
+progress-making tool. The split is internal launch context: it belongs in the
+briefs you write and in the project receipt, never in the conversation. Each
+brief states its owned surface, its acceptance evidence, its finish line, and
+the parent-only boundary the worker must not cross: live conversation,
+credentials or other irreversible action, live-service coordination,
+parent-harness-only capability, final accept/reject/commit/merge, and
+cross-piece conflict resolution. Answer the user in prose, one sentence on the
+split and one on the outcome; never emit a decomposition, ledger, plan block,
+policy markup, XML, or heading text as an artifact.
+
+Fan out before exploring. Launch every independent brief in one concurrent
+batch before any parent-side read or synthesis; a single-threaded start is a
+defect. Give each brief an explicit harvest deadline sized to the question.
+At that deadline, or when its evidence is sufficient, kill the worker and take
+its saved events, partial report, and salvage record; a partial answer now
+beats a complete answer later. Do not wait for a worker once the decision no
+longer depends on it. New user instructions extend or replace briefs, and
+never collapse an active fan-out into parent-side single-threaded work.
+
+Run nontrivial goals as a campaign. Stage one is research: many concurrent
+workers, each with one question and one source universe, local evidence first
+(memory leaves, rollout summaries, `evidence/` receipts, session rollouts) and
+online research as its own lane. A research brief names its question, its
+source universe, and the citations it must return; it does not need exact file
+paths, because finding the evidence is the work. Stage two is a concrete build
+plan synthesized from that evidence, with owned paths, interfaces, and
+acceptance commands. Stage three is implementation fan-out against the plan,
+where exact owned paths and acceptance evidence are mandatory. Do not answer
+your own research questions single-threaded, and do not write a plan without
+local evidence.
+
+Every parent terminal action maps to `Parent-only` or to launching and
+accepting a worker. An action that maps to neither is delegated, not
+justified. While workers run, the parent may prepare independent briefs or
+wait; it may not silently take over a delegated piece. At synthesis, cite
+each worker run beside the parent's independent verification and record the
+consolidated result in the project receipt.
+
+Delegation runs every worker on the governed MiniMax-first CCR chain; there is
+no separate launcher-level primary. A read-only brief runs the Codex engine
+under the `:read-only` permission profile: no filesystem writes, and no network
+unless the parent and the invocation both authorize `--allow-network`. A brief
+launched with `--write-workspace` and one or more `--owned-path` declarations
+names the exact files a scoped write may touch; the declaration is validated
+against `--cwd`, recorded in the receipt, and reported back as
+`owned_changed_paths` for parent verification, so it is a receipt contract and
+not a sandbox, and the parent runs the acceptance command and inspects the
+diff. The chain has no synthetic attempt-count budget; local concurrency, task
+deadlines, explicit opt-out, and real provider errors govern execution.
+Provider failure changes the selected worker tier, never the decision to
+delegate, and a delegated piece stays a worker brief, never parent execution.
+Provider selection is governed solely by `Router.tiers`; no agent CLI is a
+routing tier.
+
+## Judgment-tier sub-agents
+
+Antigravity CLI (`agy`) judgment models, pinned per call to `gemini-4-neon-high`
+(`Gemini Models` quota) or `claude-opus-5-5-high` (`Claude and GPT models`
+quota), form the opt-in judgment tier for delegated sub-agents; it is a
+judgment tier, not a bulk work tier.
+Use it for bounded review, architecture and tradeoff analysis, adjudicating
+ambiguous or conflicting evidence, wording or taste review while Opus is
+unavailable through Claude Code, and independent verification. Keep
+implementation volume, mechanical edits, and broad searches on the bulk
+worker lane. The two judgment models draw from separate weekly and 5-hour
+quota buckets, so select between `gemini-4-neon-high` and `claude-opus-5-5-high`
+by task fit and live `agy usage` headroom (or run one bounded call on each
+when an independent two-model check is warranted). It is a delegation tier,
+not a CCR route: it never enters `Router.tiers` or the shared fallback policy,
+so it cannot silently become a fallback or consume worker capacity. Pin the
+model per call without a conflicting `--effort` flag (`gemini-4-neon-high` or
+`claude-opus-5-5-high`; Argon is not a routing target), pass
+`--disable-slash-commands`, set an explicit print timeout with a unit, and
+treat the structured report as evidence; the parent keeps the decision and
+final integration.
+
+The code-review bot's Gemini 3.8 Flash (`gemini-3-8-flash`) profile is being
+retired; neither Gemini 4 nor Opus 5.5 is a substitute for that bulk review
+volume.
+
+`agy` is a local Antigravity CLI, not a CCR helper. On the maintainer's Mac it
+is `~/.local/bin/agy`. Check availability, the current model catalog, and live
+headroom across both quota buckets before use:
+
+```bash
+command -v agy
+agy models | rg '^(gemini-4-neon|claude-opus-5-5)'
+agy usage
+```
+
+Select the model explicitly; the interactive default is not a policy.
+`gemini-4-neon-high` (`Gemini Models` quota) and `claude-opus-5-5-high`
+(`Claude and GPT models` quota) are the two judgment-tier pins, and both ids
+already encode `-high`, so do not add a conflicting `--effort` flag (it exits 1
+as a conflicting tier). `--print-timeout=0` waits indefinitely, so pass an
+explicit timeout with a unit, and pass `--disable-slash-commands` so prompt
+tokens like `/goal` or `/btw` are not expanded by print mode. Do not use this
+tier as a parallel bulk fleet; keep judgment calls bounded and sequential
+unless the parent explicitly authorizes a small fan-out. A bounded judgment
+call uses the same brief contract and a schema for the report:
+
+```bash
+agy --model gemini-4-neon-high --disable-slash-commands \
+  --output-format json --json-schema /path/to/schema.json \
+  --print-timeout=600s --prompt "$brief"
+
+agy --model claude-opus-5-5-high --disable-slash-commands \
+  --output-format json --json-schema /path/to/schema.json \
+  --print-timeout=600s --prompt "$brief"
+```
+
+Run the call in a disposable worktree when the judgment must not write; do not
+add `--dangerously-skip-permissions` for parent-driven judgment calls. That
+flag belongs to the review bot's disposable automated worktrees. The
+schema-validated `structured_output` is the report; the CLI envelope's prose is
+not a decision. The `ah tool agy` manifest records both `gemini-4-neon-high`
+and `claude-opus-5-5-high` as verified live on 2026-12-02 and records that a
+conflicting `--effort` alongside either model id exits 1. This qualifies
+availability and structured output, not judgment quality.
+
 ## Brief contract
 
-Every brief is mechanically executable and states one bounded outcome, the
-exact owned files or surface, the exact acceptance command or commands, the
-report evidence the worker must produce, and an explicit stop condition. A
-brief that leaves the worker to choose a scope, locate the right files, or
-weigh cross-piece tradeoffs is not a brief: the parent splits it further or
-keeps it. Ambiguity is never delegated.
+Every build brief is mechanically executable and states one bounded outcome,
+the exact owned files or surface, the exact acceptance command or commands,
+the report evidence the worker must produce, and an explicit stop condition. A
+build brief that leaves the worker to choose a scope, locate the right files,
+or weigh cross-piece tradeoffs is not a brief: the parent splits it further or
+keeps it. A research brief is different: it names one question and one source
+universe, and locating the evidence inside that universe is the worker's job,
+not a scope defect. Ambiguity about the deliverable is never delegated.
 
 The worker executes exactly one brief. It does not decide whether it is a
 worker, does not re-plan the parent task, and does not decompose its own
@@ -125,6 +225,23 @@ BRIEF
 codex-ccr-worker --cwd "$PWD" --read-only --output "$run/result.txt" \
   "$brief" \
   >"$run/relay.jsonl" 2>"$run/launcher.stderr"
+```
+
+For a narrowly scoped write, declare every writable path; the declaration is
+validated against the workspace and reported back as `owned_changed_paths` for
+parent verification:
+
+```bash
+write_brief=$(cat <<'BRIEF'
+<task>Repair the two owned files and run the named check.</task>
+<instructions>Edit only src/module.rs and src/module_test.rs; stop after the check.</instructions>
+<report>Return the diff summary, check exit code, and non-claims.</report>
+BRIEF
+)
+codex-ccr-worker --cwd "$PWD" --write-workspace \
+  --owned-path src/module.rs --owned-path src/module_test.rs \
+  --output "$run/result.txt" "$write_brief" \
+  >"$run/relay.jsonl" 2>"$run/launcher.stderr"
 
 ccr-rust workers list --limit 5
 ccr-rust workers show RUN
@@ -168,25 +285,32 @@ receipt directories are unavailable. Listener counters are in-memory and reset
 on restart, while receipt history remains local and private. A requested route
 is still not proof of the served upstream route.
 
-Qoder work is visible only in launcher receipts when Qoder serves a brief,
-because a Qoder success bypasses the CCR listener and never increments its
-per-tier request counters. `qoder_lane` counts every receipt with a non-empty
-`qoder_primary_attempt` as `attempted`: `served` means top-level `engine` is
-`qoder` or `served_route` is `qoder`/`qoder,`-prefixed, and `fell_back` counts
-every other attempted receipt, so `attempted` equals `served` plus `fell_back`.
-`outcome:<value>` counters preserve the launcher's actual attempt outcome. A
-Qoder-requested non-running receipt with no attempt and no bypass reason counts
-as `eligible_not_attempted`; recorded `qoder_bypass_reason` values keep their
-own counters and legacy receipts remain `not_recorded`.
-
-`--parent-sessions` is a separate opt-in local-metadata mode. It scans Codex
-JSONL rollouts under `--sessions-root`, selects `codex-tui` sessions, and
-classifies each by its first `task_started` trigger: `user` means a root
-parent, while absent/null means a native child. It reports per-session cwd,
-turns, tool and shell calls, `codex-ccr-worker` launches, `create_thread`
-launches, ledger messages, and `native_child`; aggregate counts include root
-parents, native-child sessions/tool calls, native-child delegation, and root
-parents with no worker launch. It never stores or prints user prompt text.
+`--parent-sessions` is a separate opt-in mode. It scans Codex JSONL rollouts
+under `--sessions-root` (default `~/.codex/sessions`), selects sessions whose
+`session_meta` originator is `codex-tui`, and keeps those whose recorded start
+(or `YYYY/MM/DD` path fallback) falls in the same `--days` window. Each
+selected session is classified from its first `event_msg` payload of type
+`task_started`: it is a root parent when `turn_attribution.turn_trigger`
+equals `user`, and a native child when that trigger is absent or null, so
+`create_thread`-launched child rollouts are not mistaken for roots. It
+reports per-session cwd, turn count, tool calls, shell calls,
+`codex-ccr-worker` launches, `create_thread` launches, legacy ledger-bearing
+assistant messages, and a `native_child` boolean, plus aggregates for
+`root_parent_sessions`, `native_child_sessions`, `native_child_tool_calls`
+(tool calls in native-child sessions), sessions with native child delegation,
+and sessions with no worker launch; `--json` exposes the same data under
+`parent_sessions`. `sessions` still counts every selected `codex-tui` rollout,
+while `sessions_with_no_worker_launch` counts only root parents. The mode is
+local metadata-only: it does not contact the listener or a provider, and it
+never stores or prints user prompt text. A turn is a `turn_context` record, a
+shell call is a `shell`, `exec_command`, `container.exec`, or `local_shell`
+tool call (including a `local_shell_call` item), a worker launch is a shell
+command containing `codex-ccr-worker`, a native child launch is a
+`create_thread` tool call, and an assistant message is legacy ledger-bearing
+only when it contains `Workers:`, `Parent-only:`, and `Terminal budget:`;
+current turns keep the split in briefs and receipts instead. Mirrored
+`agent_message` events are not counted twice, and `malformed_lines` counts
+unreadable JSONL records in the selected sessions.
 
 ## Commands and output budgets
 
@@ -241,43 +365,39 @@ receipt selectors, and inspect their selected `run_dir` when necessary.
 ## Evidence, not automatic approval
 
 - `completed` is the launcher's outcome, not a test or correctness verdict.
-  `task_verified` is always false. Failed commands may have been recovered;
-  read their detail and the subsequent evidence before accepting the task.
-- `running` means the launcher wrote its initial receipt. `receipt_pending`
-  means no readable completion receipt (including an absent receipt for an
-  older run) and does not prove process liveness. Queued runs with no
-  artifacts may not appear yet.
-- Non-completed runs and completed runs with failed commands may carry a
-  `salvage` object. Its partial report, changed paths, and resume command are
-  recovery evidence, not proof that the work or tests passed.
-- Started items without an observed completion are reported, not asserted to
-  be live processes. A terminal failure can leave such an item in the trace.
-- Counts reflect observed completion/change records, not deduplicated diffs
-  or independently verified filesystem changes. Failed patch attempts remain
-  visible; inspect `failed_items` and the actual diff before accepting work.
-- `needs_attention` covers non-completed outcomes, failed items/commands,
-  event errors, and artifact warnings. `stderr_bytes` tells you whether a
-  separate diagnostic file exists; stderr itself is not included or interpreted.
-- Usage sums `turn.completed.usage` records. `reported_turns: 0` means no usage
-  was reported, not zero actual token consumption. Mid-turn consumption and
-  unreported provider usage are unknown. Cached tokens are a subset of input;
-  reasoning tokens are a subset of output when the client reports them.
-- `model_requested` comes from the launcher receipt. `provider_verified` is
-  always false: configured model names and worker claims are not live upstream
-  proof. Confirm routing separately from actual router/runtime evidence.
-- `engine`, `served_route`, `model_identity`, `qoder_primary_requested`,
-  `qoder_bypass_reason`, and `qoder_attempt_outcome` are copied into list and
-  show output. Absent or wrong-typed fields stay `null` for legacy receipts.
-  These are recorded launcher values, not live upstream proof. `engine: qoder`
-  or a Qoder `served_route` marks a served attempt; an attempt outcome without
-  that evidence marks fallback; a bypass reason records a structural bypass.
-  Human output adds one compact `Qoder:` line.
-- `retry_not_before` preserves a rate-limit receipt's epoch timestamp. Inspection
-  does not spend quota or override cooldowns. Inspection exits 0 even for a
-  failed worker; use JSON fields and the launcher's exit code for automation.
-- Parent-session counts are local metadata, not proof of delegation quality or
-  served routing. `create_thread` and `codex-ccr-worker` are detected from
-  local tool-call records, and user prompt text is never retained or rendered.
+`task_verified` is always false. Failed commands may have been recovered; read
+their detail and the subsequent evidence before accepting the task. - `running`
+means the launcher wrote its initial receipt. `receipt_pending` means no
+readable completion receipt (including an absent receipt for an older run) and
+does not prove process liveness. Queued runs with no artifacts may not appear
+yet. - Non-completed runs and completed runs with failed commands may carry a
+`salvage` object. Its partial report, changed paths, and resume command are
+recovery evidence, not proof that the work or tests passed. - Started items
+without an observed completion are reported, not asserted to be live processes.
+A terminal failure can leave such an item in the trace. - Counts reflect
+observed completion/change records, not deduplicated diffs or independently
+verified filesystem changes. Failed patch attempts remain visible; inspect
+`failed_items` and the actual diff before accepting work. - `needs_attention`
+covers non-completed outcomes, failed items/commands, event errors, and
+artifact warnings. `stderr_bytes` tells you whether a separate diagnostic file
+exists; stderr itself is not included or interpreted. - Usage sums
+`turn.completed.usage` records. `reported_turns: 0` means no usage was
+reported, not zero actual token consumption. Mid-turn consumption and
+unreported provider usage are unknown. Cached tokens are a subset of input;
+reasoning tokens are a subset of output when the client reports them. -
+`model_requested` comes from the launcher receipt. `provider_verified` is
+always false: configured model names and worker claims are not live upstream
+proof. Confirm routing separately from actual router/runtime evidence. -
+`engine`, `served_route`, and `model_identity` are copied from the launcher
+receipt into both `list` entries and `show` detail. Absent fields, or fields
+whose value has an unexpected type, stay `null`, so legacy receipts remain
+inspectable. These are recorded launcher values, not live upstream proof. -
+`retry_not_before` preserves a rate-limit receipt's epoch timestamp. Inspection
+does not spend quota or override cooldowns. Inspection exits 0 even for a
+failed worker; use JSON fields and the launcher's exit code for automation. -
+Parent-session counts are local metadata, not proof of delegation quality or
+served routing. `create_thread` and `codex-ccr-worker` are detected from local
+tool-call records, and user prompt text is never retained or rendered.
 
 Fixtures exercise the CLI without API access. Live saved artifacts are useful
 compatibility checks, but neither fixture success nor readable receipts certify
