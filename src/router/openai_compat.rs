@@ -1297,5 +1297,41 @@ mod image_block_tests {
                 .get("tool_choice"),
             Some(&json!({"type": "none"}))
         );
+        // Synthesizes {"type": "auto", "disable_parallel_tool_use": true} when tools exist and tool_choice is omitted.
+        let mut no_parallel_synth = internal_with_content(json!("hi"));
+        no_parallel_synth.tools = Some(vec![serde_json::from_value(json!({
+            "name": "get_weather",
+            "input_schema": {"type": "object"}
+        }))
+        .unwrap()]);
+        no_parallel_synth.extra_params = Some(json!({"parallel_tool_calls": false}));
+        assert_eq!(
+            internal_request_to_anthropic_request(no_parallel_synth)
+                .extra
+                .get("tool_choice"),
+            Some(&json!({"type": "auto", "disable_parallel_tool_use": true}))
+        );
+        // Without tools, parallel_tool_calls=false must not synthesize tool_choice.
+        let mut no_parallel_no_tools = internal_with_content(json!("hi"));
+        no_parallel_no_tools.extra_params = Some(json!({"parallel_tool_calls": false}));
+        assert!(internal_request_to_anthropic_request(no_parallel_no_tools)
+            .extra
+            .get("tool_choice")
+            .is_none());
+        // Forced tool keeps its name and receives disable_parallel_tool_use.
+        let mut no_parallel_forced = internal_with_content(json!("hi"));
+        no_parallel_forced.tool_choice =
+            Some(json!({"type": "function", "function": {"name": "get_weather"}}));
+        no_parallel_forced.extra_params = Some(json!({"parallel_tool_calls": false}));
+        assert_eq!(
+            internal_request_to_anthropic_request(no_parallel_forced)
+                .extra
+                .get("tool_choice"),
+            Some(&json!({
+                "type": "tool",
+                "name": "get_weather",
+                "disable_parallel_tool_use": true
+            }))
+        );
     }
 }

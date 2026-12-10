@@ -5,6 +5,8 @@
 //! before growing it). Every gate here runs for every entry point (start,
 //! validate, doctor), not just the validate subcommand.
 
+use std::collections::HashSet;
+
 use anyhow::Result;
 
 use super::model_map;
@@ -150,6 +152,20 @@ pub(super) fn validate_client_listener(file: &ConfigFile) -> Result<()> {
     Ok(())
 }
 
+fn contains_unexpanded_env_ref(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            if end > 0 {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
 pub(super) fn validate_quota_and_tier_gates(config: &ConfigFile) -> Result<()> {
     validate_quota_and_tier_gates_with_override(
         config,
@@ -211,7 +227,7 @@ fn validate_quota_and_tier_gates_with_override(
                 ("url", src.url.as_deref()),
                 ("snapshotFile", src.snapshot_file.as_deref()),
             ] {
-                if value.is_some_and(super::contains_env_placeholder) {
+                if value.is_some_and(contains_unexpanded_env_ref) {
                     anyhow::bail!(
                         "unexpanded credential reference in Router.quotaSources '{name}' {field}. \
                          Start via the credential launcher or export the referenced variable. \
@@ -328,6 +344,34 @@ pub(super) fn validate_retry_budget(router: &RouterConfig) -> Result<()> {
     Ok(())
 }
 
+fn routed_provider_names<'a>(router: &'a RouterConfig) -> HashSet<&'a str> {
+    let mut names = HashSet::new();
+    let mut add_route = |route: &'a str| {
+        if let Some((provider, _)) = route.split_once(',') {
+            let trimmed = provider.trim();
+            if !trimmed.is_empty() {
+                names.insert(trimmed);
+            }
+        }
+    };
+    add_route(&router.default);
+    if let Some(bg) = router.background.as_deref() {
+        add_route(bg);
+    }
+    if let Some(think) = router.think.as_deref() {
+        add_route(think);
+    }
+    if let Some(tiers) = router.tiers.as_deref() {
+        for route in tiers {
+            add_route(route);
+        }
+    }
+    for target in router.model_aliases.values() {
+        add_route(target.route());
+    }
+    names
+}
+
 /// Enforced in `Config::from_file` alongside the other router invariants: a
 /// deadline shorter than a tier's own first-event budget would truncate the
 /// very prefill that budget exists to allow, so the deadline must clear the
@@ -346,8 +390,10 @@ pub(super) fn validate_request_deadline(
         .map(|tier| tier.stream_first_event_timeout_ms)
         .max()
         .unwrap_or(0);
+    let routed = routed_provider_names(router);
     let provider_max = providers
         .iter()
+        .filter(|provider| routed.is_empty() || routed.contains(provider.name.as_str()))
         .map(|provider| {
             let key = provider
                 .tier_name
@@ -583,6 +629,68 @@ mod tests {
     }
 
     #[test]
+    fn request_deadline_checks_routed_provider_defaults_not_unreferenced_providers() {
+        // Routed provider `p` has no tierRetries entry (uses 120s default), so 60s fails.
+        let routed_default: ConfigFile = serde_json::from_value(serde_json::json!({
+            "Providers": [
+                {"name": "p", "api_base_url": "http://127.0.0.1:1/v1", "api_key": "k", "models": ["m"]}
+            ],
+            "Router": {
+                "default": "p,m",
+                "requestDeadlineMs": 60_000,
+                "tierRetries": {"other": {"streamFirstEventTimeoutMs": 30_000}}
+            }
+        }))
+        .expect("parse ConfigFile");
+        assert!(
+            validate_request_deadline(&routed_default.router, &routed_default.providers).is_err()
+        );
+
+        // Unreferenced provider `unused` must not force the 120s default when the routed tier sets 30s.
+        let unreferenced: ConfigFile = serde_json::from_value(serde_json::json!({
+            "Providers": [
+                {"name": "fast", "api_base_url": "http://127.0.0.1:1/v1", "api_key": "k", "models": ["m"]},
+                {"name": "unused", "api_base_url": "http://127.0.0.1:2/v1", "api_key": "k", "models": ["u"]}
+            ],
+            "Router": {
+                "default": "fast,m",
+                "requestDeadlineMs": 60_000,
+                "tierRetries": {"fast": {"streamFirstEventTimeoutMs": 30_000}}
+            }
+        }))
+        .expect("parse ConfigFile");
+        validate_request_deadline(&unreferenced.router, &unreferenced.providers).unwrap();
+    }
+
+    #[test]
+    fn quota_source_allows_dollar_literal_and_rejects_unexpanded_braced_url() {
+        let literal_dollar = config_file(serde_json::json!({
+            "default": "p,m",
+            "quotaSources": {
+                "plan": {
+                    "kind": "minimax_remains_percent",
+                    "url": "https://example.test/quota",
+                    "apiKey": "pa$ssword"
+                }
+            }
+        }));
+        validate_quota_and_tier_gates_with_override(&literal_dollar, false).unwrap();
+
+        let unexpanded_url = config_file(serde_json::json!({
+            "default": "p,m",
+            "quotaSources": {
+                "plan": {
+                    "kind": "minimax_remains_percent",
+                    "url": "https://${QUOTA_HOST}/quota",
+                    "apiKey": "literal"
+                }
+            }
+        }));
+        let err = validate_quota_and_tier_gates_with_override(&unexpanded_url, false).unwrap_err();
+        assert!(err.to_string().contains("url"));
+    }
+
+    #[test]
     fn request_deadline_disabled_accepts_any_tier_budget() {
         let cfg = config_file(serde_json::json!({
             "default": "p,m",
@@ -653,9 +761,9 @@ mod tests {
         assert!(validate_quota_and_tier_gates_with_override(&unexpanded_key, true).is_ok());
 
         for bad_quota in [
-            serde_json::json!({"kind": "minimax_remains_percent", "url": "https://example.test", "apiKey": "$UNSET_KEY"}),
+            serde_json::json!({"kind": "minimax_remains_percent", "url": "https://example.test", "apiKey": "${UNSET_KEY}"}),
             serde_json::json!({"kind": "minimax_remains_percent", "url": "${UNSET_URL}"}),
-            serde_json::json!({"kind": "file_snapshot", "snapshotFile": "$UNSET_SNAPSHOT"}),
+            serde_json::json!({"kind": "file_snapshot", "snapshotFile": "${UNSET_SNAPSHOT}"}),
         ] {
             let cfg = config_file(serde_json::json!({
                 "default": "p,m",

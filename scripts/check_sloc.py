@@ -79,8 +79,8 @@ SOURCE_ROOT = ROOT / "src"
 # checks (config/validate.rs), Anthropic tool_choice="none" and
 # parallel_tool_calls=false mapping (router/openai_compat.rs), and iterative
 # namespace traversal in collect_custom_tool_names (router/responses_api/handler.rs).
-# Measured total 52379; no hotspot ceilings changed.
-TOTAL_CEILING = 52_379
+# Measured total 52516; no hotspot ceilings changed.
+TOTAL_CEILING = 52_516
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
