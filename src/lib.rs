@@ -15,6 +15,7 @@ pub mod metrics;
 pub mod proxy;
 pub mod quota;
 pub mod ratelimit;
+pub mod reload;
 pub mod retry_budget;
 pub mod router;
 pub mod routing;

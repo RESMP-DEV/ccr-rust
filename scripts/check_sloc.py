@@ -118,7 +118,14 @@ SOURCE_ROOT = ROOT / "src"
 # preserved the aggregate external-plugin log line in build_transformer_registry
 # (config/policy.rs). Merged with main (1a42974, Phase 2 PR #99); measured
 # total 56961; zero hotspot ceiling breaches.
-TOTAL_CEILING = 56_961
+# Re-pinned 2026-12-10 for Phase 3C reload triggers & PR #102 Kilo review fixes
+# merged with main (4bf9a26, Phase 2 + Phase 3B): cancellation-safe
+# ReloadCoordinator::reload via detached ReloadInner task, 500 io_error mapping,
+# loopback-only local_reload_coordinator gating, and bounded SIGHUP/shutdown
+# drain, tracing-core multi-dispatch test stability fix, and ReloadInner
+# post-shutdown guard + 500 JoinError mapping. Measured total 57740; zero
+# hotspot ceilings changed.
+TOTAL_CEILING = 57_740
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
