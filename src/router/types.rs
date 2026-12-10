@@ -468,3 +468,68 @@ pub struct AnthropicStreamEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
 }
+
+/// RAII guard that decrements `ccr_active_requests` and `RetryBudget` when dropped.
+pub(crate) struct ActiveRequestGuard {
+    _retry_budget: crate::retry_budget::ActiveRequest,
+}
+
+impl ActiveRequestGuard {
+    pub(crate) fn new(retry_budget: &Arc<RetryBudget>) -> Self {
+        crate::metrics::increment_active_requests(1);
+        Self {
+            _retry_budget: retry_budget.request_started(),
+        }
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        crate::metrics::increment_active_requests(-1);
+        // `_retry_budget` drops after this method and decrements its own count.
+    }
+}
+
+/// Body stream wrapper that holds an [`ActiveRequestGuard`] until the stream
+/// reaches EOF or the response body is dropped on client disconnect.
+struct GuardedBodyStream {
+    inner: std::pin::Pin<Box<axum::body::BodyDataStream>>,
+    guard: Option<ActiveRequestGuard>,
+}
+
+impl futures::Stream for GuardedBodyStream {
+    type Item = Result<bytes::Bytes, axum::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let poll = self.inner.as_mut().poll_next(cx);
+        if matches!(poll, std::task::Poll::Ready(None)) {
+            self.guard = None;
+        }
+        poll
+    }
+}
+
+/// Attach `guard` to `response` when it is an SSE stream so `ccr_active_requests`
+/// and `RetryBudget` stay elevated for the full streaming lifetime.
+pub(super) fn maybe_attach_request_guard(
+    response: axum::response::Response,
+    guard: ActiveRequestGuard,
+) -> axum::response::Response {
+    let is_sse = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if !is_sse {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let guarded = GuardedBodyStream {
+        inner: Box::pin(body.into_data_stream()),
+        guard: Some(guard),
+    };
+    axum::response::Response::from_parts(parts, axum::body::Body::from_stream(guarded))
+}
