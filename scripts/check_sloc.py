@@ -146,7 +146,11 @@ SOURCE_ROOT = ROOT / "src"
 # modulation module (router/reasoning.rs, router/reasoning_tests.rs), and
 # dispatch/router wiring (router/mod.rs, router/dispatch.rs).
 # Measured total 60682; zero hotspot ceilings changed.
-TOTAL_CEILING = 60_682
+# Re-pinned 2026-12-10 for PR #105 adversarial-audit fixes (router/reasoning.rs,
+# router/dispatch.rs, router/reasoning_tests.rs): inbound client_requested_effort
+# & thinking-disabled guard, OpenAI forwarded thinking modulation, and
+# progressive retry_step_down. Measured total 61068; zero hotspot ceilings changed.
+TOTAL_CEILING = 61_068
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

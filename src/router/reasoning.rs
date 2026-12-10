@@ -15,6 +15,7 @@ use crate::config::{Config, Provider, ProviderProtocol, ReasoningEffort, Reasoni
 use crate::quota::QuotaTracker;
 
 use super::selection::{current_utc_hour, fresh_snapshot, RequestWorkload};
+use super::types::{AnthropicRequest, InboundPassthrough};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ReasoningContext<'a> {
@@ -102,7 +103,11 @@ pub(super) fn resolve_target_effort(
 
     if ctx.attempt_index > 0 && ctx.policy.retry_step_down > 0 {
         if let Some(eff) = base {
-            let stepped = eff.step_down_preserve_enabled(ctx.policy.retry_step_down);
+            let steps = ctx
+                .policy
+                .retry_step_down
+                .saturating_mul(u8::try_from(ctx.attempt_index).unwrap_or(u8::MAX));
+            let stepped = eff.step_down_preserve_enabled(steps);
             if stepped < eff {
                 base = Some(stepped);
                 reason = Some("retry_step_down");
@@ -115,6 +120,91 @@ pub(super) fn resolve_target_effort(
     }
 
     base.zip(reason)
+}
+
+fn is_thinking_disabled(value: &Value) -> bool {
+    value.as_bool() == Some(false)
+        || value
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|t| t.eq_ignore_ascii_case("disabled"))
+}
+
+fn parse_effort(value: Option<&Value>) -> Option<ReasoningEffort> {
+    value
+        .and_then(Value::as_str)
+        .and_then(ReasoningEffort::parse)
+}
+
+pub(super) fn client_requested_effort(
+    request: &AnthropicRequest,
+    passthrough: &InboundPassthrough,
+) -> Option<ReasoningEffort> {
+    if let Some(native) = passthrough.native_responses.as_ref() {
+        if let Some(eff) = parse_effort(native.get("reasoning").and_then(|v| v.get("effort"))) {
+            return Some(eff);
+        }
+    }
+
+    if let Some(chat) = passthrough.openai_chat.as_ref() {
+        if let Some(eff) = parse_effort(chat.get("reasoning_effort"))
+            .or_else(|| parse_effort(chat.get("reasoning").and_then(|v| v.get("effort"))))
+        {
+            return Some(eff);
+        }
+        if chat.get("thinking").is_some_and(is_thinking_disabled) {
+            return Some(ReasoningEffort::None);
+        }
+    }
+
+    if let Some(eff) = parse_effort(
+        request
+            .output_config
+            .as_ref()
+            .and_then(|oc| oc.get("effort")),
+    )
+    .or_else(|| parse_effort(request.extra.get("reasoning_effort")))
+    .or_else(|| parse_effort(request.extra.get("reasoning").and_then(|v| v.get("effort"))))
+    {
+        return Some(eff);
+    }
+
+    if request.thinking.as_ref().is_some_and(is_thinking_disabled) {
+        return Some(ReasoningEffort::None);
+    }
+
+    None
+}
+
+fn clamp_thinking_budget(obj: &mut Map<String, Value>, budget_cap: u64) -> bool {
+    let max_tokens_u64 = obj
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("max_completion_tokens").and_then(Value::as_u64));
+    let Some(thinking_obj) = obj.get_mut("thinking").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    if thinking_obj.get("type").and_then(Value::as_str) != Some("enabled") {
+        return false;
+    }
+    let Some(current_budget) = thinking_obj.get("budget_tokens").and_then(Value::as_u64) else {
+        return false;
+    };
+    if current_budget <= budget_cap {
+        return false;
+    }
+    let mut clamped = budget_cap;
+    if let Some(max_tok) = max_tokens_u64 {
+        if max_tok > 1024 && clamped >= max_tok {
+            clamped = max_tok - 1;
+        }
+    }
+    if clamped < current_budget {
+        thinking_obj.insert("budget_tokens".to_string(), Value::from(clamped));
+        return true;
+    }
+    false
 }
 
 fn ensure_object_mut<'a>(
@@ -134,6 +224,7 @@ pub(super) fn apply_reasoning_policy(
     provider: &Provider,
     tier: &str,
     body: &mut Value,
+    client_requested: Option<ReasoningEffort>,
     ctx: &ReasoningContext<'_>,
 ) -> bool {
     if ctx.is_strict && ctx.policy.bypass_on_strict {
@@ -149,14 +240,12 @@ pub(super) fn apply_reasoning_policy(
     let mut reason: Option<&'static str> = None;
     let mut effort_changed = false;
     let mut budget_clamped = false;
+    let mut thinking_disabled = false;
 
     match provider.protocol {
         ProviderProtocol::Openai => {
             if !skip_effort {
-                requested_effort = obj
-                    .get("reasoning_effort")
-                    .and_then(Value::as_str)
-                    .and_then(ReasoningEffort::parse);
+                requested_effort = client_requested;
                 if let Some((eff, why)) = resolve_target_effort(requested_effort, ctx) {
                     let wire =
                         eff.as_openai_str(super::dispatch::is_gemini_openai_endpoint(provider));
@@ -169,14 +258,25 @@ pub(super) fn apply_reasoning_policy(
                     effort_changed = true;
                 }
             }
+
+            if !provider.force_adaptive_thinking
+                && obj.get("thinking").is_some_and(Value::is_object)
+            {
+                let target_effort = effective_effort.or(requested_effort);
+                if target_effort == Some(ReasoningEffort::None) {
+                    let disabled = json!({ "type": "disabled" });
+                    if obj.get("thinking") != Some(&disabled) {
+                        obj.insert("thinking".to_string(), disabled);
+                        thinking_disabled = true;
+                    }
+                } else if let Some(budget_cap) = ctx.policy.max_thinking_budget_tokens {
+                    budget_clamped = clamp_thinking_budget(obj, budget_cap);
+                }
+            }
         }
         ProviderProtocol::Responses => {
             if !skip_effort {
-                requested_effort = obj
-                    .get("reasoning")
-                    .and_then(|v| v.get("effort"))
-                    .and_then(Value::as_str)
-                    .and_then(ReasoningEffort::parse);
+                requested_effort = client_requested;
                 if let Some((eff, why)) = resolve_target_effort(requested_effort, ctx) {
                     let reasoning_obj = ensure_object_mut(obj, "reasoning");
                     reasoning_obj.insert(
@@ -191,11 +291,12 @@ pub(super) fn apply_reasoning_policy(
         }
         ProviderProtocol::Anthropic => {
             if !skip_effort {
-                requested_effort = obj
-                    .get("output_config")
-                    .and_then(|v| v.get("effort"))
-                    .and_then(Value::as_str)
-                    .and_then(ReasoningEffort::parse);
+                requested_effort = client_requested;
+                if requested_effort.is_none()
+                    && obj.get("thinking").is_some_and(is_thinking_disabled)
+                {
+                    requested_effort = Some(ReasoningEffort::None);
+                }
                 if let Some((eff, why)) = resolve_target_effort(requested_effort, ctx) {
                     if eff == ReasoningEffort::None && !provider.force_adaptive_thinking {
                         obj.insert("thinking".to_string(), json!({ "type": "disabled" }));
@@ -223,45 +324,22 @@ pub(super) fn apply_reasoning_policy(
 
             if let Some(budget_cap) = ctx.policy.max_thinking_budget_tokens {
                 if !provider.force_adaptive_thinking {
-                    let max_tokens_u64 = obj.get("max_tokens").and_then(Value::as_u64);
-                    if let Some(thinking_obj) =
-                        obj.get_mut("thinking").and_then(Value::as_object_mut)
-                    {
-                        if thinking_obj.get("type").and_then(Value::as_str) == Some("enabled") {
-                            if let Some(current_budget) =
-                                thinking_obj.get("budget_tokens").and_then(Value::as_u64)
-                            {
-                                if current_budget > budget_cap {
-                                    let mut clamped = budget_cap;
-                                    if let Some(max_tok) = max_tokens_u64 {
-                                        if max_tok > 1024 && clamped >= max_tok {
-                                            clamped = max_tok - 1;
-                                        }
-                                    }
-                                    if clamped < current_budget {
-                                        thinking_obj.insert(
-                                            "budget_tokens".to_string(),
-                                            Value::from(clamped),
-                                        );
-                                        budget_clamped = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    budget_clamped = clamp_thinking_budget(obj, budget_cap);
                 }
             }
         }
     }
 
-    let changed = effort_changed || budget_clamped;
+    let changed = effort_changed || budget_clamped || thinking_disabled;
     if changed {
         info!(
             tier = %tier,
             protocol = ?provider.protocol,
             requested_effort = ?requested_effort.map(ReasoningEffort::as_canonical_str),
             effective_effort = ?effective_effort.map(ReasoningEffort::as_canonical_str),
-            reason = reason.unwrap_or("budget_cap"),
+            reason = reason
+                .or(thinking_disabled.then_some("thinking_disabled"))
+                .unwrap_or("budget_cap"),
             budget_clamped,
             "Modulated reasoning policy for upstream attempt"
         );
@@ -274,6 +352,8 @@ pub(super) fn modulate_attempt_request(
     config: &Config,
     provider: &Provider,
     tier: &str,
+    request: &AnthropicRequest,
+    passthrough: &InboundPassthrough,
     body: &mut Value,
     workload: RequestWorkload,
     quota_tracker: &QuotaTracker,
@@ -307,7 +387,8 @@ pub(super) fn modulate_attempt_request(
         active_requests,
         is_strict,
     };
-    apply_reasoning_policy(provider, tier, body, &ctx)
+    let requested = client_requested_effort(request, passthrough);
+    apply_reasoning_policy(provider, tier, body, requested, &ctx)
 }
 
 #[cfg(test)]

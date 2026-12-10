@@ -239,6 +239,7 @@ fn apply_reasoning_policy_handles_openai_gemini_and_force_override() {
         &gemini,
         "gemini,gemini-4",
         &mut gemini_body,
+        None,
         &ctx_fresh
     ));
     assert_eq!(gemini_body["reasoning_effort"], "xhigh");
@@ -261,6 +262,7 @@ fn apply_reasoning_policy_handles_openai_gemini_and_force_override() {
         &openai,
         "openai,gpt-5",
         &mut openai_body,
+        Some(ReasoningEffort::High),
         &ctx_tool
     ));
     assert_eq!(openai_body["reasoning_effort"], "low");
@@ -273,6 +275,7 @@ fn apply_reasoning_policy_handles_openai_gemini_and_force_override() {
         &forced,
         "openai,gpt-5",
         &mut forced_body,
+        Some(ReasoningEffort::Max),
         &ctx_tool
     ));
     assert_eq!(forced_body["reasoning_effort"], "max");
@@ -304,6 +307,7 @@ fn apply_reasoning_policy_handles_responses_preserving_summary() {
         &responses_provider,
         "openai,gpt-5",
         &mut body,
+        Some(ReasoningEffort::High),
         &ctx
     ));
     assert_eq!(body["reasoning"]["effort"], "medium");
@@ -351,6 +355,7 @@ fn apply_reasoning_policy_handles_anthropic_effort_budget_none_and_preserves_mes
         &anthropic,
         "anthropic,claude-sonnet-4-6",
         &mut body,
+        Some(ReasoningEffort::High),
         &ctx
     ));
     assert_eq!(body["output_config"]["effort"], "medium");
@@ -372,6 +377,7 @@ fn apply_reasoning_policy_handles_anthropic_effort_budget_none_and_preserves_mes
         &anthropic,
         "anthropic,claude-sonnet-4-6",
         &mut small_max,
+        None,
         &ctx
     ));
     assert_eq!(small_max["thinking"]["budget_tokens"], 2047);
@@ -399,6 +405,7 @@ fn apply_reasoning_policy_handles_anthropic_effort_budget_none_and_preserves_mes
         &anthropic,
         "anthropic,claude-sonnet-4-6",
         &mut disable_body,
+        Some(ReasoningEffort::High),
         &ctx_disable
     ));
     assert_eq!(disable_body["thinking"], json!({"type": "disabled"}));
@@ -418,6 +425,7 @@ fn apply_reasoning_policy_handles_anthropic_effort_budget_none_and_preserves_mes
         &adaptive,
         "anthropic,claude-sonnet-4-6",
         &mut adaptive_body,
+        Some(ReasoningEffort::High),
         &ctx_disable
     ));
     assert_eq!(adaptive_body["thinking"]["budget_tokens"], 16000);
@@ -428,6 +436,7 @@ fn apply_reasoning_policy_handles_anthropic_effort_budget_none_and_preserves_mes
         &adaptive,
         "anthropic,claude-sonnet-4-6",
         &mut adaptive_body,
+        Some(ReasoningEffort::High),
         &ctx
     ));
     assert_eq!(adaptive_body["thinking"]["budget_tokens"], 16000);
@@ -471,5 +480,330 @@ fn window_override_switches_reasoning_policy_by_utc_hour() {
     assert_eq!(
         window_eff.reasoning_policy.and_then(|p| p.default_effort),
         Some(ReasoningEffort::High)
+    );
+}
+
+fn make_anthropic_request(
+    thinking: Option<serde_json::Value>,
+    output_config: Option<serde_json::Value>,
+    extra: serde_json::Map<String, serde_json::Value>,
+) -> AnthropicRequest {
+    AnthropicRequest {
+        model: "claude-sonnet-4-6".to_string(),
+        messages: Vec::new(),
+        system: None,
+        max_tokens: Some(4096),
+        temperature: None,
+        stream: None,
+        tools: None,
+        thinking,
+        output_config,
+        extra,
+    }
+}
+
+#[test]
+fn client_requested_effort_and_thinking_disabled_are_respected() {
+    // Priority: native_responses > openai_chat > request output_config/extra > request.thinking.
+    let mut extra = serde_json::Map::new();
+    extra.insert("reasoning_effort".to_string(), json!("low"));
+    extra.insert("reasoning".to_string(), json!({"effort": "minimal"}));
+    let req_with_all = make_anthropic_request(
+        Some(json!({"type": "disabled"})),
+        Some(json!({"effort": "medium"})),
+        extra,
+    );
+    let passthrough_native = InboundPassthrough {
+        native_responses: Some(json!({"reasoning": {"effort": "xhigh"}})),
+        openai_chat: Some(json!({"reasoning_effort": "high"})),
+    };
+    assert_eq!(
+        client_requested_effort(&req_with_all, &passthrough_native),
+        Some(ReasoningEffort::Max)
+    );
+
+    let passthrough_chat_effort = InboundPassthrough {
+        native_responses: None,
+        openai_chat: Some(json!({"reasoning_effort": "high"})),
+    };
+    assert_eq!(
+        client_requested_effort(&req_with_all, &passthrough_chat_effort),
+        Some(ReasoningEffort::High)
+    );
+
+    let passthrough_chat_reasoning = InboundPassthrough {
+        native_responses: None,
+        openai_chat: Some(json!({"reasoning": {"effort": "low"}})),
+    };
+    assert_eq!(
+        client_requested_effort(&req_with_all, &passthrough_chat_reasoning),
+        Some(ReasoningEffort::Low)
+    );
+
+    let passthrough_chat_disabled = InboundPassthrough {
+        native_responses: None,
+        openai_chat: Some(json!({"thinking": {"type": "DISABLED"}})),
+    };
+    assert_eq!(
+        client_requested_effort(
+            &make_anthropic_request(None, None, Default::default()),
+            &passthrough_chat_disabled
+        ),
+        Some(ReasoningEffort::None)
+    );
+    let passthrough_chat_false = InboundPassthrough {
+        native_responses: None,
+        openai_chat: Some(json!({"thinking": false})),
+    };
+    assert_eq!(
+        client_requested_effort(
+            &make_anthropic_request(None, None, Default::default()),
+            &passthrough_chat_false
+        ),
+        Some(ReasoningEffort::None)
+    );
+
+    assert_eq!(
+        client_requested_effort(&req_with_all, &InboundPassthrough::default()),
+        Some(ReasoningEffort::Medium)
+    );
+
+    let mut extra_effort = serde_json::Map::new();
+    extra_effort.insert("reasoning_effort".to_string(), json!("low"));
+    assert_eq!(
+        client_requested_effort(
+            &make_anthropic_request(None, None, extra_effort),
+            &InboundPassthrough::default()
+        ),
+        Some(ReasoningEffort::Low)
+    );
+
+    let mut extra_reasoning_obj = serde_json::Map::new();
+    extra_reasoning_obj.insert("reasoning".to_string(), json!({"effort": "minimal"}));
+    assert_eq!(
+        client_requested_effort(
+            &make_anthropic_request(None, None, extra_reasoning_obj),
+            &InboundPassthrough::default()
+        ),
+        Some(ReasoningEffort::Minimal)
+    );
+
+    // request.thinking disabled (object case-insensitive or boolean false) -> Some(None).
+    for disabled_thinking in [
+        json!({"type": "disabled"}),
+        json!({"type": " Disabled "}),
+        json!(false),
+    ] {
+        let req = make_anthropic_request(Some(disabled_thinking.clone()), None, Default::default());
+        assert_eq!(
+            client_requested_effort(&req, &InboundPassthrough::default()),
+            Some(ReasoningEffort::None)
+        );
+    }
+
+    // Anthropic apply_reasoning_policy never injects output_config.effort when thinking is disabled.
+    let anthropic = make_provider("https://api.anthropic.com/v1", ProviderProtocol::Anthropic);
+    let policy = ReasoningPolicyConfig {
+        default_effort: Some(ReasoningEffort::High),
+        max_effort: Some(ReasoningEffort::Medium),
+        tool_continuation_max_effort: Some(ReasoningEffort::Low),
+        ..Default::default()
+    };
+    let ctx = ReasoningContext {
+        policy: &policy,
+        workload: RequestWorkload {
+            is_tool_result_continuation: true,
+            ..base_workload()
+        },
+        interval_remaining_pct: None,
+        attempt_index: 0,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+    };
+    for disabled_thinking in [json!({"type": "Disabled"}), json!(false)] {
+        let mut body = json!({
+            "model": "claude-sonnet-4-6",
+            "thinking": disabled_thinking,
+            "messages": []
+        });
+        assert!(!apply_reasoning_policy(
+            &anthropic,
+            "anthropic,claude-sonnet-4-6",
+            &mut body,
+            None,
+            &ctx
+        ));
+        assert!(body.get("output_config").is_none());
+    }
+}
+
+#[test]
+fn synthetic_encoder_effort_does_not_defeat_default_effort() {
+    let openai = make_provider("https://api.openai.com/v1", ProviderProtocol::Openai);
+    let policy = ReasoningPolicyConfig {
+        default_effort: Some(ReasoningEffort::Low),
+        ..Default::default()
+    };
+    let ctx = ReasoningContext {
+        policy: &policy,
+        workload: base_workload(),
+        interval_remaining_pct: None,
+        attempt_index: 0,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+    };
+
+    // Synthetic encoder default ("high" for e.g. deepseek-reasoner) when client_requested is None:
+    // defaultEffort: "low" must overwrite it to "low".
+    let mut synthetic_body = json!({
+        "model": "deepseek-reasoner",
+        "reasoning_effort": "high",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    assert!(apply_reasoning_policy(
+        &openai,
+        "deepseek,deepseek-reasoner",
+        &mut synthetic_body,
+        None,
+        &ctx
+    ));
+    assert_eq!(synthetic_body["reasoning_effort"], "low");
+
+    // Genuine client-requested "high" with defaultEffort: "low" and no maxEffort preserves "high".
+    let mut explicit_body = json!({
+        "model": "deepseek-reasoner",
+        "reasoning_effort": "high",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    assert!(!apply_reasoning_policy(
+        &openai,
+        "deepseek,deepseek-reasoner",
+        &mut explicit_body,
+        Some(ReasoningEffort::High),
+        &ctx
+    ));
+    assert_eq!(explicit_body["reasoning_effort"], "high");
+}
+
+#[test]
+fn openai_forwarded_thinking_is_clamped_and_disabled_on_none() {
+    let openai = make_provider("https://api.openai.com/v1", ProviderProtocol::Openai);
+    let clamp_policy = ReasoningPolicyConfig {
+        max_thinking_budget_tokens: Some(4096),
+        ..Default::default()
+    };
+    let ctx_clamp = ReasoningContext {
+        policy: &clamp_policy,
+        workload: base_workload(),
+        interval_remaining_pct: None,
+        attempt_index: 0,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+    };
+    let mut clamped_body = json!({
+        "model": "glm-5",
+        "max_completion_tokens": 2048,
+        "thinking": {"type": "enabled", "budget_tokens": 12000}
+    });
+    assert!(apply_reasoning_policy(
+        &openai,
+        "zai,glm-5",
+        &mut clamped_body,
+        None,
+        &ctx_clamp
+    ));
+    assert_eq!(clamped_body["thinking"]["budget_tokens"], 2047);
+
+    // target_effort == Some(None) disables forwarded thinking object.
+    let disable_policy = ReasoningPolicyConfig {
+        tool_continuation_max_effort: Some(ReasoningEffort::None),
+        max_thinking_budget_tokens: Some(4096),
+        ..Default::default()
+    };
+    let ctx_disable = ReasoningContext {
+        policy: &disable_policy,
+        workload: RequestWorkload {
+            is_tool_result_continuation: true,
+            ..base_workload()
+        },
+        ..ctx_clamp
+    };
+    let mut disabled_body = json!({
+        "model": "glm-5",
+        "reasoning_effort": "high",
+        "thinking": {"type": "enabled", "budget_tokens": 12000}
+    });
+    assert!(apply_reasoning_policy(
+        &openai,
+        "zai,glm-5",
+        &mut disabled_body,
+        Some(ReasoningEffort::High),
+        &ctx_disable
+    ));
+    assert_eq!(disabled_body["reasoning_effort"], "none");
+    assert_eq!(disabled_body["thinking"], json!({"type": "disabled"}));
+
+    // When no thinking object is present, ReasoningEffort::None does not inject one.
+    let mut plain_openai = json!({
+        "model": "gpt-5",
+        "reasoning_effort": "high"
+    });
+    assert!(apply_reasoning_policy(
+        &openai,
+        "openai,gpt-5",
+        &mut plain_openai,
+        Some(ReasoningEffort::High),
+        &ctx_disable
+    ));
+    assert_eq!(plain_openai["reasoning_effort"], "none");
+    assert!(plain_openai.get("thinking").is_none());
+}
+
+#[test]
+fn retry_step_down_progresses_across_attempts_and_clamps_at_minimal() {
+    let policy = ReasoningPolicyConfig {
+        retry_step_down: 1,
+        ..Default::default()
+    };
+    let mut ctx = ReasoningContext {
+        policy: &policy,
+        workload: base_workload(),
+        interval_remaining_pct: None,
+        attempt_index: 0,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+    };
+
+    assert_eq!(
+        resolve_target_effort(Some(ReasoningEffort::High), &ctx),
+        None
+    );
+
+    ctx.attempt_index = 1;
+    assert_eq!(
+        resolve_target_effort(Some(ReasoningEffort::High), &ctx),
+        Some((ReasoningEffort::Medium, "retry_step_down"))
+    );
+
+    ctx.attempt_index = 2;
+    assert_eq!(
+        resolve_target_effort(Some(ReasoningEffort::High), &ctx),
+        Some((ReasoningEffort::Low, "retry_step_down"))
+    );
+
+    ctx.attempt_index = 3;
+    assert_eq!(
+        resolve_target_effort(Some(ReasoningEffort::High), &ctx),
+        Some((ReasoningEffort::Minimal, "retry_step_down"))
+    );
+
+    ctx.attempt_index = 4;
+    assert_eq!(
+        resolve_target_effort(Some(ReasoningEffort::High), &ctx),
+        Some((ReasoningEffort::Minimal, "retry_step_down"))
     );
 }
