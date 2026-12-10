@@ -462,6 +462,15 @@ fn validate_effective_tier_gate(
             "Router.tierGates '{tier_key}' ({scope}) maxPromptTokensAtFullQuota ({full}) must be >= maxPromptTokens ({base_max})"
         );
     }
+    if eff.interval_reset_taper_window_ms.is_some()
+        || eff.min_interval_remaining_pct_at_reset.is_some()
+    {
+        anyhow::ensure!(
+            eff.min_interval_remaining_pct.is_some()
+                || eff.promote_min_interval_remaining_pct.is_some(),
+            "Router.tierGates '{tier_key}' ({scope}) intervalResetTaperWindowMs / minIntervalRemainingPctAtReset requires minIntervalRemainingPct or promoteMinIntervalRemainingPct"
+        );
+    }
     if let Some(at_reset) = eff.min_interval_remaining_pct_at_reset {
         anyhow::ensure!(
             eff.quota_source.is_some(),
@@ -475,6 +484,12 @@ fn validate_effective_tier_gate(
             anyhow::ensure!(
                 at_reset <= base_min,
                 "Router.tierGates '{tier_key}' ({scope}) minIntervalRemainingPctAtReset ({at_reset}) must be <= minIntervalRemainingPct ({base_min})"
+            );
+        }
+        if let Some(promo_min) = eff.promote_min_interval_remaining_pct {
+            anyhow::ensure!(
+                at_reset <= promo_min,
+                "Router.tierGates '{tier_key}' ({scope}) minIntervalRemainingPctAtReset ({at_reset}) must be <= promoteMinIntervalRemainingPct ({promo_min})"
             );
         }
     }

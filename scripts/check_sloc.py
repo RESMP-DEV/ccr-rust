@@ -132,7 +132,15 @@ SOURCE_ROOT = ROOT / "src"
 # config/tier_gate_tests.rs), and rollover tapering, split promote-vs-fallback,
 # headroom-scaled maxPromptTokens, and UTC window evaluation
 # (router/selection.rs). Measured total 58895; zero hotspot ceilings changed.
-TOTAL_CEILING = 58_895
+# Re-pinned 2026-12-10 for PR #103 Kilo review fixes: non-zero / epoch-ms
+# plausibility bounds in parse_ms_u64/end_time_remains_ms (quota.rs),
+# fail-closed weekly guard + shared taper endpoint in effective_max_prompt_tokens
+# and gate_allows_promotion (router/selection.rs), strict cross-field taper
+# validation (config/validate.rs, config/tier_gate_tests.rs), and
+# bypassOnDirect/bypassOnStrict overrides on TierGateWindowOverride
+# (config/types.rs, router/selection.rs). Measured total 59253; zero hotspot
+# ceilings changed.
+TOTAL_CEILING = 59_253
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

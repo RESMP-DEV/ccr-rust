@@ -82,6 +82,8 @@ fn tapered_interval_floor(
     }
 }
 
+const DEFAULT_PROMPT_EXPANSION_MIN_WEEKLY_PCT: f64 = 50.0;
+
 fn effective_max_prompt_tokens(
     eff: &EffectiveTierGate<'_>,
     snapshot: Option<&QuotaSnapshot>,
@@ -96,7 +98,11 @@ fn effective_max_prompt_tokens(
     let Some(rem) = snap.interval_remaining_pct else {
         return Some(base);
     };
-    if snap.weekly_remaining_pct.is_some_and(|w| w < 50.0) {
+    let weekly_guard = eff
+        .promote_min_weekly_remaining_pct
+        .or(eff.min_weekly_remaining_pct)
+        .unwrap_or(DEFAULT_PROMPT_EXPANSION_MIN_WEEKLY_PCT);
+    if !snap.weekly_remaining_pct.is_some_and(|w| w >= weekly_guard) {
         return Some(base);
     }
     let floor = eff.min_interval_remaining_pct.unwrap_or(0.0).min(99.9);
@@ -200,10 +206,7 @@ fn gate_allows_promotion(
         return false;
     };
     if let Some(promote_floor) = eff.promote_min_interval_remaining_pct {
-        let reset_floor = eff
-            .min_interval_remaining_pct_at_reset
-            .or(eff.min_interval_remaining_pct)
-            .unwrap_or(0.0);
+        let reset_floor = eff.min_interval_remaining_pct_at_reset.unwrap_or(0.0);
         let floor = tapered_interval_floor(
             promote_floor,
             reset_floor,
@@ -1010,6 +1013,22 @@ mod tests {
             vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
         );
 
+        // At 95% interval but missing weekly (None) -> fail closed to base 100k -> 140k rejected.
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(95.0), None));
+        let (none_wk, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            140_000,
+            12,
+        );
+        assert_eq!(
+            none_wk.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+
         // At 95% interval (scale = 100k + 60k*(45/50) = 154k) and 80% weekly -> 140k admitted!
         quota.update("minimax_plan", QuotaSnapshot::new(Some(95.0), Some(80.0)));
         let (high_both, _) = candidate_order_at_utc_hour(
@@ -1031,6 +1050,179 @@ mod tests {
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash"
             ]
+        );
+
+        // Configured minWeeklyRemainingPct (25%) replaces the default 50% expansion guard.
+        let wk_cfg = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "maxPromptTokens": 100_000,
+                "maxPromptTokensAtFullQuota": 160_000,
+                "quotaSource": "minimax_plan",
+                "minIntervalRemainingPct": 50.0,
+                "minWeeklyRemainingPct": 25.0
+            }
+        })));
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(95.0), Some(30.0)));
+        let (above_cfg_wk, _) = candidate_order_at_utc_hour(
+            &wk_cfg,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            140_000,
+            12,
+        );
+        assert_eq!(
+            above_cfg_wk
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(95.0), Some(20.0)));
+        let (below_cfg_wk, _) = candidate_order_at_utc_hour(
+            &wk_cfg,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            140_000,
+            12,
+        );
+        assert_eq!(
+            below_cfg_wk
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+    }
+
+    #[test]
+    fn fallback_and_promotion_taper_to_same_reset_endpoint() {
+        // Without minIntervalRemainingPctAtReset, both fallback (40%) and promotion (60%)
+        // taper toward 0.0 inside the 90m window.
+        let unset_reset_cfg = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "quotaSource": "minimax_plan",
+                "minIntervalRemainingPct": 40.0,
+                "promoteMinIntervalRemainingPct": 60.0,
+                "intervalResetTaperWindowMs": 5_400_000,
+                "promoteToFront": true
+            }
+        })));
+        let tiers = unset_reset_cfg.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+
+        // 5m before reset (frac = 1/18): fallback floor = 2.22%, promote floor = 3.33%.
+        // At 10% remaining (well below fallback floor 40%), promotion still succeeds because
+        // promotion tapers toward 0.0 rather than 40.0.
+        quota.update(
+            "minimax_plan",
+            QuotaSnapshot {
+                interval_remaining_pct: Some(10.0),
+                weekly_remaining_pct: Some(80.0),
+                interval_remains_ms: Some(300_000),
+                weekly_remains_ms: None,
+                captured_at: Instant::now(),
+            },
+        );
+        let (promo_order, _) = candidate_order_at_utc_hour(
+            &unset_reset_cfg,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            100,
+            12,
+        );
+        assert_eq!(
+            promo_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "minimax,MiniMax-M4",
+                "zai,glm-5.4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+
+        // At 2.5% remaining (between 2.22% and 3.33%): fallback allowed, promotion denied.
+        quota.update(
+            "minimax_plan",
+            QuotaSnapshot {
+                interval_remaining_pct: Some(2.5),
+                weekly_remaining_pct: Some(80.0),
+                interval_remains_ms: Some(300_000),
+                weekly_remains_ms: None,
+                captured_at: Instant::now(),
+            },
+        );
+        let (fallback_only, _) = candidate_order_at_utc_hour(
+            &unset_reset_cfg,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            100,
+            12,
+        );
+        assert_eq!(
+            fallback_only
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+
+        // With explicit minIntervalRemainingPctAtReset=10.0: at 5m (frac = 1/18),
+        // fallback floor = 11.67%, promote floor = 12.78%. At 10.5%, both are gated out.
+        let explicit_reset_cfg = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "quotaSource": "minimax_plan",
+                "minIntervalRemainingPct": 40.0,
+                "promoteMinIntervalRemainingPct": 60.0,
+                "intervalResetTaperWindowMs": 5_400_000,
+                "minIntervalRemainingPctAtReset": 10.0,
+                "promoteToFront": true
+            }
+        })));
+        quota.update(
+            "minimax_plan",
+            QuotaSnapshot {
+                interval_remaining_pct: Some(10.5),
+                weekly_remaining_pct: Some(80.0),
+                interval_remains_ms: Some(300_000),
+                weekly_remains_ms: None,
+                captured_at: Instant::now(),
+            },
+        );
+        let (gated_order, _) = candidate_order_at_utc_hour(
+            &explicit_reset_cfg,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            100,
+            12,
+        );
+        assert_eq!(
+            gated_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
         );
     }
 
@@ -1087,5 +1279,53 @@ mod tests {
             assert_eq!(pin, 1, "off-peak hour {offpeak_hour} must keep direct pin");
             assert_eq!(order[0].0, "minimax,MiniMax-M4");
         }
+    }
+
+    #[test]
+    fn window_overrides_toggle_bypass_on_direct_between_peak_and_offpeak() {
+        // Peak base enforces bypassOnDirect=false; off-peak window [15..1) restores bypassOnDirect=true
+        // even when remaining quota (5%) is below the base floor (35%).
+        let config = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "quotaSource": "minimax_plan",
+                "minIntervalRemainingPct": 35.0,
+                "bypassOnDirect": false,
+                "windowOverrides": [
+                    {
+                        "startHourUtc": 15,
+                        "endHourUtc": 1,
+                        "bypassOnDirect": true
+                    }
+                ]
+            }
+        })));
+        let tiers = config.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(5.0), Some(80.0)));
+
+        let direct_m4 = ResolvedModel {
+            client_model: "minimax,MiniMax-M4".to_string(),
+            requested_model: "minimax,MiniMax-M4".to_string(),
+            strict: None,
+        };
+
+        // Peak hour (10 UTC): bypassOnDirect=false -> 5% < 35% -> direct pin gated out.
+        let (peak_order, peak_pin) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &direct_m4, 100, 10);
+        assert_eq!(peak_pin, 0);
+        assert_eq!(
+            peak_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+
+        // Off-peak hour (20 UTC): override bypassOnDirect=true -> direct pin bypasses 35% floor.
+        let (offpeak_order, offpeak_pin) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &direct_m4, 100, 20);
+        assert_eq!(offpeak_pin, 1);
+        assert_eq!(offpeak_order[0].0, "minimax,MiniMax-M4");
     }
 }

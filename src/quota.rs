@@ -211,32 +211,37 @@ fn fold_min_u64(acc: Option<u64>, next: Option<u64>) -> Option<u64> {
     }
 }
 
+const MIN_PLAUSIBLE_EPOCH_MS: u64 = 1_000_000_000_000;
+
 fn parse_ms_u64(value: Option<&serde_json::Value>) -> Option<u64> {
     let val = value?;
-    if let Some(n) = val.as_u64() {
-        return Some(n);
-    }
-    if let Some(n) = val.as_i64() {
-        return (n >= 0).then_some(n as u64);
-    }
-    if let Some(n) = val.as_f64() {
-        if n.is_finite() && n >= 0.0 && n <= u64::MAX as f64 {
-            return Some(n.round() as u64);
+    let parsed = if let Some(n) = val.as_u64() {
+        Some(n)
+    } else if let Some(n) = val.as_i64() {
+        (n > 0).then_some(n as u64)
+    } else if let Some(n) = val.as_f64() {
+        if n.is_finite() && n > 0.0 && n <= u64::MAX as f64 {
+            Some(n.round() as u64)
+        } else {
+            None
         }
-        return None;
-    }
-    if let Some(s) = val.as_str() {
+    } else if let Some(s) = val.as_str() {
         let trimmed = s.trim();
         if let Ok(n) = trimmed.parse::<u64>() {
-            return Some(n);
-        }
-        if let Ok(n) = trimmed.parse::<f64>() {
-            if n.is_finite() && n >= 0.0 && n <= u64::MAX as f64 {
-                return Some(n.round() as u64);
+            Some(n)
+        } else if let Ok(n) = trimmed.parse::<f64>() {
+            if n.is_finite() && n > 0.0 && n <= u64::MAX as f64 {
+                Some(n.round() as u64)
+            } else {
+                None
             }
+        } else {
+            None
         }
-    }
-    None
+    } else {
+        None
+    };
+    parsed.filter(|&n| n > 0)
 }
 
 fn current_unix_ms() -> Option<u64> {
@@ -248,8 +253,24 @@ fn current_unix_ms() -> Option<u64> {
 
 fn end_time_remains_ms(value: Option<&serde_json::Value>) -> Option<u64> {
     let end_ms = parse_ms_u64(value)?;
+    if end_ms < MIN_PLAUSIBLE_EPOCH_MS {
+        tracing::debug!(
+            end_ms,
+            min_epoch_ms = MIN_PLAUSIBLE_EPOCH_MS,
+            "Ignoring implausible end_time below epoch-ms threshold (likely epoch seconds)"
+        );
+        return None;
+    }
     let now_ms = current_unix_ms()?;
-    Some(end_ms.saturating_sub(now_ms))
+    if end_ms <= now_ms {
+        tracing::debug!(
+            end_ms,
+            now_ms,
+            "Ignoring stale end_time at or before current unix time"
+        );
+        return None;
+    }
+    Some(end_ms - now_ms)
 }
 
 fn extract_entry_times(entry: &serde_json::Value) -> (Option<u64>, Option<u64>) {
@@ -827,7 +848,7 @@ mod tests {
             (590_000..=600_000).contains(&int_ms),
             "expected ~600_000ms, got {int_ms}"
         );
-        assert_eq!(fallback.weekly_remains_ms, Some(0));
+        assert_eq!(fallback.weekly_remains_ms, None);
 
         // Multiple non-general entries fold min for countdowns too.
         let multi = json!({
@@ -850,6 +871,71 @@ mod tests {
         let folded = QuotaTracker::parse_minimax_remains_percent(&multi).expect("folded payload");
         assert_eq!(folded.interval_remains_ms, Some(300_000));
         assert_eq!(folded.weekly_remains_ms, Some(50_000_000));
+    }
+
+    #[test]
+    fn parse_live_captured_remains_percent_and_rejects_zero_and_epoch_seconds() {
+        // Verbatim live-captured MiniMax remains_percent timing shape (2026-12-10, HTTP 200).
+        let live_payload = json!({
+            "model_remains": [
+                {
+                    "model_name": "general",
+                    "start_time": 1_796_878_800_000_u64,
+                    "end_time": 1_796_896_800_000_u64,
+                    "remains_time": 1_629_111_u64,
+                    "weekly_start_time": 1_796_601_600_000_u64,
+                    "weekly_end_time": 1_797_206_400_000_u64,
+                    "weekly_remains_time": 311_229_111_u64,
+                    "current_interval_used_percent": 12.0,
+                    "current_weekly_used_percent": 35.0
+                }
+            ],
+            "base_resp": {"status_code": 0, "status_msg": "success"}
+        });
+        let live_snap = QuotaTracker::parse_minimax_remains_percent(&live_payload)
+            .expect("live capture must parse");
+        assert_eq!(live_snap.interval_remains_ms, Some(1_629_111));
+        assert_eq!(live_snap.weekly_remains_ms, Some(311_229_111));
+        assert!((live_snap.interval_remaining_pct.unwrap() - 88.0).abs() < 1e-9);
+        assert!((live_snap.weekly_remaining_pct.unwrap() - 65.0).abs() < 1e-9);
+
+        // Zero sentinel in remains_time / weekly_remains_time must resolve to None.
+        assert_eq!(parse_ms_u64(Some(&json!(0))), None);
+        assert_eq!(parse_ms_u64(Some(&json!("0"))), None);
+        assert_eq!(parse_ms_u64(Some(&json!(0.4))), None);
+        let zero_sentinel = json!({
+            "model_remains": [
+                {
+                    "model_name": "general",
+                    "current_interval_remaining_percent": 50.0,
+                    "remains_time": 0,
+                    "weekly_remains_time": 0
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let zero_snap = QuotaTracker::parse_minimax_remains_percent(&zero_sentinel)
+            .expect("zero sentinel payload still parses percentages");
+        assert_eq!(zero_snap.interval_remains_ms, None);
+        assert_eq!(zero_snap.weekly_remains_ms, None);
+
+        // Epoch-seconds end_time (< 1e12) must return None instead of Some(0).
+        assert_eq!(end_time_remains_ms(Some(&json!(1_796_896_800_u64))), None);
+        let epoch_secs_payload = json!({
+            "model_remains": [
+                {
+                    "model_name": "general",
+                    "current_interval_remaining_percent": 50.0,
+                    "end_time": 1_796_896_800_u64,
+                    "weekly_end_time": 1_797_206_400_u64
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let epoch_secs_snap = QuotaTracker::parse_minimax_remains_percent(&epoch_secs_payload)
+            .expect("epoch-seconds payload parses percentages");
+        assert_eq!(epoch_secs_snap.interval_remains_ms, None);
+        assert_eq!(epoch_secs_snap.weekly_remains_ms, None);
     }
 
     #[test]

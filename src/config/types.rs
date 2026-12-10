@@ -870,6 +870,12 @@ pub struct TierGateWindowOverride {
 
     #[serde(default, rename = "promoteToFront", alias = "promote_to_front")]
     pub promote_to_front: Option<bool>,
+
+    #[serde(default, rename = "bypassOnDirect", alias = "bypass_on_direct")]
+    pub bypass_on_direct: Option<bool>,
+
+    #[serde(default, rename = "bypassOnStrict", alias = "bypass_on_strict")]
+    pub bypass_on_strict: Option<bool>,
 }
 
 impl TierGateWindowOverride {
@@ -1013,8 +1019,12 @@ impl TierGateConfig {
             min_interval_remaining_pct_at_reset: ov
                 .and_then(|o| o.min_interval_remaining_pct_at_reset)
                 .or(self.min_interval_remaining_pct_at_reset),
-            bypass_on_direct: self.bypass_on_direct,
-            bypass_on_strict: self.bypass_on_strict,
+            bypass_on_direct: ov
+                .and_then(|o| o.bypass_on_direct)
+                .unwrap_or(self.bypass_on_direct),
+            bypass_on_strict: ov
+                .and_then(|o| o.bypass_on_strict)
+                .unwrap_or(self.bypass_on_strict),
             promote_to_front: ov
                 .and_then(|o| o.promote_to_front)
                 .unwrap_or(self.promote_to_front),
