@@ -95,25 +95,7 @@ fn load_config_result(config_json: &Value) -> Result<ccr_rust::config::Config, S
 
 /// Build the Axum app with test state.
 fn build_app(config: ccr_rust::config::Config) -> Router {
-    let state = ccr_rust::router::AppState {
-        config,
-        ewma_tracker: Arc::new(ccr_rust::routing::EwmaTracker::new()),
-        gp_router: None,
-        transformer_registry: Arc::new(ccr_rust::transformer::TransformerRegistry::new()),
-        active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        max_streams: 0,
-        ratelimit_tracker: Arc::new(ccr_rust::ratelimit::RateLimitTracker::new()),
-        circuit_breaker: Arc::new(ccr_rust::circuit_breaker::CircuitBreaker::new()),
-        admission_tracker: Arc::new(ccr_rust::admission::AdmissionTracker::new()),
-        retry_budget: Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
-        sticky_sessions: Arc::new(ccr_rust::stickiness::StickySessionTracker::new(
-            std::time::Duration::from_secs(3600),
-        )),
-        thought_signatures: Arc::new(ccr_rust::router::ThoughtSignatureCache::new()),
-        quota_tracker: Arc::new(ccr_rust::quota::QuotaTracker::new()),
-        shutdown_timeout: 30,
-        debug_capture: None,
-    };
+    let state = ccr_rust::router::AppState::from_config(config).unwrap();
     Router::new()
         .route("/v1/messages", post(ccr_rust::router::handle_messages))
         .with_state(state)

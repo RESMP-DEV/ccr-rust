@@ -22,9 +22,7 @@ use tower::ServiceExt;
 
 use ccr_rust::config::Config;
 use ccr_rust::metrics::{get_active_requests, get_active_streams};
-use ccr_rust::router::{
-    handle_chat_completions, handle_messages, handle_responses, AppState, ThoughtSignatureCache,
-};
+use ccr_rust::router::{handle_chat_completions, handle_messages, handle_responses, AppState};
 
 static STREAM_GUARD_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
@@ -37,25 +35,7 @@ fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
 }
 
 fn build_test_state(config: Config) -> AppState {
-    AppState {
-        config,
-        ewma_tracker: Arc::new(ccr_rust::routing::EwmaTracker::new()),
-        gp_router: None,
-        transformer_registry: Arc::new(ccr_rust::transformer::TransformerRegistry::new()),
-        active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        max_streams: 0,
-        ratelimit_tracker: Arc::new(ccr_rust::ratelimit::RateLimitTracker::new()),
-        circuit_breaker: Arc::new(ccr_rust::circuit_breaker::CircuitBreaker::new()),
-        admission_tracker: Arc::new(ccr_rust::admission::AdmissionTracker::new()),
-        retry_budget: Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
-        sticky_sessions: Arc::new(ccr_rust::stickiness::StickySessionTracker::new(
-            Duration::from_secs(3600),
-        )),
-        thought_signatures: Arc::new(ThoughtSignatureCache::new()),
-        quota_tracker: Arc::new(ccr_rust::quota::QuotaTracker::new()),
-        shutdown_timeout: 30,
-        debug_capture: None,
-    }
+    AppState::from_config(config).unwrap()
 }
 
 fn build_app(state: AppState) -> Router {

@@ -239,26 +239,10 @@ fn build_app_with_pollers(
     config: ccr_rust::config::Config,
 ) -> (Router, Arc<ccr_rust::quota::QuotaTracker>) {
     let quota_tracker = Arc::new(ccr_rust::quota::QuotaTracker::new());
-    let state = ccr_rust::router::AppState {
-        config,
-        ewma_tracker: Arc::new(ccr_rust::routing::EwmaTracker::new()),
-        gp_router: None,
-        transformer_registry: Arc::new(ccr_rust::transformer::TransformerRegistry::new()),
-        active_streams: Arc::new(AtomicUsize::new(0)),
-        max_streams: 0,
-        ratelimit_tracker: Arc::new(ccr_rust::ratelimit::RateLimitTracker::new()),
-        circuit_breaker: Arc::new(ccr_rust::circuit_breaker::CircuitBreaker::new()),
-        admission_tracker: Arc::new(ccr_rust::admission::AdmissionTracker::new()),
-        retry_budget: Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
-        sticky_sessions: Arc::new(ccr_rust::stickiness::StickySessionTracker::new(
-            Duration::from_secs(3600),
-        )),
-        thought_signatures: Arc::new(ccr_rust::router::ThoughtSignatureCache::new()),
-        quota_tracker: quota_tracker.clone(),
-        shutdown_timeout: 30,
-        debug_capture: None,
-    };
-    ccr_rust::quota::spawn_quota_pollers(&state.config, state.quota_tracker.clone());
+    let state = ccr_rust::router::AppState::from_config(config)
+        .unwrap()
+        .with_quota_tracker(quota_tracker.clone());
+    ccr_rust::quota::spawn_quota_pollers(&state.policy().config, state.quota_tracker.clone());
     let app = Router::new()
         .route("/v1/messages", post(ccr_rust::router::handle_messages))
         .with_state(state);

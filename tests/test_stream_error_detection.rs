@@ -16,30 +16,9 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn build_app(config: ccr_rust::config::Config) -> Router {
-    let ewma_tracker = std::sync::Arc::new(ccr_rust::routing::EwmaTracker::new());
-    let transformer_registry =
-        std::sync::Arc::new(ccr_rust::transformer::TransformerRegistry::new());
-    let active_streams = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let ratelimit_tracker = std::sync::Arc::new(ccr_rust::ratelimit::RateLimitTracker::new());
-    let state = ccr_rust::router::AppState {
-        config,
-        ewma_tracker,
-        gp_router: None,
-        transformer_registry,
-        active_streams,
-        max_streams: 512,
-        ratelimit_tracker,
-        circuit_breaker: std::sync::Arc::new(ccr_rust::circuit_breaker::CircuitBreaker::new()),
-        admission_tracker: std::sync::Arc::new(ccr_rust::admission::AdmissionTracker::new()),
-        retry_budget: std::sync::Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
-        sticky_sessions: std::sync::Arc::new(ccr_rust::stickiness::StickySessionTracker::new(
-            std::time::Duration::from_secs(3600),
-        )),
-        thought_signatures: std::sync::Arc::new(ccr_rust::router::ThoughtSignatureCache::new()),
-        quota_tracker: std::sync::Arc::new(ccr_rust::quota::QuotaTracker::new()),
-        shutdown_timeout: 30,
-        debug_capture: None,
-    };
+    let state = ccr_rust::router::AppState::from_config(config)
+        .unwrap()
+        .with_max_streams(512);
     Router::new()
         .route("/v1/messages", post(ccr_rust::router::handle_messages))
         .with_state(state)

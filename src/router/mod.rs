@@ -43,10 +43,11 @@ pub async fn health(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
     if query.contains_key("details") {
-        let router = state.config.router();
+        let policy = state.policy.load();
+        let router = policy.config.router();
         Json(serde_json::json!({
             "status": "ok",
-            "tiers": state.config.backend_tiers(),
+            "tiers": policy.config.backend_tiers(),
             "default": router.default,
         }))
         .into_response()
@@ -100,7 +101,7 @@ fn forced_non_streaming(config: &crate::config::Config, tier: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn execute_attempt<'a>(
     state: &'a AppState,
-    config: &'a crate::config::Config,
+    policy: &'a crate::config::RuntimePolicy,
     request: &AnthropicRequest,
     passthrough: &InboundPassthrough,
     tier: &str,
@@ -114,6 +115,7 @@ async fn execute_attempt<'a>(
     client_wants_stream: bool,
     request_deadline: Option<tokio::time::Instant>,
 ) -> Option<SelectedAttempt<'a>> {
+    let config = &policy.config;
     let primary_forced_non_streaming = forced_non_streaming(config, tier);
     let primary_effective_stream = client_wants_stream && !primary_forced_non_streaming;
     let retry_config = config.get_tier_retry(tier_name);
@@ -145,7 +147,7 @@ async fn execute_attempt<'a>(
     let timer = AttemptTimer::start(&state.ewma_tracker, tier_name);
     let primary_future = try_request(TryRequestArgs {
         config,
-        registry: &state.transformer_registry,
+        registry: &policy.transformer_registry,
         request,
         passthrough,
         effective_stream: primary_effective_stream,
@@ -228,7 +230,7 @@ async fn execute_attempt<'a>(
             let hedge_timer = AttemptTimer::start(&state.ewma_tracker, hedge_tier_name);
             let hedge_future = try_request(TryRequestArgs {
                 config,
-                registry: &state.transformer_registry,
+                registry: &policy.transformer_registry,
                 request,
                 passthrough,
                 effective_stream: hedge_effective_stream,
@@ -515,7 +517,8 @@ async fn handle_messages_scoped(
 ) -> Response {
     let guard = ActiveRequestGuard::new(&state.retry_budget);
     let start = std::time::Instant::now();
-    let config = &state.config;
+    let policy = state.policy.load_full();
+    let config = &policy.config;
     let tiers = config.backend_tiers();
 
     let mut request = request;
@@ -554,14 +557,14 @@ async fn handle_messages_scoped(
     );
 
     // Check for web search
-    if state.config.router().web_search.enabled && needs_web_search(&request) {
+    if config.router().web_search.enabled && needs_web_search(&request) {
         strip_search_tags(&mut request);
         if strict_model {
             info!(
                 "Web search provider suppressed for strict model request; \
                  the search tier would be a different model"
             );
-        } else if let Some(ref search_provider) = state.config.router().web_search.search_provider {
+        } else if let Some(ref search_provider) = config.router().web_search.search_provider {
             // Prepend search provider as first tier
             ordered.insert(0, (search_provider.clone(), "search".to_string()));
             #[allow(unused_assignments)]
@@ -576,7 +579,7 @@ async fn handle_messages_scoped(
     let gp_plan = if strict_model {
         None
     } else {
-        state.gp_router.as_ref().map(|gp_router| {
+        policy.gp_router.as_ref().map(|gp_router| {
             let active_streams = state.active_streams.load(Ordering::Relaxed);
             let features = selection::gp_request_features(&request);
             gp_router.plan_rerank_features(
@@ -887,7 +890,7 @@ async fn handle_messages_scoped(
                     max_retries + 1
                 );
 
-                let effective_timeout_secs = config.api_timeout_ms() as f64 / 1000.0;
+                let effective_timeout_secs = state.boot_infra.api_timeout_ms as f64 / 1000.0;
                 let Some(SelectedAttempt {
                     result,
                     tier,
@@ -897,7 +900,7 @@ async fn handle_messages_scoped(
                     hedge_launched,
                 }) = execute_attempt(
                     &state,
-                    config,
+                    &policy,
                     &request,
                     &passthrough,
                     tier,
@@ -937,7 +940,7 @@ async fn handle_messages_scoped(
                             timer.finish_failure_with_limit(effective_timeout_secs);
                             #[cfg(feature = "gp")]
                             if let (Some(gp_router), Some(plan)) =
-                                (state.gp_router.as_ref(), gp_plan.as_ref())
+                                (policy.gp_router.as_ref(), gp_plan.as_ref())
                             {
                                 gp_router.record_attempt(plan, tier, attempt, None, config);
                             }
@@ -995,7 +998,7 @@ async fn handle_messages_scoped(
                             timer.finish_success_with_limit(effective_timeout_secs);
                         #[cfg(feature = "gp")]
                         if let (Some(gp_router), Some(plan)) =
-                            (state.gp_router.as_ref(), gp_plan.as_ref())
+                            (policy.gp_router.as_ref(), gp_plan.as_ref())
                         {
                             gp_router.record_attempt(
                                 plan,
@@ -1061,7 +1064,7 @@ async fn handle_messages_scoped(
                         state.admission_tracker.record_rejection(tier);
                         #[cfg(feature = "gp")]
                         if let (Some(gp_router), Some(plan)) =
-                            (state.gp_router.as_ref(), gp_plan.as_ref())
+                            (policy.gp_router.as_ref(), gp_plan.as_ref())
                         {
                             gp_router.record_attempt(plan, tier, attempt, None, config);
                         }
@@ -1092,7 +1095,7 @@ async fn handle_messages_scoped(
                         timer.finish_failure_with_limit(effective_timeout_secs);
                         #[cfg(feature = "gp")]
                         if let (Some(gp_router), Some(plan)) =
-                            (state.gp_router.as_ref(), gp_plan.as_ref())
+                            (policy.gp_router.as_ref(), gp_plan.as_ref())
                         {
                             gp_router.record_attempt(plan, tier, attempt, None, config);
                         }
@@ -1117,7 +1120,7 @@ async fn handle_messages_scoped(
                         timer.finish_failure_with_limit(effective_timeout_secs);
                         #[cfg(feature = "gp")]
                         if let (Some(gp_router), Some(plan)) =
-                            (state.gp_router.as_ref(), gp_plan.as_ref())
+                            (policy.gp_router.as_ref(), gp_plan.as_ref())
                         {
                             gp_router.record_attempt(plan, tier, attempt, None, config);
                         }
@@ -1139,7 +1142,7 @@ async fn handle_messages_scoped(
                         timer.finish_failure_with_limit(effective_timeout_secs);
                         #[cfg(feature = "gp")]
                         if let (Some(gp_router), Some(plan)) =
-                            (state.gp_router.as_ref(), gp_plan.as_ref())
+                            (policy.gp_router.as_ref(), gp_plan.as_ref())
                         {
                             gp_router.record_attempt(plan, tier, attempt, None, config);
                         }
@@ -1298,7 +1301,8 @@ async fn handle_messages_scoped(
 
 /// List all configured presets.
 pub async fn list_presets(State(state): State<AppState>) -> impl IntoResponse {
-    let presets: Vec<_> = state
+    let policy = state.policy.load();
+    let presets: Vec<_> = policy
         .config
         .presets
         .iter()
@@ -1324,6 +1328,7 @@ pub async fn list_presets(State(state): State<AppState>) -> impl IntoResponse {
 /// Codex/OpenAI clients that call `GET /v1/models` before first request
 /// dispatch.
 pub async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
+    let policy = state.policy.load();
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1334,7 +1339,7 @@ pub async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
 
     // Alias metadata keyed by alias id; also enriches provider entries whose
     // id collides with an alias.
-    let alias_meta: std::collections::BTreeMap<&str, (&Option<String>, &Option<String>)> = state
+    let alias_meta: std::collections::BTreeMap<&str, (&Option<String>, &Option<String>)> = policy
         .config
         .router()
         .model_aliases
@@ -1352,7 +1357,7 @@ pub async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
     // Alias ownership keyed by alias id: when an alias shadows a bare provider
     // model id, the listing must credit the provider the alias routes to, not
     // whichever provider happens to list the colliding model.
-    let alias_owner: std::collections::BTreeMap<&str, &str> = state
+    let alias_owner: std::collections::BTreeMap<&str, &str> = policy
         .config
         .router()
         .model_aliases
@@ -1388,7 +1393,7 @@ pub async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
         data.push(entry);
     };
 
-    for provider in state.config.providers() {
+    for provider in policy.config.providers() {
         for model in &provider.models {
             let ids = [format!("{},{}", provider.name, model), model.to_string()];
             for id in ids {
@@ -1409,7 +1414,7 @@ pub async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
         }
     }
 
-    for alias in state.config.router().model_aliases.keys() {
+    for alias in policy.config.router().model_aliases.keys() {
         if !seen.insert(alias.clone()) {
             continue;
         }
@@ -1437,7 +1442,8 @@ pub async fn handle_preset_messages(
     Path(preset_name): Path<String>,
     Json(mut request): Json<AnthropicRequest>,
 ) -> Response {
-    let preset = match state.config.get_preset(&preset_name) {
+    let policy = state.policy.load_full();
+    let preset = match policy.config.get_preset(&preset_name) {
         Some(p) => p,
         None => {
             return (

@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub use super::thought_signatures::ThoughtSignatureCache;
 use crate::admission::AdmissionTracker;
 use crate::circuit_breaker::CircuitBreaker;
-use crate::config::Config;
+use crate::config::policy::BootInfraSummary;
+use crate::config::{Config, RuntimePolicy};
 use crate::debug_capture::DebugCapture;
 #[cfg(feature = "gp")]
 use crate::gp_router::GpRequestRouter;
@@ -72,13 +75,10 @@ impl From<anyhow::Error> for TryRequestError {
 /// Shared application state threaded through Axum handlers.
 #[derive(Clone)]
 pub struct AppState {
-    pub config: Config,
+    pub policy: Arc<ArcSwap<RuntimePolicy>>,
+    pub boot_infra: Arc<BootInfraSummary>,
+    pub max_request_body_bytes: usize,
     pub ewma_tracker: Arc<EwmaTracker>,
-    #[cfg(feature = "gp")]
-    pub gp_router: Option<Arc<GpRequestRouter>>,
-    #[cfg(not(feature = "gp"))]
-    pub gp_router: Option<()>,
-    pub transformer_registry: Arc<TransformerRegistry>,
     pub active_streams: Arc<AtomicUsize>,
     pub max_streams: usize,
     pub ratelimit_tracker: Arc<RateLimitTracker>,
@@ -92,6 +92,122 @@ pub struct AppState {
     pub shutdown_timeout: u64,
     /// Debug capture manager for recording raw API interactions.
     pub debug_capture: Option<Arc<DebugCapture>>,
+}
+
+impl AppState {
+    /// Load a strong snapshot of the active [`RuntimePolicy`].
+    pub fn policy(&self) -> Arc<RuntimePolicy> {
+        self.policy.load_full()
+    }
+
+    /// Construct [`AppState`] from a validated [`Config`] with standard
+    /// tracker defaults.
+    pub fn from_config(config: Config) -> anyhow::Result<Self> {
+        let boot_infra = Arc::new(BootInfraSummary::from_config(&config));
+        let max_request_body_bytes = config.max_request_body_bytes();
+        let sticky_ttl = Duration::from_millis(config.router().sticky_sessions.ttl_ms);
+        let policy = RuntimePolicy::from_config(config)?;
+        Ok(Self {
+            policy: Arc::new(ArcSwap::from_pointee(policy)),
+            boot_infra,
+            max_request_body_bytes,
+            ewma_tracker: Arc::new(EwmaTracker::new()),
+            active_streams: Arc::new(AtomicUsize::new(0)),
+            max_streams: 0,
+            ratelimit_tracker: Arc::new(RateLimitTracker::new()),
+            circuit_breaker: Arc::new(CircuitBreaker::new()),
+            admission_tracker: Arc::new(AdmissionTracker::new()),
+            retry_budget: Arc::new(RetryBudget::new()),
+            sticky_sessions: Arc::new(StickySessionTracker::new(sticky_ttl)),
+            thought_signatures: Arc::new(ThoughtSignatureCache::new()),
+            quota_tracker: Arc::new(QuotaTracker::new()),
+            shutdown_timeout: 30,
+            debug_capture: None,
+        })
+    }
+
+    pub fn with_ewma_tracker(mut self, ewma_tracker: Arc<EwmaTracker>) -> Self {
+        self.ewma_tracker = ewma_tracker;
+        self
+    }
+
+    pub fn with_active_streams(mut self, active_streams: Arc<AtomicUsize>) -> Self {
+        self.active_streams = active_streams;
+        self
+    }
+
+    pub fn with_max_streams(mut self, max_streams: usize) -> Self {
+        self.max_streams = max_streams;
+        self
+    }
+
+    pub fn with_ratelimit_tracker(mut self, ratelimit_tracker: Arc<RateLimitTracker>) -> Self {
+        self.ratelimit_tracker = ratelimit_tracker;
+        self
+    }
+
+    pub fn with_circuit_breaker(mut self, circuit_breaker: Arc<CircuitBreaker>) -> Self {
+        self.circuit_breaker = circuit_breaker;
+        self
+    }
+
+    pub fn with_admission_tracker(mut self, admission_tracker: Arc<AdmissionTracker>) -> Self {
+        self.admission_tracker = admission_tracker;
+        self
+    }
+
+    pub fn with_retry_budget(mut self, retry_budget: Arc<RetryBudget>) -> Self {
+        self.retry_budget = retry_budget;
+        self
+    }
+
+    pub fn with_sticky_sessions(mut self, sticky_sessions: Arc<StickySessionTracker>) -> Self {
+        self.sticky_sessions = sticky_sessions;
+        self
+    }
+
+    pub fn with_quota_tracker(mut self, quota_tracker: Arc<QuotaTracker>) -> Self {
+        self.quota_tracker = quota_tracker;
+        self
+    }
+
+    pub fn with_shutdown_timeout(mut self, shutdown_timeout: u64) -> Self {
+        self.shutdown_timeout = shutdown_timeout;
+        self
+    }
+
+    pub fn with_debug_capture(mut self, debug_capture: Option<Arc<DebugCapture>>) -> Self {
+        self.debug_capture = debug_capture;
+        self
+    }
+
+    pub fn with_max_request_body_bytes(mut self, max_request_body_bytes: usize) -> Self {
+        self.max_request_body_bytes = max_request_body_bytes;
+        self
+    }
+
+    pub fn with_transformer_registry(self, transformer_registry: Arc<TransformerRegistry>) -> Self {
+        let mut next = (*self.policy.load_full()).clone();
+        next.transformer_registry = transformer_registry;
+        self.policy.store(Arc::new(next));
+        self
+    }
+
+    #[cfg(feature = "gp")]
+    pub fn with_gp_router(self, gp_router: Option<Arc<GpRequestRouter>>) -> Self {
+        let mut next = (*self.policy.load_full()).clone();
+        next.gp_router = gp_router;
+        self.policy.store(Arc::new(next));
+        self
+    }
+
+    #[cfg(not(feature = "gp"))]
+    pub fn with_gp_router(self, gp_router: Option<()>) -> Self {
+        let mut next = (*self.policy.load_full()).clone();
+        next.gp_router = gp_router;
+        self.policy.store(Arc::new(next));
+        self
+    }
 }
 
 /// Internal Responses sentinel keys that inbound clients must never spoof.
