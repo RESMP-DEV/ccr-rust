@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
+use tokio::io::AsyncReadExt;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -267,7 +268,23 @@ async fn poll_once(
                 return None;
             };
             let path = expand_home_prefix(raw_path);
-            let meta = match tokio::fs::metadata(&path).await {
+            let mut open_opts = tokio::fs::OpenOptions::new();
+            open_opts.read(true);
+            #[cfg(unix)]
+            open_opts.custom_flags(libc::O_NONBLOCK);
+            let mut file = match open_opts.open(&path).await {
+                Ok(file) => file,
+                Err(err) => {
+                    tracing::warn!(
+                        source = %name,
+                        path = %path.display(),
+                        error = %err,
+                        "Quota file snapshot open failed"
+                    );
+                    return None;
+                }
+            };
+            let meta = match file.metadata().await {
                 Ok(meta) => meta,
                 Err(err) => {
                     tracing::warn!(
@@ -287,18 +304,16 @@ async fn poll_once(
                 );
                 return None;
             }
-            let contents = match tokio::fs::read_to_string(&path).await {
-                Ok(contents) => contents,
-                Err(err) => {
-                    tracing::warn!(
-                        source = %name,
-                        path = %path.display(),
-                        error = %err,
-                        "Quota file snapshot read failed"
-                    );
-                    return None;
-                }
-            };
+            let mut contents = String::new();
+            if let Err(err) = file.read_to_string(&mut contents).await {
+                tracing::warn!(
+                    source = %name,
+                    path = %path.display(),
+                    error = %err,
+                    "Quota file snapshot read failed"
+                );
+                return None;
+            }
             let body: serde_json::Value = match serde_json::from_str(&contents) {
                 Ok(body) => body,
                 Err(err) => {
@@ -601,6 +616,31 @@ mod tests {
         };
         let client = reqwest::Client::new();
         assert!(poll_once(&client, "dir_source", &src).await.is_none());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo_path = dir.path().join("snapshot.fifo");
+            let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            // Safety: `c_path` is a valid NUL-terminated path inside our owned tempdir.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+            let fifo_src = QuotaSourceConfig {
+                snapshot_file: Some(fifo_path.to_str().unwrap().to_string()),
+                ..src
+            };
+            let res = tokio::time::timeout(
+                Duration::from_secs(1),
+                poll_once(&client, "fifo_source", &fifo_src),
+            )
+            .await
+            .expect("poll_once must not block on a FIFO with no writer");
+            assert!(
+                res.is_none(),
+                "FIFO snapshot must be rejected as non-regular"
+            );
+        }
     }
 
     #[test]
