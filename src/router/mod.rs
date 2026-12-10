@@ -26,6 +26,7 @@ pub use streaming::{
 
 mod strict_model;
 
+mod cache_economics;
 mod selection;
 pub mod thought_signatures;
 
@@ -1019,6 +1020,14 @@ async fn handle_messages_scoped(
                             if strict_model {
                                 strict_model::mark_response(&mut response);
                             }
+                            if response.status().is_success() {
+                                cache_economics::attach_cache_economics_header(
+                                    &mut response,
+                                    config,
+                                    &state.quota_tracker,
+                                    tier,
+                                );
+                            }
                             let guard = guard.with_stream_guard_if_sse(&response);
                             return maybe_attach_request_guard(response, guard);
                         }
@@ -1026,6 +1035,14 @@ async fn handle_messages_scoped(
                         let mut response = response;
                         if strict_model {
                             strict_model::mark_response(&mut response);
+                        }
+                        if response.status().is_success() {
+                            cache_economics::attach_cache_economics_header(
+                                &mut response,
+                                config,
+                                &state.quota_tracker,
+                                tier,
+                            );
                         }
                         return maybe_attach_request_guard(response, guard);
                     }

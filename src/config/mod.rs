@@ -8,7 +8,7 @@ pub use types::*;
 mod plugins;
 pub use plugins::*;
 
-mod validate;
+pub(crate) mod validate;
 use validate::*;
 
 use anyhow::{Context, Result};

@@ -387,6 +387,26 @@ pub struct Provider {
     /// 4,000,000 tokens.
     #[serde(default, alias = "maxInflightTokens")]
     pub max_inflight_tokens: Option<u64>,
+
+    /// Optional cache-read price multiplier relative to regular input tokens
+    /// (`alpha` in `x-ccr-cache-economics`). When unset, defaults per protocol.
+    #[serde(default, rename = "cacheReadDiscount", alias = "cache_read_discount")]
+    pub cache_read_discount: Option<f64>,
+
+    /// Optional cache-write price multiplier relative to regular input tokens
+    /// (`beta` in `x-ccr-cache-economics`). When unset, defaults per protocol.
+    #[serde(
+        default,
+        rename = "cacheWriteMultiplier",
+        alias = "cache_write_multiplier"
+    )]
+    pub cache_write_multiplier: Option<f64>,
+
+    /// Optional override indicating whether reasoning effort is part of the
+    /// provider's KV-cache key (`effort_in_cache_key` in `x-ccr-cache-economics`).
+    /// When unset, defaults per protocol.
+    #[serde(default, rename = "effortInCacheKey", alias = "effort_in_cache_key")]
+    pub effort_in_cache_key: Option<bool>,
 }
 
 fn default_honor_ratelimit_headers() -> bool {

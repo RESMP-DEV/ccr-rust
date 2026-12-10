@@ -600,7 +600,7 @@ fn validate_reasoning_policy(
 }
 
 /// Validate cross-field provider requirements before the router accepts traffic.
-pub(super) fn validate_provider_contracts(providers: &[Provider]) -> Result<()> {
+pub(crate) fn validate_provider_contracts(providers: &[Provider]) -> Result<()> {
     for provider in providers {
         if let Some(max_inflight) = provider.max_inflight {
             anyhow::ensure!(
@@ -617,6 +617,31 @@ pub(super) fn validate_provider_contracts(providers: &[Provider]) -> Result<()> 
                 provider.name,
                 max_inflight_tokens
             );
+        }
+        if let Some(alpha) = provider.cache_read_discount {
+            anyhow::ensure!(
+                alpha.is_finite() && alpha > 0.0 && alpha <= 1.0,
+                "provider '{}' cacheReadDiscount must be finite and in (0.0, 1.0], got {}",
+                provider.name,
+                alpha
+            );
+        }
+        if let Some(beta) = provider.cache_write_multiplier {
+            anyhow::ensure!(
+                beta.is_finite() && (0.0..=10.0).contains(&beta),
+                "provider '{}' cacheWriteMultiplier must be finite and in [0.0, 10.0], got {}",
+                provider.name,
+                beta
+            );
+            if let Some(alpha) = provider.cache_read_discount {
+                anyhow::ensure!(
+                    beta >= alpha,
+                    "provider '{}' cacheWriteMultiplier ({}) must be >= cacheReadDiscount ({})",
+                    provider.name,
+                    beta,
+                    alpha
+                );
+            }
         }
         model_map::validate(provider)?;
         let Some(reasoning_effort) = provider.force_reasoning_effort.as_deref() else {
