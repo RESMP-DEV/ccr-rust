@@ -30,10 +30,12 @@ pub struct StreamVerifyCtx {
     pub circuit_attempt: Option<crate::circuit_breaker::CircuitAttempt>,
 }
 
+pub mod completion;
 mod decoder;
 #[cfg(test)]
 mod tests;
 
+pub use completion::*;
 pub use decoder::SseFrameDecoder;
 
 /// Parsed SSE frame with `event` and combined multi-line `data`.
@@ -46,17 +48,12 @@ pub struct SseFrame {
 impl SseFrame {
     /// Re-serialize into SSE format.
     pub fn to_sse_string(&self) -> String {
-        let mut out = String::new();
-        if let Some(event) = &self.event {
-            out.push_str("event: ");
-            out.push_str(event);
-            out.push('\n');
-        }
-
+        let mut out = self
+            .event
+            .as_deref()
+            .map_or_else(String::new, |e| format!("event: {e}\n"));
         for line in self.data.split('\n') {
-            out.push_str("data: ");
-            out.push_str(line);
-            out.push('\n');
+            out.push_str(&format!("data: {line}\n"));
         }
         out.push('\n');
         out
