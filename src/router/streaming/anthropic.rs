@@ -31,6 +31,7 @@ pub async fn stream_anthropic_response_with_tracking(
     let pricing = verify_ctx.pricing;
     let served_model = verify_ctx.served_model.clone();
     let active_stream_guard = ActiveStreamGuard::from_current_scope();
+    let mut completion = crate::sse::take_current_stream_completion();
 
     tokio::spawn(async move {
         let _active_stream_guard = active_stream_guard;
@@ -119,26 +120,18 @@ pub async fn stream_anthropic_response_with_tracking(
                     }
 
                     // Also track content length for estimation fallback
-                    if let Some(delta) = event.get("delta") {
-                        if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
-                            if first_token_time.is_none() && !text.is_empty() {
-                                first_token_time = Some(std::time::Instant::now());
-                            }
+                    for field in ["delta", "content_block"] {
+                        if let Some(text) = event
+                            .get(field)
+                            .and_then(|v| v.get("text"))
+                            .and_then(|v| v.as_str())
+                        {
                             if !text.is_empty() {
-                                last_token_time = Some(std::time::Instant::now());
+                                let now = std::time::Instant::now();
+                                first_token_time.get_or_insert(now);
+                                last_token_time = Some(now);
+                                accumulated_content_len += text.len();
                             }
-                            accumulated_content_len += text.len();
-                        }
-                    }
-                    if let Some(content_block) = event.get("content_block") {
-                        if let Some(text) = content_block.get("text").and_then(|v| v.as_str()) {
-                            if first_token_time.is_none() && !text.is_empty() {
-                                first_token_time = Some(std::time::Instant::now());
-                            }
-                            if !text.is_empty() {
-                                last_token_time = Some(std::time::Instant::now());
-                            }
-                            accumulated_content_len += text.len();
                         }
                     }
                 }
@@ -175,6 +168,7 @@ pub async fn stream_anthropic_response_with_tracking(
                 }
                 if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
                     upstream_completed_cleanly = false;
+                    completion = None;
                     break;
                 }
                 $forwarded = true;
@@ -209,6 +203,9 @@ pub async fn stream_anthropic_response_with_tracking(
                         }
                         Err(e) => {
                             upstream_completed_cleanly = false;
+                            if let Some(c) = completion.take() {
+                                c.finish(false);
+                            }
                             // Recover the pending final frame before the
                             // transport error reaches the client, so a
                             // newline-terminated tail is not dropped.
@@ -225,6 +222,7 @@ pub async fn stream_anthropic_response_with_tracking(
                 _ = tx.closed() => {
                     tracing::debug!("Client disconnected, aborting Anthropic upstream");
                     upstream_completed_cleanly = false;
+                    completion = None;
                     break;
                 }
             }
@@ -240,6 +238,9 @@ pub async fn stream_anthropic_response_with_tracking(
         }
 
         if ended_with_timeout {
+            if let Some(c) = completion.take() {
+                c.finish(false);
+            }
             send_stream_timeout_error(&tx, &tier_name, idle_timeout).await;
             return;
         }
@@ -327,22 +328,17 @@ pub async fn stream_anthropic_response_with_tracking(
                 permit.record_success();
             }
             if let Some(ref tracker) = verify_ctx.ratelimit_tracker {
-                if let Some((remaining, reset_at)) = &verify_ctx.rate_limit_info {
-                    tracker.record_success_if_current(
-                        &verify_ctx.ratelimit_key,
-                        verify_ctx.ratelimit_generation,
-                        *remaining,
-                        *reset_at,
-                    );
-                } else {
-                    tracker.record_success_if_current(
-                        &verify_ctx.ratelimit_key,
-                        verify_ctx.ratelimit_generation,
-                        None,
-                        None,
-                    );
-                }
+                let (remaining, reset_at) = verify_ctx.rate_limit_info.unwrap_or((None, None));
+                tracker.record_success_if_current(
+                    &verify_ctx.ratelimit_key,
+                    verify_ctx.ratelimit_generation,
+                    remaining,
+                    reset_at,
+                );
             }
+        }
+        if let Some(c) = completion.take() {
+            c.finish(upstream_completed_cleanly);
         }
     });
 
