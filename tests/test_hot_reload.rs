@@ -365,7 +365,10 @@ async fn failed_reload_preserves_prior_policy_and_auth_invariant_fails_closed() 
     assert_eq!(bad_json_body["error"]["type"], "reload_error");
     assert_eq!(bad_json_body["error"]["kind"], "config_load");
     assert_eq!(coordinator.generation(), 0);
-    assert_eq!(state.policy().config.backend_tiers(), vec!["mock,model-v1"]);
+    assert_eq!(
+        state.policy_snapshot().config.backend_tiers(),
+        vec!["mock,model-v1"]
+    );
 
     // 2. Dropping AUTH_PORT + CLIENT_API_KEY while boot_infra.auth_port.is_some() must fail closed.
     let drop_auth_config = json!({
@@ -497,7 +500,10 @@ async fn missing_config_file_returns_500_io_error_and_preserves_prior_policy() {
     assert_eq!(body["error"]["type"], "reload_error");
     assert_eq!(body["error"]["kind"], "io_error");
     assert_eq!(coordinator.generation(), 0);
-    assert_eq!(state.policy().config.backend_tiers(), vec!["mock,model-v1"]);
+    assert_eq!(
+        state.policy_snapshot().config.backend_tiers(),
+        vec!["mock,model-v1"]
+    );
 
     coordinator.shutdown().await;
 }

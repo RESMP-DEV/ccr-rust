@@ -72,7 +72,7 @@ impl ReloadCoordinator {
     /// [`QuotaPollerSupervisor`] for `state`'s active configuration.
     pub fn new(config_path: PathBuf, state: AppState) -> Self {
         let initial_supervisor = {
-            let policy = state.policy();
+            let policy = state.policy_snapshot();
             QuotaPollerSupervisor::spawn(&policy.config, state.quota_tracker.clone())
         };
         Self {
@@ -602,7 +602,10 @@ mod tests {
         }
 
         assert_eq!(coordinator.generation(), 1);
-        assert_eq!(state.policy().config.backend_tiers(), vec!["p1,m2"]);
+        assert_eq!(
+            state.policy_snapshot().config.backend_tiers(),
+            vec!["p1,m2"]
+        );
         assert!(
             coordinator.inner.quota_supervisor.lock().await.is_some(),
             "quota_supervisor must remain populated after mid-flight caller cancellation"

@@ -103,20 +103,20 @@ SOURCE_ROOT = ROOT / "src"
 # wiring: AppState::from_config + builders (router/types.rs), fail-closed
 # require_client_auth (client_auth.rs), single-snapshot router handlers
 # (router/mod.rs, responses_api/handler.rs), and main.rs boot-state wiring.
-# Measured total 54973; router/mod.rs stays at 1923 (ceiling 1927), no hotspot
+# Re-pinned again 2026-12-10 for PR #101 Kilo review fixes: dropped unused
+# mutating/diverging AppState builders and renamed policy() -> policy_snapshot()
+# (router/types.rs), threaded single RuntimePolicy snapshot through
+# handle_preset_messages into handle_messages_scoped (extracting router/tests.rs
+# so router/mod.rs drops to 1435, below its 1927 hotspot ceiling), added
+# boot-time AUTH_PORT/CLIENT_API_KEY guard (main.rs, config/mod.rs test), and
+# preserved the aggregate external-plugin log line in build_transformer_registry
+# (config/policy.rs). Measured total 55174; zero hotspot ceiling breaches.
+# Re-pinned 2026-12-10 for Phase 3C reload triggers & PR #102 Kilo review fixes
+# merged with PR #101: cancellation-safe ReloadCoordinator::reload via detached
+# ReloadInner task, 500 io_error mapping, loopback-only local_reload_coordinator
+# gating, and bounded SIGHUP/shutdown drain. Measured total 55932; zero hotspot
 # ceilings changed.
-# Re-pinned 2026-12-10 for Phase 3C reload triggers: src/reload.rs
-# (ReloadCoordinator, ReloadReport, resolve_reload_path, loopback-only CSRF
-# Origin guard, handle_admin_reload, spawn_sighup_handler), src/lib.rs export,
-# and src/main.rs SIGHUP + local-only POST /admin/reload + shutdown drain
-# wiring. Measured total 55387; zero hotspot ceilings changed.
-# Re-pinned 2026-12-10 for PR #102 review fixes: cancellation-safe
-# ReloadCoordinator::reload via detached ReloadInner task + regression test,
-# 500 io_error mapping for ConfigLoad std::io::Error causes, loopback-only
-# local_reload_coordinator gating + test in src/main.rs, and bounded SIGHUP /
-# shutdown drain with in-flight SIGHUP shutdown test in src/reload.rs.
-# Measured total 55731; zero hotspot ceilings changed.
-TOTAL_CEILING = 55_731
+TOTAL_CEILING = 55_932
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
