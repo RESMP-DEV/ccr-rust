@@ -399,10 +399,81 @@ _STRATA_QWEN4_35B_GATES: dict[str, dict[str, Any]] = {
     route: dict(_STRATA_QWEN4_35B_TIER_GATE)
     for route in (_STRATA_QWEN4_35B_ROUTE, _STRATA_QWEN4_35B_ROUTE_B)
 }
+# 2026-12-10 live wire probes and :3456 logs: on https://api.z.ai/api/v1/responses,
+# glm-5.4 achieved 99.8% prompt cache hit rate while spending 30-41% of output
+# tokens on unmodulated "max" reasoning because Z.AI had no reasoningPolicy.
+# Setting reasoning.effort to "low" cut reasoning tokens 30-33% (118 -> 82).
+_ZAI_GLM54_MAIN_TIER_GATE: dict[str, Any] = {
+    "reasoningPolicy": {
+        "toolContinuationMaxEffort": "low",
+        "largePromptTokens": 150000,
+        "largePromptMaxEffort": "medium",
+        "retryStepDown": 1,
+        "hedgeMaxEffort": "low",
+        "bypassOnStrict": True,
+    },
+}
+_ZAI_GLM54_WORKER_TIER_GATE: dict[str, Any] = {
+    "reasoningPolicy": {
+        "maxEffort": "medium",
+        "toolContinuationMaxEffort": "low",
+        "largePromptTokens": 100000,
+        "largePromptMaxEffort": "low",
+        "retryStepDown": 1,
+        "hedgeMaxEffort": "low",
+        "highConcurrencyThreshold": 4,
+        "highConcurrencyMaxEffort": "low",
+        "bypassOnStrict": True,
+    },
+}
+# 2026-12-10 live wire probe: glm-5.3-flash returned HTTP 200 on all effort
+# levels and cut reasoning tokens 32.5% (120 -> 81) at "low" vs "high"/"max".
+_ZAI_GLM53_FLASH_MAIN_TIER_GATE: dict[str, Any] = {
+    "reasoningPolicy": {
+        "maxEffort": "high",
+        "toolContinuationMaxEffort": "low",
+        "largePromptTokens": 120000,
+        "largePromptMaxEffort": "low",
+        "retryStepDown": 1,
+        "hedgeMaxEffort": "low",
+        "bypassOnStrict": True,
+    },
+}
+_ZAI_GLM53_FLASH_WORKER_TIER_GATE: dict[str, Any] = {
+    "reasoningPolicy": {
+        "maxEffort": "medium",
+        "toolContinuationMaxEffort": "low",
+        "largePromptTokens": 80000,
+        "largePromptMaxEffort": "low",
+        "retryStepDown": 1,
+        "hedgeMaxEffort": "low",
+        "highConcurrencyThreshold": 4,
+        "highConcurrencyMaxEffort": "low",
+        "bypassOnStrict": True,
+    },
+}
+# 2026-12-10 live wire probe: gemini-4-hydrogen burned all 1024 max_tokens in
+# hidden thoughts at "xhigh" and rejected "minimal" with HTTP 400, while "low"
+# (2.00s) and "high" (1.92s) answered cleanly. Cap maxEffort at "high" and
+# hedgeMaxEffort/toolContinuationMaxEffort at "low".
+_GEMINI_HYDROGEN_TIER_GATE: dict[str, Any] = {
+    "reasoningPolicy": {
+        "maxEffort": "high",
+        "toolContinuationMaxEffort": "low",
+        "largePromptTokens": 120000,
+        "largePromptMaxEffort": "medium",
+        "retryStepDown": 1,
+        "hedgeMaxEffort": "low",
+        "bypassOnStrict": True,
+    },
+}
 MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
     name: {
         "minimax,MiniMax-M4": copy.deepcopy(_M4_MAIN_TIER_GATE),
         "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_MAIN_TIER_GATE),
+        "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_MAIN_TIER_GATE),
+        "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_MAIN_TIER_GATE),
+        "gemini-api,gemini-4-hydrogen": copy.deepcopy(_GEMINI_HYDROGEN_TIER_GATE),
         **{route: copy.deepcopy(gate) for route, gate in _STRATA_QWEN4_35B_GATES.items()},
     }
     for name in ("config.json", "config-auth.json")
@@ -413,7 +484,8 @@ MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
 # M3.1-Flash gates, glm-workers.json carries its priority-stratified
 # M3.1-Flash gate plus _M4_WORKER_DIRECT_TIER_GATE (bypassOnDirect=False) for
 # its direct-only M4 seat, and ocr-reviewers.json carries M3.1-Flash only (no
-# M4 gate).
+# M4 gate). All four consumers carry reasoningPolicy-only gates for Z.AI
+# glm-5.4, glm-5.3-flash, and gemini-4-hydrogen.
 MACHINE_CONSUMER_TIER_GATES.update(
     {
         "glm-workers.json": {
@@ -423,6 +495,9 @@ MACHINE_CONSUMER_TIER_GATES.update(
             },
             "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_WORKER_TIER_GATE),
             "minimax,MiniMax-M4": copy.deepcopy(_M4_WORKER_DIRECT_TIER_GATE),
+            "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_WORKER_TIER_GATE),
+            "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_WORKER_TIER_GATE),
+            "gemini-api,gemini-4-hydrogen": copy.deepcopy(_GEMINI_HYDROGEN_TIER_GATE),
         },
         "ocr-reviewers.json": {
             **{
@@ -430,6 +505,9 @@ MACHINE_CONSUMER_TIER_GATES.update(
                 for route, gate in _STRATA_QWEN4_35B_GATES.items()
             },
             "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_OCR_TIER_GATE),
+            "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_WORKER_TIER_GATE),
+            "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_WORKER_TIER_GATE),
+            "gemini-api,gemini-4-hydrogen": copy.deepcopy(_GEMINI_HYDROGEN_TIER_GATE),
         },
     }
 )
@@ -806,7 +884,11 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # bypassOnDirect=False, and OCR M3.1-Flash with bypassOnDirect=False).
     # Recomputed with the same hashing load_policy applies to the machine
     # policy body, sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "318b92249b20567e8b03f09775a8158c5fcf30a192eaab154906d12bce387000"
+    # 2026-12-10 (Phase 3.5E): deploy reasoningPolicy-only tier gates for
+    # zai,glm-5.4, zai,glm-5.3-flash, and gemini-api,gemini-4-hydrogen across
+    # all four consumers while preserving all existing tiers and MiniMax/Strata
+    # gates verbatim.
+    "71c29537e099627439c020306a410e1c3c530f46e65cd040468d9dc09f0ed59d"
 )
 
 

@@ -857,10 +857,14 @@ impl ReasoningEffort {
         }
     }
 
-    /// Wire effort label for OpenAI Chat Completions (mapping `Max` -> `"xhigh"` on Gemini).
+    /// Wire effort label for OpenAI Chat Completions (`Max` -> `"xhigh"`,
+    /// `Minimal` -> `"low"` on Gemini because 2026-12-10 live probe against
+    /// `gemini-4-hydrogen` returned HTTP 400: Thinking level MINIMAL is not
+    /// supported for this model).
     pub fn as_openai_str(self, is_gemini: bool) -> &'static str {
         match self {
             Self::Max if is_gemini => "xhigh",
+            Self::Minimal if is_gemini => "low",
             _ => self.as_canonical_str(),
         }
     }
