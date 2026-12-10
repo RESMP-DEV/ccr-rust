@@ -11,6 +11,7 @@ use anyhow::Result;
 
 use super::types::PersistenceConfig;
 use super::Config;
+use crate::debug_capture::DebugCaptureConfig;
 #[cfg(feature = "gp")]
 use crate::gp_router::GpRequestRouter;
 use crate::transformer::TransformerRegistry;
@@ -22,6 +23,8 @@ pub enum ReloadError {
     ConfigLoad(anyhow::Error),
     /// Build-feature validation (e.g. `gp` feature or `kplsDim` bounds) failed.
     BuildSupport(anyhow::Error),
+    /// Hot-reload attempted to break an active listener authentication invariant.
+    AuthInvariant(String),
 }
 
 impl fmt::Display for ReloadError {
@@ -29,6 +32,7 @@ impl fmt::Display for ReloadError {
         match self {
             Self::ConfigLoad(err) => write!(f, "failed to load config: {err}"),
             Self::BuildSupport(err) => write!(f, "unsupported build configuration: {err}"),
+            Self::AuthInvariant(msg) => write!(f, "auth invariant violated: {msg}"),
         }
     }
 }
@@ -37,6 +41,7 @@ impl std::error::Error for ReloadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::ConfigLoad(err) | Self::BuildSupport(err) => Some(err.as_ref()),
+            Self::AuthInvariant(_) => None,
         }
     }
 }
@@ -49,10 +54,13 @@ pub struct BootInfraSummary {
     pub port: u16,
     pub auth_host: String,
     pub auth_port: Option<u16>,
+    pub api_timeout_ms: u64,
+    pub proxy_url: Option<String>,
     pub max_request_body_bytes: usize,
     pub pool_max_idle_per_host: usize,
     pub pool_idle_timeout_ms: u64,
     pub persistence: PersistenceConfig,
+    pub debug_capture: DebugCaptureConfig,
     pub sticky_sessions_ttl_ms: u64,
 }
 
@@ -65,10 +73,13 @@ impl BootInfraSummary {
             port: file.port,
             auth_host: file.auth_host.clone(),
             auth_port: file.auth_port,
+            api_timeout_ms: file.api_timeout_ms,
+            proxy_url: file.proxy_url.clone(),
             max_request_body_bytes: config.max_request_body_bytes(),
             pool_max_idle_per_host: file.pool_max_idle_per_host,
             pool_idle_timeout_ms: file.pool_idle_timeout_ms,
             persistence: file.persistence.clone(),
+            debug_capture: file.debug_capture.clone(),
             sticky_sessions_ttl_ms: file.router.sticky_sessions.ttl_ms,
         }
     }
@@ -101,6 +112,18 @@ impl BootInfraSummary {
                 self.auth_port, next.auth_port
             ));
         }
+        if self.api_timeout_ms != next.api_timeout_ms {
+            warnings.push(format!(
+                "boot-only field API_TIMEOUT_MS changed ({} -> {}); restart required for HTTP client timeout change to take effect",
+                self.api_timeout_ms, next.api_timeout_ms
+            ));
+        }
+        if self.proxy_url != next.proxy_url {
+            warnings.push(
+                "boot-only field PROXY_URL changed; restart required for HTTP proxy change to take effect"
+                    .to_string(),
+            );
+        }
         if self.max_request_body_bytes != next.max_request_body_bytes {
             warnings.push(format!(
                 "boot-only field MAX_REQUEST_BODY_BYTES changed ({} -> {}); restart required for request limit change to take effect",
@@ -122,6 +145,12 @@ impl BootInfraSummary {
         if self.persistence != next.persistence {
             warnings.push(
                 "boot-only field Persistence changed; restart required for persistence backend change to take effect"
+                    .to_string(),
+            );
+        }
+        if self.debug_capture != next.debug_capture {
+            warnings.push(
+                "boot-only field DebugCapture changed; restart required for debug capture change to take effect"
                     .to_string(),
             );
         }
@@ -170,23 +199,27 @@ impl RuntimePolicy {
         })
     }
 
-    /// Reload configuration from `path` while reusing `http_client`, diffing
-    /// boot-only settings against `previous`, and preserving the GP surrogate
-    /// when both `gp_routing` and `backend_tiers()` are unchanged.
+    /// Reload configuration from `path` while reusing `http_client`, enforcing
+    /// boot-time listener invariants and diffing boot-only settings against
+    /// `boot_infra`, and preserving the GP surrogate from `previous` when both
+    /// `gp_routing` and `backend_tiers()` are unchanged.
     pub fn reload_from_file(
         path: &Path,
         http_client: reqwest::Client,
+        boot_infra: &BootInfraSummary,
         previous: &RuntimePolicy,
     ) -> std::result::Result<(Self, Vec<String>), ReloadError> {
-        Self::load_from_file(path, http_client, Some(previous))
+        Self::load_from_file(path, http_client, Some(boot_infra), Some(previous))
     }
 
-    /// Load a [`RuntimePolicy`] from `path`, reusing `http_client` and
-    /// optionally preserving unchanged GP state and collecting boot-only diff
-    /// warnings relative to `prev_policy`.
+    /// Load a [`RuntimePolicy`] from `path`, reusing `http_client`, optionally
+    /// enforcing boot-time invariants and collecting boot-only diff warnings
+    /// relative to `boot_infra`, and preserving unchanged GP state from
+    /// `prev_policy`.
     pub fn load_from_file(
         path: &Path,
         http_client: reqwest::Client,
+        boot_infra: Option<&BootInfraSummary>,
         prev_policy: Option<&RuntimePolicy>,
     ) -> std::result::Result<(Self, Vec<String>), ReloadError> {
         let new_config =
@@ -195,11 +228,17 @@ impl RuntimePolicy {
             .validate_build_support()
             .map_err(ReloadError::BuildSupport)?;
 
-        let warnings = prev_policy
-            .map(|prev| {
-                BootInfraSummary::from_config(&prev.config)
-                    .diff_warnings(&BootInfraSummary::from_config(&new_config))
-            })
+        if let Some(boot) = boot_infra {
+            if boot.auth_port.is_some() && new_config.client_api_key().is_none() {
+                return Err(ReloadError::AuthInvariant(
+                    "active authenticated listener (AUTH_PORT) cannot drop CLIENT_API_KEY on hot-reload without restarting"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let warnings = boot_infra
+            .map(|boot| boot.diff_warnings(&BootInfraSummary::from_config(&new_config)))
             .unwrap_or_default();
 
         let transformer_registry =
@@ -293,6 +332,7 @@ mod tests {
             .unwrap();
         let initial_config =
             Config::from_file_reusing_client(&path, custom_client.clone()).unwrap();
+        let boot_infra = BootInfraSummary::from_config(&initial_config);
         let prev = RuntimePolicy::from_config(initial_config).unwrap();
 
         // Update provider base URL and add a model alias while keeping tiers and gpRouting identical.
@@ -302,7 +342,8 @@ mod tests {
         write_config(&path, &updated);
 
         let (next, warnings) =
-            RuntimePolicy::reload_from_file(&path, custom_client, &prev).expect("reload succeeds");
+            RuntimePolicy::reload_from_file(&path, custom_client, &boot_infra, &prev)
+                .expect("reload succeeds");
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert_eq!(
             next.config.providers()[0].api_base_url,
@@ -354,9 +395,13 @@ mod tests {
 
         // Changing tiers must rebuild GpRequestRouter rather than reusing stale indices.
         write_config(&path, &base_config_json(true, vec!["p2,m2", "p1,m1"]));
-        let (reordered, _) =
-            RuntimePolicy::reload_from_file(&path, next.config.http_client().clone(), &next)
-                .expect("reload with reordered tiers succeeds");
+        let (reordered, _) = RuntimePolicy::reload_from_file(
+            &path,
+            next.config.http_client().clone(),
+            &boot_infra,
+            &next,
+        )
+        .expect("reload with reordered tiers succeeds");
         #[cfg(feature = "gp")]
         {
             let prev_gp = next.gp_router.as_ref().unwrap();
@@ -376,6 +421,7 @@ mod tests {
         write_config(&path, &base_config_json(false, vec!["p1,m1", "p2,m2"]));
 
         let initial_config = Config::from_file(path.to_str().unwrap()).unwrap();
+        let boot_infra = BootInfraSummary::from_config(&initial_config);
         let prev = RuntimePolicy::from_config(initial_config).unwrap();
 
         let mut updated = base_config_json(false, vec!["p1,m1", "p2,m2"]);
@@ -384,9 +430,13 @@ mod tests {
         updated["Router"]["stickySessions"] = json!({ "enabled": true, "ttlMs": 120_000 });
         write_config(&path, &updated);
 
-        let (next, warnings) =
-            RuntimePolicy::reload_from_file(&path, prev.config.http_client().clone(), &prev)
-                .expect("boot-only changes should warn rather than fail");
+        let (next, warnings) = RuntimePolicy::reload_from_file(
+            &path,
+            prev.config.http_client().clone(),
+            &boot_infra,
+            &prev,
+        )
+        .expect("boot-only changes should warn rather than fail");
 
         assert!(warnings.iter().any(|w| w.contains("PORT")), "{warnings:?}");
         assert!(
@@ -411,12 +461,13 @@ mod tests {
         write_config(&path, &base_config_json(false, vec!["p1,m1"]));
 
         let initial_config = Config::from_file(path.to_str().unwrap()).unwrap();
+        let boot_infra = BootInfraSummary::from_config(&initial_config);
         let prev = RuntimePolicy::from_config(initial_config).unwrap();
         let client = prev.config.http_client().clone();
 
         // Broken JSON
         std::fs::write(&path, b"{not valid json").unwrap();
-        let err = RuntimePolicy::reload_from_file(&path, client.clone(), &prev)
+        let err = RuntimePolicy::reload_from_file(&path, client.clone(), &boot_infra, &prev)
             .expect_err("invalid JSON must fail");
         assert!(matches!(err, ReloadError::ConfigLoad(_)), "{err}");
 
@@ -425,7 +476,7 @@ mod tests {
         invalid_router["Router"]["strictDirect"] = json!(true);
         invalid_router["Router"]["ignoreDirect"] = json!(true);
         write_config(&path, &invalid_router);
-        let err = RuntimePolicy::reload_from_file(&path, client.clone(), &prev)
+        let err = RuntimePolicy::reload_from_file(&path, client.clone(), &boot_infra, &prev)
             .expect_err("conflicting router flags must fail");
         assert!(matches!(err, ReloadError::ConfigLoad(_)), "{err}");
 
@@ -433,7 +484,7 @@ mod tests {
         let mut missing_env = base_config_json(false, vec!["p1,m1"]);
         missing_env["Providers"][0]["api_key"] = json!("${CCR_MISSING_POLICY_TEST_KEY}");
         write_config(&path, &missing_env);
-        let err = RuntimePolicy::reload_from_file(&path, client.clone(), &prev)
+        let err = RuntimePolicy::reload_from_file(&path, client.clone(), &boot_infra, &prev)
             .expect_err("unexpanded credential must fail");
         assert!(matches!(err, ReloadError::ConfigLoad(_)), "{err}");
 
@@ -443,9 +494,134 @@ mod tests {
             let mut invalid_gp = base_config_json(true, vec!["p1,m1"]);
             invalid_gp["Router"]["gpRouting"]["kplsDim"] = json!(0);
             write_config(&path, &invalid_gp);
-            let err = RuntimePolicy::reload_from_file(&path, client, &prev)
+            let err = RuntimePolicy::reload_from_file(&path, client, &boot_infra, &prev)
                 .expect_err("kplsDim=0 must fail build support validation");
             assert!(matches!(err, ReloadError::BuildSupport(_)), "{err}");
         }
+    }
+
+    #[test]
+    fn reload_rejects_dropping_client_api_key_when_auth_listener_booted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut booted = base_config_json(false, vec!["p1,m1"]);
+        booted["PORT"] = json!(3456);
+        booted["AUTH_PORT"] = json!(3457);
+        booted["CLIENT_API_KEY"] = json!("key-1");
+        write_config(&path, &booted);
+
+        let initial_config = Config::from_file(path.to_str().unwrap()).unwrap();
+        let boot_infra = BootInfraSummary::from_config(&initial_config);
+        let prev = RuntimePolicy::from_config(initial_config).unwrap();
+        let client = prev.config.http_client().clone();
+
+        // Removing both AUTH_PORT and CLIENT_API_KEY passes static config validation,
+        // but must fail closed on hot-reload because the booted AUTH_PORT listener is still live.
+        let mut dropped = base_config_json(false, vec!["p1,m1"]);
+        dropped["PORT"] = json!(3456);
+        write_config(&path, &dropped);
+
+        let err = RuntimePolicy::reload_from_file(&path, client.clone(), &boot_infra, &prev)
+            .expect_err("dropping CLIENT_API_KEY while AUTH_PORT booted must fail closed");
+        assert!(matches!(err, ReloadError::AuthInvariant(_)), "{err}");
+        assert!(err.to_string().contains("AUTH_PORT"), "{err}");
+        assert!(err.to_string().contains("CLIENT_API_KEY"), "{err}");
+        assert!(std::error::Error::source(&err).is_none());
+
+        // Rotating CLIENT_API_KEY while AUTH_PORT stays active must succeed.
+        let mut rotated = base_config_json(false, vec!["p1,m1"]);
+        rotated["PORT"] = json!(3456);
+        rotated["AUTH_PORT"] = json!(3457);
+        rotated["CLIENT_API_KEY"] = json!("key-2");
+        write_config(&path, &rotated);
+
+        let (next, warnings) = RuntimePolicy::reload_from_file(&path, client, &boot_infra, &prev)
+            .expect("rotating CLIENT_API_KEY while AUTH_PORT is active must succeed");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let mut new_headers = axum::http::HeaderMap::new();
+        new_headers.insert("x-api-key", "key-2".parse().unwrap());
+        let mut old_headers = axum::http::HeaderMap::new();
+        old_headers.insert("x-api-key", "key-1".parse().unwrap());
+        let rotated_key = next.config.client_api_key().expect("rotated key");
+        assert!(rotated_key.authorizes(&new_headers));
+        assert!(!rotated_key.authorizes(&old_headers));
+    }
+
+    #[test]
+    fn reload_diffs_against_boot_infra_not_previous_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut booted = base_config_json(false, vec!["p1,m1"]);
+        booted["PORT"] = json!(3456);
+        booted["API_TIMEOUT_MS"] = json!(30_000);
+        write_config(&path, &booted);
+
+        let initial_config = Config::from_file(path.to_str().unwrap()).unwrap();
+        let boot_infra = BootInfraSummary::from_config(&initial_config);
+        let prev = RuntimePolicy::from_config(initial_config).unwrap();
+        let client = prev.config.http_client().clone();
+
+        // Reload 1: change PORT, API_TIMEOUT_MS, PROXY_URL, and DebugCapture -> all warn.
+        let mut drifted = base_config_json(false, vec!["p1,m1"]);
+        drifted["PORT"] = json!(4567);
+        drifted["API_TIMEOUT_MS"] = json!(45_000);
+        drifted["PROXY_URL"] = json!("http://secret-user:secret-pass@127.0.0.1:8888");
+        drifted["DebugCapture"] = json!({ "enabled": true });
+        write_config(&path, &drifted);
+
+        let (after_one, warnings_one) =
+            RuntimePolicy::reload_from_file(&path, client.clone(), &boot_infra, &prev)
+                .expect("reload 1 succeeds");
+        assert!(
+            warnings_one.iter().any(|w| w.contains("PORT")),
+            "{warnings_one:?}"
+        );
+        assert!(
+            warnings_one.iter().any(|w| w.contains("API_TIMEOUT_MS")),
+            "{warnings_one:?}"
+        );
+        let proxy_warning = warnings_one
+            .iter()
+            .find(|w| w.contains("PROXY_URL"))
+            .expect("expected PROXY_URL warning");
+        assert!(
+            !proxy_warning.contains("secret-pass"),
+            "PROXY_URL warning must not leak credentials: {proxy_warning}"
+        );
+        assert!(
+            warnings_one.iter().any(|w| w.contains("DebugCapture")),
+            "{warnings_one:?}"
+        );
+
+        // Reload 2: keep the drifted values unchanged -> still warns relative to boot_infra!
+        let (after_two, warnings_two) =
+            RuntimePolicy::reload_from_file(&path, client.clone(), &boot_infra, &after_one)
+                .expect("reload 2 succeeds");
+        assert!(
+            warnings_two.iter().any(|w| w.contains("PORT")),
+            "ongoing PORT drift must keep warning: {warnings_two:?}"
+        );
+        assert!(
+            warnings_two.iter().any(|w| w.contains("API_TIMEOUT_MS")),
+            "ongoing API_TIMEOUT_MS drift must keep warning: {warnings_two:?}"
+        );
+        assert!(
+            warnings_two.iter().any(|w| w.contains("PROXY_URL")),
+            "ongoing PROXY_URL drift must keep warning: {warnings_two:?}"
+        );
+        assert!(
+            warnings_two.iter().any(|w| w.contains("DebugCapture")),
+            "ongoing DebugCapture drift must keep warning: {warnings_two:?}"
+        );
+
+        // Reload 3: revert everything back to the live boot values -> zero warnings!
+        write_config(&path, &booted);
+        let (_after_three, warnings_three) =
+            RuntimePolicy::reload_from_file(&path, client, &boot_infra, &after_two)
+                .expect("reload 3 succeeds");
+        assert!(
+            warnings_three.is_empty(),
+            "reverting to live boot values must clear all warnings: {warnings_three:?}"
+        );
     }
 }

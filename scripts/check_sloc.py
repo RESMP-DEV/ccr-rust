@@ -91,7 +91,10 @@ SOURCE_ROOT = ROOT / "src"
 # streaming deferred breaker settlement, live hedge admission, dynamic fail-open
 # fallback, finite uncapped EWMA ceiling, and client-facing SSE guard transfer.
 # Measured total 54026; no hotspot ceilings changed.
-TOTAL_CEILING = 54_026
+# Re-pinned 2026-12-10 for Phase 3A foundation: src/config/policy.rs,
+# Config::from_file_reusing_client, QuotaPollerSupervisor, and
+# QuotaTracker::retain_sources. Measured total 54865; no hotspot ceilings changed.
+TOTAL_CEILING = 54_865
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

@@ -338,6 +338,12 @@ impl QuotaPollerSupervisor {
     }
 }
 
+impl Drop for QuotaPollerSupervisor {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 async fn run_quota_poller_loop(
     client: reqwest::Client,
     name: String,
@@ -372,6 +378,9 @@ async fn run_quota_poller_loop(
                     "Quota snapshot updated"
                 );
                 last_logged = Some(current);
+            }
+            if cancel.is_cancelled() {
+                break;
             }
             tracker.update(&name, snapshot);
         }
@@ -710,5 +719,72 @@ mod tests {
             "stop took {:?}",
             start.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn supervisor_drop_cancels_background_tasks_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot_path = dir.path().join("snapshot.json");
+        std::fs::write(
+            &snapshot_path,
+            serde_json::to_vec(&json!({
+                "interval_remaining_pct": 88.0,
+                "weekly_remaining_pct": 92.0
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({
+                "Providers": [{
+                    "name": "p1",
+                    "api_base_url": "http://127.0.0.1:9999/v1",
+                    "api_key": "test-key",
+                    "models": ["m1"]
+                }],
+                "Router": {
+                    "default": "p1,m1",
+                    "quotaSources": {
+                        "file_src": {
+                            "kind": "file_snapshot",
+                            "snapshotFile": snapshot_path.to_str().unwrap(),
+                            "pollIntervalMs": 60000,
+                            "staleAfterMs": 120000,
+                            "requestTimeoutMs": 1000
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let config = Config::from_file(config_path.to_str().unwrap()).unwrap();
+        let tracker = Arc::new(QuotaTracker::new());
+        let supervisor = QuotaPollerSupervisor::spawn(&config, tracker.clone());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tracker
+            .snapshot_if_fresh("file_src", Duration::from_secs(60))
+            .is_none()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "initial file_src poll did not complete in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let cancel = supervisor.cancel.clone();
+        let tasks = supervisor.tasks.clone();
+        drop(supervisor);
+
+        assert!(cancel.is_cancelled(), "Drop must cancel supervisor token");
+        tokio::time::timeout(Duration::from_secs(1), tasks.wait())
+            .await
+            .expect("Drop must allow all poller tasks to exit promptly");
     }
 }
