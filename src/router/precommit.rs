@@ -111,6 +111,10 @@ fn contains_status_429(msg_norm: &str) -> bool {
     const STATUS_429_MARKERS: &[&str] = &[
         "http 429",
         "http/429",
+        "http/1.0 429",
+        "http/1.1 429",
+        "http/2 429",
+        "http/3 429",
         "status 429",
         "status: 429",
         "status=429",
@@ -777,6 +781,14 @@ mod tests {
         );
         assert_eq!(
             classify_embedded_error(None, "HTTP 429 rate limit exceeded"),
+            EmbeddedErrorClass::RateLimited { retry_after: None }
+        );
+        assert_eq!(
+            classify_embedded_error(None, "HTTP/1.1 429 Too Many Requests"),
+            EmbeddedErrorClass::RateLimited { retry_after: None }
+        );
+        assert_eq!(
+            classify_embedded_error(None, "upstream returned HTTP/2 429"),
             EmbeddedErrorClass::RateLimited { retry_after: None }
         );
         assert_eq!(
