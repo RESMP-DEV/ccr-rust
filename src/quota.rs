@@ -134,18 +134,26 @@ impl QuotaTracker {
                     entries.iter().collect()
                 }
             };
-            let mut min_interval: Option<f64> = None;
-            let mut min_weekly: Option<f64> = None;
-            let mut min_interval_ms: Option<u64> = None;
-            let mut min_weekly_ms: Option<u64> = None;
+            let mut paired_interval: Option<(f64, Option<u64>)> = None;
+            let mut paired_weekly: Option<(f64, Option<u64>)> = None;
+            let mut fallback_interval_ms: Option<u64> = None;
+            let mut fallback_weekly_ms: Option<u64> = None;
             for entry in selected {
                 let (interval, weekly) = extract_entry_percentages(entry);
                 let (int_ms, wk_ms) = extract_entry_times(entry);
-                min_interval = fold_min(min_interval, interval);
-                min_weekly = fold_min(min_weekly, weekly);
-                min_interval_ms = fold_min_u64(min_interval_ms, int_ms);
-                min_weekly_ms = fold_min_u64(min_weekly_ms, wk_ms);
+                paired_interval = fold_paired_min(paired_interval, interval, int_ms);
+                paired_weekly = fold_paired_min(paired_weekly, weekly, wk_ms);
+                fallback_interval_ms = fold_min_u64(fallback_interval_ms, int_ms);
+                fallback_weekly_ms = fold_min_u64(fallback_weekly_ms, wk_ms);
             }
+            let (min_interval, min_interval_ms) = match paired_interval {
+                Some((pct, ms)) => (Some(pct), ms),
+                None => (None, fallback_interval_ms),
+            };
+            let (min_weekly, min_weekly_ms) = match paired_weekly {
+                Some((pct, ms)) => (Some(pct), ms),
+                None => (None, fallback_weekly_ms),
+            };
             ((min_interval, min_weekly), (min_interval_ms, min_weekly_ms))
         } else {
             let target = body
@@ -193,12 +201,32 @@ fn finite_f64(value: Option<&serde_json::Value>) -> Option<f64> {
     None
 }
 
-fn fold_min(acc: Option<f64>, next: Option<f64>) -> Option<f64> {
-    match (acc, next) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+fn fold_paired_min(
+    acc: Option<(f64, Option<u64>)>,
+    pct: Option<f64>,
+    remains_ms: Option<u64>,
+) -> Option<(f64, Option<u64>)> {
+    let Some(next_pct) = pct else {
+        return acc;
+    };
+    match acc {
+        None => Some((next_pct, remains_ms)),
+        Some((acc_pct, acc_ms)) => {
+            if next_pct < acc_pct {
+                Some((next_pct, remains_ms))
+            } else if next_pct > acc_pct {
+                Some((acc_pct, acc_ms))
+            } else {
+                // On exact percentage tie, keep the larger/more conservative
+                // countdown (or None if either entry lacks one) so taper floors
+                // never fire prematurely.
+                let tied_ms = match (acc_ms, remains_ms) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (None, _) | (_, None) => None,
+                };
+                Some((acc_pct, tied_ms))
+            }
+        }
     }
 }
 
@@ -850,7 +878,9 @@ mod tests {
         );
         assert_eq!(fallback.weekly_remains_ms, None);
 
-        // Multiple non-general entries fold min for countdowns too.
+        // Multiple non-general entries keep the interval countdown paired with
+        // the lowest remaining percentage (60% -> 900_000ms), while dimensions
+        // without percentages still fold countdowns.
         let multi = json!({
             "model_remains": [
                 {
@@ -869,8 +899,120 @@ mod tests {
             "base_resp": {"status_code": 0}
         });
         let folded = QuotaTracker::parse_minimax_remains_percent(&multi).expect("folded payload");
-        assert_eq!(folded.interval_remains_ms, Some(300_000));
+        assert_eq!(folded.interval_remains_ms, Some(900_000));
         assert_eq!(folded.weekly_remains_ms, Some(50_000_000));
+    }
+
+    #[test]
+    fn parse_minimax_pairs_lowest_pct_with_its_own_remains_ms() {
+        let three_hours_ms = 3 * 3_600_000;
+        let one_minute_ms = 60_000;
+        let forty_eight_hours_ms = 48 * 3_600_000;
+        let five_minutes_ms = 5 * 60_000;
+
+        let entry_a = json!({
+            "model_name": "MiniMax-M4",
+            "current_interval_remaining_percent": 10.0,
+            "remains_time": three_hours_ms,
+            "current_weekly_remaining_percent": 15.0,
+            "weekly_remains_time": forty_eight_hours_ms
+        });
+        let entry_b = json!({
+            "model_name": "MiniMax-M3.1-Flash",
+            "current_interval_remaining_percent": 90.0,
+            "remains_time": one_minute_ms,
+            "current_weekly_remaining_percent": 85.0,
+            "weekly_remains_time": five_minutes_ms
+        });
+
+        for entries in [[entry_a.clone(), entry_b.clone()], [entry_b, entry_a]] {
+            let payload = json!({
+                "model_remains": entries,
+                "base_resp": {"status_code": 0}
+            });
+            let snap =
+                QuotaTracker::parse_minimax_remains_percent(&payload).expect("paired payload");
+            assert_eq!(snap.interval_remaining_pct, Some(10.0));
+            assert_eq!(snap.interval_remains_ms, Some(three_hours_ms));
+            assert_eq!(snap.weekly_remaining_pct, Some(15.0));
+            assert_eq!(snap.weekly_remains_ms, Some(forty_eight_hours_ms));
+        }
+
+        // Exact percentage tie keeps the larger (more conservative) remains_ms.
+        let tie_larger = json!({
+            "model_remains": [
+                {
+                    "model_name": "MiniMax-M4",
+                    "current_interval_remaining_percent": 10.0,
+                    "remains_time": one_minute_ms,
+                    "current_weekly_remaining_percent": 20.0,
+                    "weekly_remains_time": five_minutes_ms
+                },
+                {
+                    "model_name": "MiniMax-M3.1-Flash",
+                    "current_interval_remaining_percent": 10.0,
+                    "remains_time": three_hours_ms,
+                    "current_weekly_remaining_percent": 20.0,
+                    "weekly_remains_time": forty_eight_hours_ms
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let tied = QuotaTracker::parse_minimax_remains_percent(&tie_larger).expect("tied payload");
+        assert_eq!(tied.interval_remaining_pct, Some(10.0));
+        assert_eq!(tied.interval_remains_ms, Some(three_hours_ms));
+        assert_eq!(tied.weekly_remaining_pct, Some(20.0));
+        assert_eq!(tied.weekly_remains_ms, Some(forty_eight_hours_ms));
+
+        // Exact percentage tie where either lacks remains_ms resolves to None.
+        let tie_missing = json!({
+            "model_remains": [
+                {
+                    "model_name": "MiniMax-M4",
+                    "current_interval_remaining_percent": 10.0,
+                    "current_weekly_remaining_percent": 20.0,
+                    "weekly_remains_time": five_minutes_ms
+                },
+                {
+                    "model_name": "MiniMax-M3.1-Flash",
+                    "current_interval_remaining_percent": 10.0,
+                    "remains_time": one_minute_ms,
+                    "current_weekly_remaining_percent": 20.0
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let tied_none = QuotaTracker::parse_minimax_remains_percent(&tie_missing)
+            .expect("tie missing remains_ms");
+        assert_eq!(tied_none.interval_remaining_pct, Some(10.0));
+        assert_eq!(tied_none.interval_remains_ms, None);
+        assert_eq!(tied_none.weekly_remaining_pct, Some(20.0));
+        assert_eq!(tied_none.weekly_remains_ms, None);
+
+        // Lowest pct lacking remains_ms does not adopt remains_ms from a higher-pct entry.
+        let lowest_missing_ms = json!({
+            "model_remains": [
+                {
+                    "model_name": "MiniMax-M4",
+                    "current_interval_remaining_percent": 10.0,
+                    "current_weekly_remaining_percent": 15.0
+                },
+                {
+                    "model_name": "MiniMax-M3.1-Flash",
+                    "current_interval_remaining_percent": 90.0,
+                    "remains_time": one_minute_ms,
+                    "current_weekly_remaining_percent": 85.0,
+                    "weekly_remains_time": five_minutes_ms
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let no_leak = QuotaTracker::parse_minimax_remains_percent(&lowest_missing_ms)
+            .expect("lowest pct without remains_ms");
+        assert_eq!(no_leak.interval_remaining_pct, Some(10.0));
+        assert_eq!(no_leak.interval_remains_ms, None);
+        assert_eq!(no_leak.weekly_remaining_pct, Some(15.0));
+        assert_eq!(no_leak.weekly_remains_ms, None);
     }
 
     #[test]

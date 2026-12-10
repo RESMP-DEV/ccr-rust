@@ -140,7 +140,11 @@ SOURCE_ROOT = ROOT / "src"
 # bypassOnDirect/bypassOnStrict overrides on TierGateWindowOverride
 # (config/types.rs, router/selection.rs). Measured total 59253; zero hotspot
 # ceilings changed.
-TOTAL_CEILING = 59_253
+# Re-pinned 2026-12-10 for PR #103 CodeRabbit review fixes: paired
+# (pct, remains_ms) quota folding in parse_minimax_remains_percent (quota.rs)
+# and single-snapshot fallback/promotion evaluation per tier
+# (router/selection.rs). Measured total 59515; zero hotspot ceilings changed.
+TOTAL_CEILING = 59_515
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

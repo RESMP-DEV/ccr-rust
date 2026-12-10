@@ -123,15 +123,12 @@ fn fresh_snapshot(
 }
 
 fn gate_allows_candidate(
-    config: &Config,
-    quota_tracker: &QuotaTracker,
     tier: &str,
     eff: &EffectiveTierGate<'_>,
     prompt_tokens: u64,
+    snapshot: Option<&QuotaSnapshot>,
 ) -> bool {
-    let snapshot = fresh_snapshot(config, quota_tracker, eff.quota_source);
-
-    if let Some(max_tokens) = effective_max_prompt_tokens(eff, snapshot.as_ref()) {
+    if let Some(max_tokens) = effective_max_prompt_tokens(eff, snapshot) {
         if prompt_tokens > max_tokens {
             info!(
                 tier = %tier,
@@ -143,7 +140,7 @@ fn gate_allows_candidate(
         }
     }
 
-    if let Some(snapshot) = snapshot.as_ref() {
+    if let Some(snapshot) = snapshot {
         let src_name = eff.quota_source.unwrap_or_default();
         if let Some(base_floor) = eff.min_interval_remaining_pct {
             let floor = tapered_interval_floor(
@@ -189,11 +186,7 @@ fn gate_allows_candidate(
 /// When `promoteMinIntervalRemainingPct` or `promoteMinWeeklyRemainingPct` is
 /// configured, promotion fails closed on missing or stale quota snapshots so
 /// stale telemetry never promotes a metered tier ahead of a flat-rate default.
-fn gate_allows_promotion(
-    config: &Config,
-    quota_tracker: &QuotaTracker,
-    eff: &EffectiveTierGate<'_>,
-) -> bool {
+fn gate_allows_promotion(eff: &EffectiveTierGate<'_>, snapshot: Option<&QuotaSnapshot>) -> bool {
     if !eff.promote_to_front {
         return false;
     }
@@ -202,7 +195,7 @@ fn gate_allows_promotion(
     {
         return true;
     }
-    let Some(snapshot) = fresh_snapshot(config, quota_tracker, eff.quota_source) else {
+    let Some(snapshot) = snapshot else {
         return false;
     };
     if let Some(promote_floor) = eff.promote_min_interval_remaining_pct {
@@ -229,6 +222,21 @@ fn gate_allows_promotion(
         }
     }
     true
+}
+
+/// Evaluate candidate retention and promotion against a single captured snapshot
+/// so concurrent quota polls cannot cause a torn read between filtering and
+/// promotion.
+fn evaluate_tier_gate_snapshot(
+    tier: &str,
+    eff: &EffectiveTierGate<'_>,
+    prompt_tokens: u64,
+    bypassed: bool,
+    snapshot: Option<&QuotaSnapshot>,
+) -> (bool, bool) {
+    let allowed = bypassed || gate_allows_candidate(tier, eff, prompt_tokens, snapshot);
+    let promote = allowed && gate_allows_promotion(eff, snapshot);
+    (allowed, promote)
 }
 
 fn current_utc_hour() -> u8 {
@@ -343,20 +351,21 @@ pub(super) fn candidate_order_at_utc_hour(
     let mut surviving_pinned_prefix_len = 0_usize;
 
     for (idx, (tier, tier_name)) in ordered.into_iter().enumerate() {
-        let keep = match tier_gates.get(&tier) {
-            None => true,
+        let (keep, promote) = match tier_gates.get(&tier) {
+            None => (true, false),
             Some(gate) => {
                 let eff = effective_gate(gate, utc_hour);
+                let snapshot = fresh_snapshot(config, quota_tracker, eff.quota_source);
                 let bypassed = (strict_model && eff.bypass_on_strict)
                     || (!strict_model && idx < pinned_prefix_len && eff.bypass_on_direct);
-                bypassed || gate_allows_candidate(config, quota_tracker, &tier, &eff, prompt_tokens)
+                evaluate_tier_gate_snapshot(&tier, &eff, prompt_tokens, bypassed, snapshot.as_ref())
             }
         };
         if keep {
             if idx < pinned_prefix_len {
                 surviving_pinned_prefix_len += 1;
             }
-            surviving.push((tier, tier_name));
+            surviving.push((tier, tier_name, promote));
         }
     }
 
@@ -375,21 +384,27 @@ pub(super) fn candidate_order_at_utc_hour(
         && surviving_pinned_prefix_len == 1
         && surviving
             .first()
-            .is_some_and(|(tier, _)| tier == &config.router().default);
-    if !strict_model && (surviving_pinned_prefix_len == 0 || aliased_to_default) {
-        let (promoted, rest): (Vec<_>, Vec<_>) = surviving.into_iter().partition(|(tier, _)| {
-            tier_gates.get(tier).is_some_and(|gate| {
-                let eff = effective_gate(gate, utc_hour);
-                gate_allows_promotion(config, quota_tracker, &eff)
-            })
-        });
-        if !promoted.is_empty() && aliased_to_default {
-            surviving_pinned_prefix_len = promoted.len();
-        }
-        surviving = promoted.into_iter().chain(rest).collect();
-    }
+            .is_some_and(|(tier, _, _)| tier == &config.router().default);
+    let ordered_surviving =
+        if !strict_model && (surviving_pinned_prefix_len == 0 || aliased_to_default) {
+            let (promoted, rest): (Vec<_>, Vec<_>) =
+                surviving.into_iter().partition(|(_, _, promote)| *promote);
+            if !promoted.is_empty() && aliased_to_default {
+                surviving_pinned_prefix_len = promoted.len();
+            }
+            promoted
+                .into_iter()
+                .chain(rest)
+                .map(|(tier, tier_name, _)| (tier, tier_name))
+                .collect()
+        } else {
+            surviving
+                .into_iter()
+                .map(|(tier, tier_name, _)| (tier, tier_name))
+                .collect()
+        };
 
-    (surviving, surviving_pinned_prefix_len)
+    (ordered_surviving, surviving_pinned_prefix_len)
 }
 
 #[cfg(test)]
@@ -1327,5 +1342,124 @@ mod tests {
             candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &direct_m4, 100, 20);
         assert_eq!(offpeak_pin, 1);
         assert_eq!(offpeak_order[0].0, "minimax,MiniMax-M4");
+    }
+
+    #[test]
+    fn single_snapshot_evaluates_fallback_and_promotion_consistently() {
+        let config = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "quotaSource": "minimax_plan",
+                "minIntervalRemainingPct": 20.0,
+                "minWeeklyRemainingPct": 30.0,
+                "promoteMinIntervalRemainingPct": 60.0,
+                "promoteToFront": true
+            }
+        })));
+        let gate = config
+            .router()
+            .tier_gates
+            .get("minimax,MiniMax-M4")
+            .expect("configured gate");
+        let eff = effective_gate(gate, 12);
+
+        // Snapshot (35%, 80%): above fallback floors (20%, 30%) but below promote floor (60%).
+        let fallback_snap = QuotaSnapshot::new(Some(35.0), Some(80.0));
+        assert!(gate_allows_candidate(
+            "minimax,MiniMax-M4",
+            &eff,
+            100,
+            Some(&fallback_snap)
+        ));
+        assert!(!gate_allows_promotion(&eff, Some(&fallback_snap)));
+        assert_eq!(
+            evaluate_tier_gate_snapshot(
+                "minimax,MiniMax-M4",
+                &eff,
+                100,
+                false,
+                Some(&fallback_snap)
+            ),
+            (true, false)
+        );
+
+        // Snapshot (65%, 10%): above promote interval floor (60%) but below fallback weekly
+        // floor (30%). Evaluating both against the single snapshot must reject fallback and
+        // never promote.
+        let weekly_blocked_snap = QuotaSnapshot::new(Some(65.0), Some(10.0));
+        assert!(!gate_allows_candidate(
+            "minimax,MiniMax-M4",
+            &eff,
+            100,
+            Some(&weekly_blocked_snap)
+        ));
+        assert_eq!(
+            evaluate_tier_gate_snapshot(
+                "minimax,MiniMax-M4",
+                &eff,
+                100,
+                false,
+                Some(&weekly_blocked_snap)
+            ),
+            (false, false)
+        );
+
+        // Snapshot (65%, 80%): satisfies both fallback and promotion.
+        let promote_snap = QuotaSnapshot::new(Some(65.0), Some(80.0));
+        assert_eq!(
+            evaluate_tier_gate_snapshot(
+                "minimax,MiniMax-M4",
+                &eff,
+                100,
+                false,
+                Some(&promote_snap)
+            ),
+            (true, true)
+        );
+
+        // End-to-end check through candidate_order_at_utc_hour.
+        let tiers = config.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+
+        quota.update("minimax_plan", fallback_snap);
+        let (fallback_order, _) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        assert_eq!(
+            fallback_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+
+        quota.update("minimax_plan", weekly_blocked_snap);
+        let (rejected_order, _) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        assert_eq!(
+            rejected_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+
+        quota.update("minimax_plan", promote_snap);
+        let (promoted_order, _) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        assert_eq!(
+            promoted_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "minimax,MiniMax-M4",
+                "zai,glm-5.4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
     }
 }
