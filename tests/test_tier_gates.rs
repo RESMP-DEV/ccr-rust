@@ -1166,3 +1166,232 @@ async fn workload_gate_e2e_enforces_min_prompt_tokens() {
     assert_eq!(zai_hits.load(Ordering::SeqCst), 1);
     assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
 }
+
+async fn spawn_capturing_openai_upstream() -> (String, Arc<Mutex<Vec<Value>>>) {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let store = captured.clone();
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let store = store.clone();
+            async move {
+                store.lock().unwrap().push(body);
+                Json(json!({
+                    "id": "resp_openai",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "glm-5.4",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "OPENAI_OK"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), captured)
+}
+
+async fn spawn_capturing_anthropic_upstream() -> (String, Arc<Mutex<Vec<Value>>>) {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let store = captured.clone();
+    let app = Router::new().route(
+        "/messages",
+        post(move |Json(body): Json<Value>| {
+            let store = store.clone();
+            async move {
+                store.lock().unwrap().push(body);
+                Json(json!({
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "ANTHROPIC_OK"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), captured)
+}
+
+#[tokio::test]
+async fn reasoning_policy_e2e_modulates_openai_tool_continuation_and_bypasses_strict() {
+    if skip_if_localhost_bind_unavailable(
+        "reasoning_policy_e2e_modulates_openai_tool_continuation_and_bypasses_strict",
+    ) {
+        return;
+    }
+
+    let (zai_url, captured) = spawn_capturing_openai_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let config_json = json!({
+        "Providers": [
+            {
+                "name": "zai",
+                "api_base_url": zai_url,
+                "api_key": "zai-key",
+                "protocol": "openai",
+                "models": ["glm-5.4"]
+            }
+        ],
+        "Router": {
+            "default": "zai,glm-5.4",
+            "tiers": ["zai,glm-5.4"],
+            "tierGates": {
+                "zai,glm-5.4": {
+                    "reasoningPolicy": {
+                        "toolContinuationMaxEffort": "low",
+                        "bypassOnStrict": true
+                    }
+                }
+            }
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    std::fs::write(&path, serde_json::to_vec(&config_json).unwrap()).unwrap();
+    let config = ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap();
+    let state = ccr_rust::router::AppState::from_config(config).unwrap();
+    let app = Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .with_state(state);
+
+    // 1. Fresh user turn keeps requested high effort.
+    let (status, _) = send_payload(
+        &app,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": "Analyze this architecture"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2. Tool-result continuation modulates "high" -> "low".
+    let tool_messages = json!([
+        {"role": "user", "content": "Run tests"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"cmd": "ls"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}]}
+    ]);
+    let (status, _) = send_payload(
+        &app,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "output_config": {"effort": "high"},
+            "messages": tool_messages.clone()
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 3. Strict request bypasses modulation on the same tool-result continuation.
+    let (status, _) = send_payload(
+        &app,
+        json!({
+            "model": "strict:zai,glm-5.4",
+            "max_tokens": 64,
+            "output_config": {"effort": "high"},
+            "messages": tool_messages
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let bodies = captured.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["reasoning_effort"], "high");
+    assert_eq!(bodies[1]["reasoning_effort"], "low");
+    assert_eq!(bodies[2]["reasoning_effort"], "high");
+}
+
+#[tokio::test]
+async fn reasoning_policy_e2e_clamps_anthropic_budget_and_preserves_history_thinking_blocks() {
+    if skip_if_localhost_bind_unavailable(
+        "reasoning_policy_e2e_clamps_anthropic_budget_and_preserves_history_thinking_blocks",
+    ) {
+        return;
+    }
+
+    let (ant_url, captured) = spawn_capturing_anthropic_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let config_json = json!({
+        "Providers": [
+            {
+                "name": "anthropic",
+                "api_base_url": ant_url,
+                "api_key": "ant-key",
+                "protocol": "anthropic",
+                "models": ["claude-sonnet-4-6"]
+            }
+        ],
+        "Router": {
+            "default": "anthropic,claude-sonnet-4-6",
+            "tiers": ["anthropic,claude-sonnet-4-6"],
+            "tierGates": {
+                "anthropic,claude-sonnet-4-6": {
+                    "reasoningPolicy": {
+                        "maxEffort": "medium",
+                        "maxThinkingBudgetTokens": 4096
+                    }
+                }
+            }
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    std::fs::write(&path, serde_json::to_vec(&config_json).unwrap()).unwrap();
+    let config = ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap();
+    let state = ccr_rust::router::AppState::from_config(config).unwrap();
+    let app = Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .with_state(state);
+
+    let historical_messages = json!([
+        {"role": "user", "content": "Solve step by step"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "prior reasoning", "signature": "sig_verbatim_123"},
+                {"type": "redacted_thinking", "data": "opaque_blob_456"},
+                {"type": "text", "text": "Intermediate answer"}
+            ]
+        },
+        {"role": "user", "content": "Refine the answer"}
+    ]);
+
+    let (status, body) = send_payload(
+        &app,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 8192,
+            "thinking": {"type": "enabled", "budget_tokens": 16000},
+            "output_config": {"effort": "high"},
+            "messages": historical_messages.clone()
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let bodies = captured.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["output_config"]["effort"], "medium");
+    assert_eq!(bodies[0]["thinking"]["budget_tokens"], 4096);
+    assert_eq!(bodies[0]["messages"], historical_messages);
+}

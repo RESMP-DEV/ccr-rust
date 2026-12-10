@@ -807,6 +807,217 @@ pub struct QuotaSourceConfig {
     pub snapshot_file: Option<String>,
 }
 
+/// Normalized reasoning effort level for per-attempt modulation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    #[serde(alias = "xhigh")]
+    Max,
+}
+
+impl ReasoningEffort {
+    /// Parse an effort string case-insensitively, accepting OpenAI/Gemini `"xhigh"` as `Max`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase effort label used across Responses API and internal logs.
+    pub fn as_canonical_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+
+    /// Wire effort label for Anthropic `output_config.effort` (`Minimal` clamps to `"low"`).
+    pub fn as_anthropic_str(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Minimal | Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::Max => Some("max"),
+        }
+    }
+
+    /// Wire effort label for OpenAI Chat Completions (mapping `Max` -> `"xhigh"` on Gemini).
+    pub fn as_openai_str(self, is_gemini: bool) -> &'static str {
+        match self {
+            Self::Max if is_gemini => "xhigh",
+            _ => self.as_canonical_str(),
+        }
+    }
+
+    /// Step down along `[Minimal, Low, Medium, High, Max]` without disabling thinking.
+    pub fn step_down_preserve_enabled(self, steps: u8) -> Self {
+        const LADDER: [ReasoningEffort; 5] = [
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Max,
+        ];
+        let idx: usize = match self {
+            Self::None => return Self::None,
+            Self::Minimal => 0,
+            Self::Low => 1,
+            Self::Medium => 2,
+            Self::High => 3,
+            Self::Max => 4,
+        };
+        LADDER[idx.saturating_sub(steps as usize)]
+    }
+}
+
+/// Deterministic, zero-ML per-attempt reasoning-load modulation policy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningPolicyConfig {
+    #[serde(default)]
+    pub default_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub tool_continuation_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub large_prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub large_prompt_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub quota_low_interval_pct: Option<f64>,
+    #[serde(default)]
+    pub quota_low_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub retry_step_down: u8,
+    #[serde(default)]
+    pub hedge_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub high_concurrency_threshold: Option<usize>,
+    #[serde(default)]
+    pub high_concurrency_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub max_thinking_budget_tokens: Option<u64>,
+    #[serde(default = "default_true")]
+    pub bypass_on_strict: bool,
+}
+
+impl Default for ReasoningPolicyConfig {
+    fn default() -> Self {
+        Self {
+            default_effort: None,
+            max_effort: None,
+            tool_continuation_max_effort: None,
+            large_prompt_tokens: None,
+            large_prompt_max_effort: None,
+            quota_low_interval_pct: None,
+            quota_low_max_effort: None,
+            retry_step_down: 0,
+            hedge_max_effort: None,
+            high_concurrency_threshold: None,
+            high_concurrency_max_effort: None,
+            max_thinking_budget_tokens: None,
+            bypass_on_strict: default_true(),
+        }
+    }
+}
+
+/// Partial field-by-field override for [`ReasoningPolicyConfig`] inside a UTC window override.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningPolicyOverride {
+    #[serde(default)]
+    pub default_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub tool_continuation_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub large_prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub large_prompt_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub quota_low_interval_pct: Option<f64>,
+    #[serde(default)]
+    pub quota_low_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub retry_step_down: Option<u8>,
+    #[serde(default)]
+    pub hedge_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub high_concurrency_threshold: Option<usize>,
+    #[serde(default)]
+    pub high_concurrency_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub max_thinking_budget_tokens: Option<u64>,
+    #[serde(default)]
+    pub bypass_on_strict: Option<bool>,
+}
+
+impl ReasoningPolicyOverride {
+    /// Merge configured fields over `base` (or [`ReasoningPolicyConfig::default()`]),
+    /// preserving any base fields omitted from the override.
+    pub fn apply_over(&self, base: Option<&ReasoningPolicyConfig>) -> ReasoningPolicyConfig {
+        let mut merged = base.cloned().unwrap_or_default();
+        if let Some(v) = self.default_effort {
+            merged.default_effort = Some(v);
+        }
+        if let Some(v) = self.max_effort {
+            merged.max_effort = Some(v);
+        }
+        if let Some(v) = self.tool_continuation_max_effort {
+            merged.tool_continuation_max_effort = Some(v);
+        }
+        if let Some(v) = self.large_prompt_tokens {
+            merged.large_prompt_tokens = Some(v);
+        }
+        if let Some(v) = self.large_prompt_max_effort {
+            merged.large_prompt_max_effort = Some(v);
+        }
+        if let Some(v) = self.quota_low_interval_pct {
+            merged.quota_low_interval_pct = Some(v);
+        }
+        if let Some(v) = self.quota_low_max_effort {
+            merged.quota_low_max_effort = Some(v);
+        }
+        if let Some(v) = self.retry_step_down {
+            merged.retry_step_down = v;
+        }
+        if let Some(v) = self.hedge_max_effort {
+            merged.hedge_max_effort = Some(v);
+        }
+        if let Some(v) = self.high_concurrency_threshold {
+            merged.high_concurrency_threshold = Some(v);
+        }
+        if let Some(v) = self.high_concurrency_max_effort {
+            merged.high_concurrency_max_effort = Some(v);
+        }
+        if let Some(v) = self.max_thinking_budget_tokens {
+            merged.max_thinking_budget_tokens = Some(v);
+        }
+        if let Some(v) = self.bypass_on_strict {
+            merged.bypass_on_strict = v;
+        }
+        merged
+    }
+}
+
 /// Time-of-day UTC window override for a [`TierGateConfig`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TierGateWindowOverride {
@@ -895,6 +1106,9 @@ pub struct TierGateWindowOverride {
 
     #[serde(default, rename = "excludeImages", alias = "exclude_images")]
     pub exclude_images: Option<bool>,
+
+    #[serde(default, rename = "reasoningPolicy", alias = "reasoning_policy")]
+    pub reasoning_policy: Option<ReasoningPolicyOverride>,
 }
 
 impl TierGateWindowOverride {
@@ -930,6 +1144,7 @@ pub struct EffectiveTierGate<'a> {
     pub exclude_tool_continuations: bool,
     pub require_thinking: bool,
     pub exclude_images: bool,
+    pub reasoning_policy: Option<ReasoningPolicyConfig>,
 }
 
 /// Per-tier context and quota-reserve gate evaluated during candidate selection.
@@ -1028,6 +1243,9 @@ pub struct TierGateConfig {
 
     #[serde(default, rename = "windowOverrides", alias = "window_overrides")]
     pub window_overrides: Vec<TierGateWindowOverride>,
+
+    #[serde(default, rename = "reasoningPolicy", alias = "reasoning_policy")]
+    pub reasoning_policy: Option<ReasoningPolicyConfig>,
 }
 
 impl TierGateConfig {
@@ -1036,7 +1254,7 @@ impl TierGateConfig {
             .window_overrides
             .iter()
             .find(|ov| ov.matches_utc_hour(utc_hour));
-        EffectiveTierGate {
+        let mut eff = EffectiveTierGate {
             max_prompt_tokens: ov
                 .and_then(|o| o.max_prompt_tokens)
                 .or(self.max_prompt_tokens),
@@ -1086,7 +1304,12 @@ impl TierGateConfig {
             exclude_images: ov
                 .and_then(|o| o.exclude_images)
                 .unwrap_or(self.exclude_images),
+            reasoning_policy: self.reasoning_policy.clone(),
+        };
+        if let Some(ov_rp) = ov.and_then(|o| o.reasoning_policy.as_ref()) {
+            eff.reasoning_policy = Some(ov_rp.apply_over(eff.reasoning_policy.as_ref()));
         }
+        eff
     }
 }
 
@@ -1111,6 +1334,7 @@ impl Default for TierGateConfig {
             require_thinking: false,
             exclude_images: false,
             window_overrides: Vec::new(),
+            reasoning_policy: None,
         }
     }
 }

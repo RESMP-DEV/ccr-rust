@@ -205,7 +205,7 @@ fn effective_max_prompt_tokens(
     Some((scaled.round() as u64).clamp(base, full))
 }
 
-fn fresh_snapshot(
+pub(super) fn fresh_snapshot(
     config: &Config,
     quota_tracker: &QuotaTracker,
     quota_source: Option<&str>,
@@ -377,7 +377,7 @@ fn evaluate_tier_gate_snapshot(
     (allowed, promote)
 }
 
-fn current_utc_hour() -> u8 {
+pub(super) fn current_utc_hour() -> u8 {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

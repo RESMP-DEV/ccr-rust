@@ -158,7 +158,15 @@ SOURCE_ROOT = ROOT / "src"
 # evaluation with RequestWorkload (router/selection.rs), and expanded
 # unit/config/E2E test coverage. Measured total 60532; zero hotspot ceilings
 # changed.
-TOTAL_CEILING = 60_532
+# Re-pinned 2026-12-10 for Phase 3.5C dynamic reasoning-load modulation
+# reconciled with main (e3665ed) plus PR #105 adversarial-audit and Kilo review
+# fixes: ReasoningEffort::as_anthropic_str, ReasoningPolicyOverride partial
+# field-by-field window override merge and validation (config/types.rs,
+# config/validate.rs, config/tier_gate_tests.rs), ClientEffort::Unknown
+# preservation and strict clamp_thinking_budget bounds in router/reasoning.rs
+# + router/reasoning_tests.rs, and dispatch/router wiring (router/mod.rs,
+# router/dispatch.rs). Measured total 62359; zero hotspot ceilings changed.
+TOTAL_CEILING = 62_359
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
