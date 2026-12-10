@@ -948,14 +948,16 @@ pub(super) async fn try_request_via_openai_protocol(
             pricing: provider.pricing_for_model(model_name).copied(),
             circuit_attempt: Some(circuit_attempt),
         };
-        Ok(stream_response_translated(
+        let mut response = stream_response_translated(
             byte_stream,
             config.sse_buffer_size(),
             Some(ctx),
             model_name,
             chain,
         )
-        .await)
+        .await;
+        insert_ccr_tier_header(&mut response, tier_name);
+        Ok(response)
     } else {
         // Extract rate limit headers for non-streaming.
         let rate_limit_info = extract_rate_limit_headers(&resp);

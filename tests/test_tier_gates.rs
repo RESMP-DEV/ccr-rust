@@ -1395,3 +1395,503 @@ async fn reasoning_policy_e2e_clamps_anthropic_budget_and_preserves_history_thin
     assert_eq!(bodies[0]["thinking"]["budget_tokens"], 4096);
     assert_eq!(bodies[0]["messages"], historical_messages);
 }
+
+async fn spawn_streaming_capable_openai_upstream() -> String {
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| async move {
+            let wants_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            if wants_stream {
+                let chunk1 = json!({
+                    "id": "chatcmpl_stream_1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "glm-5.4",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": "STREAM_OK"},
+                        "finish_reason": null
+                    }]
+                });
+                let chunk2 = json!({
+                    "id": "chatcmpl_stream_1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "glm-5.4",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                });
+                let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    sse,
+                )
+                    .into_response()
+            } else {
+                Json(json!({
+                    "id": "chatcmpl_json_1",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "glm-5.4",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "JSON_OK"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                }))
+                .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn cache_economics_header_e2e_preserves_metadata_across_messages_chat_and_responses() {
+    if skip_if_localhost_bind_unavailable(
+        "cache_economics_header_e2e_preserves_metadata_across_messages_chat_and_responses",
+    ) {
+        return;
+    }
+
+    let zai_url = spawn_streaming_capable_openai_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let config_json = json!({
+        "Providers": [
+            {
+                "name": "zai",
+                "api_base_url": zai_url,
+                "api_key": "zai-key",
+                "protocol": "openai",
+                "models": ["glm-5.4"],
+                "cacheReadDiscount": 0.12,
+                "cacheWriteMultiplier": 1.0,
+                "effortInCacheKey": true
+            }
+        ],
+        "Router": {
+            "default": "zai,glm-5.4",
+            "tiers": ["zai,glm-5.4"],
+            "quotaSources": {
+                "zai_plan": {
+                    "kind": "file_snapshot",
+                    "snapshotFile": "/tmp/zai-quota.json",
+                    "staleAfterMs": 60000
+                }
+            },
+            "tierGates": {
+                "zai,glm-5.4": {
+                    "quotaSource": "zai_plan",
+                    "minIntervalRemainingPct": 20.0,
+                    "minWeeklyRemainingPct": 25.0,
+                    "maxPromptTokens": 100000,
+                    "maxPromptTokensAtFullQuota": 180000
+                }
+            }
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    std::fs::write(&path, serde_json::to_vec(&config_json).unwrap()).unwrap();
+    let config = ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap();
+    let state = ccr_rust::router::AppState::from_config(config).unwrap();
+    state.quota_tracker.update(
+        "zai_plan",
+        ccr_rust::quota::QuotaSnapshot::new(Some(60.0), Some(50.0)),
+    );
+
+    let app = Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .route(
+            "/v1/chat/completions",
+            post(ccr_rust::router::handle_chat_completions),
+        )
+        .route("/v1/responses", post(ccr_rust::router::handle_responses))
+        .with_state(state);
+
+    let cases = [
+        (
+            "/v1/messages",
+            json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 64,
+                "stream": false,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            "JSON_OK",
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 64,
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            "STREAM_OK",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "zai,glm-5.4",
+                "stream": false,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            "JSON_OK",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "zai,glm-5.4",
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            "STREAM_OK",
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "zai,glm-5.4",
+                "stream": false,
+                "input": "hi"
+            }),
+            "JSON_OK",
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "zai,glm-5.4",
+                "stream": true,
+                "input": "hi"
+            }),
+            "STREAM_OK",
+        ),
+    ];
+
+    for (uri, payload, expected_text) in cases {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+        assert_eq!(
+            resp.headers()
+                .get("x-ccr-tier")
+                .and_then(|v| v.to_str().ok()),
+            Some("zai"),
+            "missing x-ccr-tier on {uri} payload={payload}"
+        );
+        let econ_raw = resp
+            .headers()
+            .get("x-ccr-cache-economics")
+            .unwrap_or_else(|| panic!("missing x-ccr-cache-economics on {uri} payload={payload}"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        let econ: Value = serde_json::from_str(&econ_raw).unwrap();
+        assert_eq!(econ["tier"], "zai,glm-5.4", "uri={uri}");
+        assert_eq!(econ["provider"], "zai", "uri={uri}");
+        assert_eq!(econ["alpha"], 0.12, "uri={uri}");
+        assert_eq!(econ["beta"], 1.0, "uri={uri}");
+        assert_eq!(econ["effort_in_cache_key"], true, "uri={uri}");
+        assert_eq!(econ["effective_max_prompt_tokens"], 140000, "uri={uri}");
+        assert_eq!(econ["interval_remaining_pct"], 60.0, "uri={uri}");
+        assert_eq!(econ["weekly_remaining_pct"], 50.0, "uri={uri}");
+
+        let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        assert!(
+            body_str.contains(expected_text),
+            "expected '{expected_text}' in response for {uri}: {body_str}"
+        );
+    }
+}
+
+async fn spawn_zai_500_upstream() -> String {
+    let app = Router::new().route(
+        "/chat/completions",
+        post(|| async {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": {"message": "upstream internal error"}})),
+            )
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn cache_economics_header_e2e_attaches_on_forced_non_streaming_pseudo_sse_and_omits_on_error()
+{
+    if skip_if_localhost_bind_unavailable(
+        "cache_economics_header_e2e_attaches_on_forced_non_streaming_pseudo_sse_and_omits_on_error",
+    ) {
+        return;
+    }
+
+    // 1. forceNonStreaming: true + stream: true -> enters pseudo-SSE branch (router/mod.rs)
+    // and attaches x-ccr-cache-economics alongside the wrapped SSE body.
+    let zai_url = spawn_streaming_capable_openai_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let forced_cfg_path = dir.path().join("forced_non_streaming.json");
+    std::fs::write(
+        &forced_cfg_path,
+        serde_json::to_vec(&json!({
+            "Providers": [
+                {
+                    "name": "zai",
+                    "api_base_url": zai_url,
+                    "api_key": "zai-key",
+                    "protocol": "openai",
+                    "models": ["glm-5.4"],
+                    "cacheReadDiscount": 0.12,
+                    "cacheWriteMultiplier": 1.0,
+                    "effortInCacheKey": true
+                }
+            ],
+            "Router": {
+                "default": "zai,glm-5.4",
+                "tiers": ["zai,glm-5.4"],
+                "forceNonStreaming": true
+            },
+            "API_TIMEOUT_MS": 5000
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let forced_config =
+        ccr_rust::config::Config::from_file(forced_cfg_path.to_str().unwrap()).unwrap();
+    let forced_state = ccr_rust::router::AppState::from_config(forced_config).unwrap();
+    let forced_app = Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .with_state(forced_state);
+
+    let resp = forced_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "max_tokens": 64,
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let content_type = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.contains("text/event-stream"),
+        "expected text/event-stream on forced-non-streaming pseudo-SSE response, got {content_type}"
+    );
+    let econ_raw = resp
+        .headers()
+        .get("x-ccr-cache-economics")
+        .expect("missing x-ccr-cache-economics on forced-non-streaming pseudo-SSE response")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let econ: Value = serde_json::from_str(&econ_raw).unwrap();
+    assert_eq!(econ["tier"], "zai,glm-5.4");
+    assert_eq!(econ["provider"], "zai");
+    assert_eq!(econ["alpha"], 0.12);
+    assert_eq!(econ["beta"], 1.0);
+    assert_eq!(econ["effort_in_cache_key"], true);
+
+    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    assert!(
+        body_str.contains("event: message_start")
+            && body_str.contains("JSON_OK")
+            && body_str.contains("event: message_stop"),
+        "expected pseudo-SSE events wrapping non-streaming JSON_OK response, got: {body_str}"
+    );
+
+    // 2. Upstream 500 -> non-success response must NOT carry x-ccr-cache-economics.
+    let err_500_url = spawn_zai_500_upstream().await;
+    let err_500_cfg_path = dir.path().join("upstream_500.json");
+    std::fs::write(
+        &err_500_cfg_path,
+        serde_json::to_vec(&json!({
+            "Providers": [
+                {
+                    "name": "zai",
+                    "api_base_url": err_500_url,
+                    "api_key": "zai-key",
+                    "protocol": "openai",
+                    "models": ["glm-5.4"],
+                    "cacheReadDiscount": 0.12,
+                    "cacheWriteMultiplier": 1.0,
+                    "effortInCacheKey": true
+                }
+            ],
+            "Router": {
+                "default": "zai,glm-5.4",
+                "tiers": ["zai,glm-5.4"],
+                "tierRetries": {
+                    "zai,glm-5.4": { "max_retries": 0 }
+                }
+            },
+            "API_TIMEOUT_MS": 5000
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let err_500_config =
+        ccr_rust::config::Config::from_file(err_500_cfg_path.to_str().unwrap()).unwrap();
+    let err_500_state = ccr_rust::router::AppState::from_config(err_500_config).unwrap();
+    let err_500_app = Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .route(
+            "/v1/chat/completions",
+            post(ccr_rust::router::handle_chat_completions),
+        )
+        .route("/v1/responses", post(ccr_rust::router::handle_responses))
+        .with_state(err_500_state);
+
+    for (uri, payload) in [
+        (
+            "/v1/messages",
+            json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 64,
+                "stream": false,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "zai,glm-5.4",
+                "stream": false,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "zai,glm-5.4",
+                "stream": false,
+                "input": "hi"
+            }),
+        ),
+    ] {
+        let resp = err_500_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !resp.status().is_success(),
+            "expected error status on {uri}, got {}",
+            resp.status()
+        );
+        assert!(
+            resp.headers().get("x-ccr-cache-economics").is_none(),
+            "x-ccr-cache-economics must not be attached to error response on {uri}"
+        );
+    }
+
+    // 3. Upstream 429 passthrough -> non-200 response must NOT carry x-ccr-cache-economics.
+    let (err_429_url, _hits) = spawn_zai_429_upstream().await;
+    let err_429_cfg_path = dir.path().join("upstream_429.json");
+    std::fs::write(
+        &err_429_cfg_path,
+        serde_json::to_vec(&json!({
+            "Providers": [
+                {
+                    "name": "zai",
+                    "api_base_url": err_429_url,
+                    "api_key": "zai-key",
+                    "protocol": "openai",
+                    "models": ["glm-5.4"]
+                }
+            ],
+            "Router": {
+                "default": "zai,glm-5.4",
+                "tiers": ["zai,glm-5.4"]
+            },
+            "API_TIMEOUT_MS": 5000
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let err_429_config =
+        ccr_rust::config::Config::from_file(err_429_cfg_path.to_str().unwrap()).unwrap();
+    let err_429_state = ccr_rust::router::AppState::from_config(err_429_config).unwrap();
+    let err_429_app = Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .with_state(err_429_state);
+
+    let resp_429 = err_429_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "max_tokens": 64,
+                        "stream": false,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        resp_429.headers().get("x-ccr-cache-economics").is_none(),
+        "x-ccr-cache-economics must not be attached to 429 passthrough response"
+    );
+}

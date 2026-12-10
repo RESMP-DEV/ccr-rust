@@ -178,7 +178,7 @@ fn tapered_interval_floor(
 
 const DEFAULT_PROMPT_EXPANSION_MIN_WEEKLY_PCT: f64 = 50.0;
 
-fn effective_max_prompt_tokens(
+pub(super) fn effective_max_prompt_tokens(
     eff: &EffectiveTierGate<'_>,
     snapshot: Option<&QuotaSnapshot>,
 ) -> Option<u64> {
