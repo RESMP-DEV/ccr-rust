@@ -174,23 +174,32 @@ async fn test_anthropic_stream_emits_first_assistant_delta_before_completion() {
     if support::skip_if_localhost_bind_unavailable() {
         return;
     }
-    let stream_chunks = vec![
-        (
-            Bytes::from(sse_event(
-                "message_start",
-                json!({
-                    "type": "message_start",
-                    "message": {
-                        "id": "msg_early",
-                        "type": "message",
-                        "role": "assistant",
-                        "model": "claude-sonnet-4-6",
-                        "content": []
-                    }
-                }),
-            )),
-            0,
+    let first_event_with_delta = format!(
+        "{}{}",
+        sse_event(
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_early",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": []
+                }
+            }),
         ),
+        sse_event(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "early head"}
+            }),
+        ),
+    );
+    let stream_chunks = vec![
+        (Bytes::from(first_event_with_delta), 0),
         (
             Bytes::from(sse_event(
                 "content_block_delta",

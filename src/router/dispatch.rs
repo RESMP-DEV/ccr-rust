@@ -238,6 +238,152 @@ pub(crate) async fn apply_response_offloaded(
         .map_err(map_transform_error)
 }
 
+pub(super) struct SelectedAttempt<'a> {
+    pub(super) result: Result<Response, TryRequestError>,
+    pub(super) tier: String,
+    pub(super) tier_name: String,
+    pub(super) forced_non_streaming: bool,
+    pub(super) timer: crate::routing::AttemptTimer<'a>,
+    pub(super) hedge_launched: bool,
+    pub(super) stream_deferred: bool,
+}
+
+impl<'a> SelectedAttempt<'a> {
+    pub(super) fn with_hedge(mut self) -> Self {
+        self.hedge_launched = true;
+        self
+    }
+}
+
+pub(super) fn forced_non_streaming(config: &Config, tier: &str) -> bool {
+    config
+        .resolve_provider(tier)
+        .map(|provider| {
+            provider.protocol == ProviderProtocol::Responses
+                || (config.router().force_non_streaming && !provider.allow_streaming)
+        })
+        .unwrap_or(false)
+}
+
+pub(super) struct AttemptDispatchParams<'a, 'b> {
+    pub(super) state: &'a AppState,
+    pub(super) config: &'b Config,
+    pub(super) request: &'b AnthropicRequest,
+    pub(super) passthrough: &'b InboundPassthrough,
+    pub(super) tier: &'b str,
+    pub(super) tier_name: &'b str,
+    pub(super) effective_stream: bool,
+    pub(super) forced_non_streaming: bool,
+    pub(super) local_estimate: u64,
+    pub(super) stream_first_event_timeout: Duration,
+    pub(super) stream_idle_timeout: Duration,
+    pub(super) attempt_timeout: Option<Duration>,
+    pub(super) admission_permit: crate::admission::AdmissionPermit,
+    pub(super) frontend: crate::frontend::FrontendType,
+    pub(super) telemetry_frontend: crate::frontend::FrontendType,
+    pub(super) sticky_key: Option<&'b str>,
+    pub(super) probe_guard: Option<crate::circuit_breaker::ProbeGuard>,
+}
+
+pub(super) async fn dispatch_attempt<'a, 'b>(
+    params: AttemptDispatchParams<'a, 'b>,
+) -> SelectedAttempt<'a> {
+    let timer = crate::routing::AttemptTimer::start(&params.state.ewma_tracker, params.tier_name);
+    let hook = params.effective_stream.then(|| {
+        build_stream_completion_hook(
+            params.state,
+            params.config,
+            params.tier,
+            params.tier_name,
+            params.sticky_key,
+            params.telemetry_frontend,
+            params.probe_guard,
+        )
+    });
+    let (result, stream_deferred) = try_request_scoped(
+        TryRequestArgs {
+            config: params.config,
+            registry: &params.state.transformer_registry,
+            request: params.request,
+            passthrough: params.passthrough,
+            effective_stream: params.effective_stream,
+            tier: params.tier,
+            tier_name: params.tier_name,
+            local_estimate: params.local_estimate,
+            stream_first_event_timeout: params.stream_first_event_timeout,
+            stream_idle_timeout: params.stream_idle_timeout,
+            attempt_timeout: params.attempt_timeout,
+            ratelimit_tracker: params.state.ratelimit_tracker.clone(),
+            circuit_breaker: &params.state.circuit_breaker,
+            thought_signatures: params.state.thought_signatures.clone(),
+            admission_permit: params.admission_permit,
+            debug_capture: params.state.debug_capture.clone(),
+            render_refusal_as_anthropic_text: params.frontend
+                == crate::frontend::FrontendType::ClaudeCode,
+        },
+        hook,
+    )
+    .await;
+    SelectedAttempt {
+        result,
+        tier: params.tier.to_string(),
+        tier_name: params.tier_name.to_string(),
+        forced_non_streaming: params.forced_non_streaming,
+        timer,
+        hedge_launched: false,
+        stream_deferred,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_stream_completion_hook(
+    state: &AppState,
+    config: &Config,
+    route: &str,
+    tier_name: &str,
+    sticky_key: Option<&str>,
+    frontend: crate::frontend::FrontendType,
+    probe_guard: Option<crate::circuit_breaker::ProbeGuard>,
+) -> crate::sse::StreamCompletionHook {
+    crate::sse::StreamCompletionHook::new(crate::sse::StreamCompletionInit {
+        ewma_tracker: state.ewma_tracker.clone(),
+        circuit_breaker: state.circuit_breaker.clone(),
+        sticky_sessions: state.sticky_sessions.clone(),
+        sticky_key: sticky_key.map(str::to_string),
+        sticky_provider: config.resolve_provider(route).map(|p| p.name.clone()),
+        route: route.to_string(),
+        tier_name: tier_name.to_string(),
+        started_at: std::time::Instant::now(),
+        max_duration_secs: config.api_timeout_ms() as f64 / 1000.0,
+        frontend,
+        probe_guard,
+    })
+}
+
+pub(super) async fn try_request_scoped(
+    args: TryRequestArgs<'_>,
+    completion_hook: Option<crate::sse::StreamCompletionHook>,
+) -> (Result<Response, TryRequestError>, bool) {
+    let Some(hook) = completion_hook else {
+        return (try_request(args).await, false);
+    };
+    let slot = Arc::new(parking_lot::Mutex::new(Some(hook)));
+    let result = crate::sse::scope_stream_completion(slot.clone(), try_request(args)).await;
+    let mut guard = slot.lock();
+    if result.is_ok() && guard.is_none() {
+        return (result, true);
+    }
+    if result.is_ok() {
+        if let Some(mut unused) = guard.take() {
+            if let Some(probe) = unused.take_probe_guard() {
+                probe.record_success();
+            }
+        }
+    }
+    drop(guard);
+    (result, false)
+}
+
 pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, TryRequestError> {
     let TryRequestArgs {
         config,
@@ -758,7 +904,6 @@ pub(super) async fn try_request_via_openai_protocol(
                 return Err(error);
             }
         };
-        circuit_breaker.record_success(ratelimit_key);
 
         let byte_stream = if provider_overrides::is_gemini_openai_endpoint(provider) {
             super::thought_signatures::tap_gemini_sse_stream(byte_stream, thought_signatures)
@@ -1186,7 +1331,6 @@ pub(super) async fn try_request_via_anthropic_protocol(
                 return Err(error);
             }
         };
-        circuit_breaker.record_success(ratelimit_key);
 
         let ctx = StreamVerifyCtx {
             tier_name: tier_name.to_string(),

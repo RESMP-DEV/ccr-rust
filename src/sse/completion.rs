@@ -9,7 +9,7 @@
 //! module transfers settlement into the spawned SSE producer task via a
 //! task-local slot (`scope_stream_completion`).
 
-use crate::circuit_breaker::{CircuitBreaker, CircuitFailureKind};
+use crate::circuit_breaker::{CircuitBreaker, CircuitFailureKind, ProbeGuard};
 use crate::frontend::FrontendType;
 use crate::metrics::{record_request_duration_with_frontend, sync_ewma_gauge};
 use crate::routing::EwmaTracker;
@@ -34,6 +34,7 @@ pub struct StreamCompletionInit {
     pub started_at: Instant,
     pub max_duration_secs: f64,
     pub frontend: FrontendType,
+    pub probe_guard: Option<ProbeGuard>,
 }
 
 /// Owned deferred settlement hook handed off to an SSE producer task.
@@ -54,6 +55,7 @@ pub struct StreamCompletionHook {
     started_at: Instant,
     max_duration_secs: f64,
     frontend: FrontendType,
+    probe_guard: Option<ProbeGuard>,
     settled: bool,
 }
 
@@ -70,8 +72,14 @@ impl StreamCompletionHook {
             started_at: init.started_at,
             max_duration_secs: init.max_duration_secs,
             frontend: init.frontend,
+            probe_guard: init.probe_guard,
             settled: false,
         }
+    }
+
+    /// Extract any half-open probe guard if this hook was never consumed by a stream.
+    pub fn take_probe_guard(&mut self) -> Option<ProbeGuard> {
+        self.probe_guard.take()
     }
 
     /// Settle deferred EWMA, circuit breaker, stickiness, and duration metrics.
@@ -85,6 +93,9 @@ impl StreamCompletionHook {
                 elapsed,
                 self.max_duration_secs,
             );
+            if let Some(probe) = self.probe_guard.take() {
+                probe.record_success();
+            }
             self.circuit_breaker.record_success(&self.route);
             if let Some(ref key) = self.sticky_key {
                 let provider = self
@@ -96,8 +107,12 @@ impl StreamCompletionHook {
         } else {
             self.ewma_tracker
                 .record_failure_with_limit(&self.tier_name, self.max_duration_secs);
-            self.circuit_breaker
-                .record_failure(&self.route, CircuitFailureKind::ConnectionOrTransport);
+            if let Some(probe) = self.probe_guard.take() {
+                probe.record_failure(CircuitFailureKind::ConnectionOrTransport);
+            } else {
+                self.circuit_breaker
+                    .record_failure(&self.route, CircuitFailureKind::ConnectionOrTransport);
+            }
         }
 
         record_request_duration_with_frontend(&self.tier_name, elapsed, self.frontend);
@@ -196,6 +211,23 @@ mod tests {
                 started_at: Instant::now() - Duration::from_millis(20),
                 max_duration_secs: 30.0,
                 frontend: FrontendType::ClaudeCode,
+                probe_guard: None,
+            })
+        }
+
+        fn hook_with_probe(&self, probe: ProbeGuard) -> StreamCompletionHook {
+            StreamCompletionHook::new(StreamCompletionInit {
+                ewma_tracker: self.ewma.clone(),
+                circuit_breaker: self.breaker.clone(),
+                sticky_sessions: self.sticky.clone(),
+                sticky_key: Some("conv-1".to_string()),
+                sticky_provider: Some("provider-a".to_string()),
+                route: "provider-a,model-x".to_string(),
+                tier_name: "provider-a".to_string(),
+                started_at: Instant::now() - Duration::from_millis(20),
+                max_duration_secs: 30.0,
+                frontend: FrontendType::ClaudeCode,
+                probe_guard: Some(probe),
             })
         }
     }
@@ -495,5 +527,35 @@ mod tests {
             Some("provider-a")
         );
         assert_eq!(fix.ewma.get_latency("provider-a").unwrap().1, 1);
+    }
+
+    #[test]
+    fn half_open_probe_hook_settles_on_outcome_and_releases_slot_on_unsettled_drop() {
+        let fix = Fixture::new(1);
+        let past = Instant::now() - Duration::from_secs(60);
+        fix.breaker.record_failure_at(
+            "provider-a,model-x",
+            CircuitFailureKind::ConnectionOrTransport,
+            past,
+        );
+        let probe1 = match fix.breaker.try_acquire("provider-a,model-x") {
+            CircuitDecision::AllowProbe(p) => p,
+            other => panic!("expected HalfOpen probe, got {other:?}"),
+        };
+        // Dropping unsettled releases the HalfOpen slot without closing or opening.
+        drop(fix.hook_with_probe(probe1));
+        assert_eq!(
+            fix.breaker.state_snapshot("provider-a,model-x"),
+            CircuitStateKind::HalfOpen
+        );
+        let probe2 = match fix.breaker.try_acquire("provider-a,model-x") {
+            CircuitDecision::AllowProbe(p) => p,
+            other => panic!("expected HalfOpen probe slot to be released, got {other:?}"),
+        };
+        fix.hook_with_probe(probe2).finish(false);
+        assert_eq!(
+            fix.breaker.state_snapshot("provider-a,model-x"),
+            CircuitStateKind::Open
+        );
     }
 }

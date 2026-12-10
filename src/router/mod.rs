@@ -77,26 +77,6 @@ use crate::metrics::{
     record_request_duration_with_frontend, record_request_with_frontend, record_retry_sweep,
     sync_ewma_gauge,
 };
-use crate::routing::AttemptTimer;
-
-struct SelectedAttempt<'a> {
-    result: Result<Response, TryRequestError>,
-    tier: String,
-    tier_name: String,
-    forced_non_streaming: bool,
-    timer: AttemptTimer<'a>,
-    hedge_launched: bool,
-}
-
-fn forced_non_streaming(config: &crate::config::Config, tier: &str) -> bool {
-    config
-        .resolve_provider(tier)
-        .map(|provider| {
-            provider.protocol == crate::config::ProviderProtocol::Responses
-                || (config.router().force_non_streaming && !provider.allow_streaming)
-        })
-        .unwrap_or(false)
-}
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_attempt<'a>(
@@ -110,6 +90,9 @@ async fn execute_attempt<'a>(
     retry_permit: Option<crate::retry_budget::RetryPermit>,
     attempt: usize,
     frontend: FrontendType,
+    telemetry_frontend: FrontendType,
+    sticky_key: Option<&str>,
+    probe_guard: &mut Option<crate::circuit_breaker::ProbeGuard>,
     local_estimate: u64,
     client_wants_stream: bool,
     request_deadline: Option<tokio::time::Instant>,
@@ -142,40 +125,35 @@ async fn execute_attempt<'a>(
         local_estimate,
         provider_token_limit,
     )?;
-    let timer = AttemptTimer::start(&state.ewma_tracker, tier_name);
-    let primary_future = try_request(TryRequestArgs {
+    let primary_future = dispatch_attempt(AttemptDispatchParams {
+        state,
         config,
-        registry: &state.transformer_registry,
         request,
         passthrough,
-        effective_stream: primary_effective_stream,
         tier,
         tier_name,
+        effective_stream: primary_effective_stream,
+        forced_non_streaming: primary_forced_non_streaming,
         local_estimate,
         stream_first_event_timeout: first_event_budget(retry_config.stream_first_event_timeout()),
         stream_idle_timeout: retry_config.stream_idle_timeout(),
         attempt_timeout,
-        ratelimit_tracker: state.ratelimit_tracker.clone(),
-        circuit_breaker: &state.circuit_breaker,
-        thought_signatures: state.thought_signatures.clone(),
         admission_permit,
-        debug_capture: state.debug_capture.clone(),
-        render_refusal_as_anthropic_text: frontend == FrontendType::ClaudeCode,
+        frontend,
+        telemetry_frontend,
+        sticky_key,
+        probe_guard: if primary_effective_stream {
+            probe_guard.take()
+        } else {
+            None
+        },
     });
     tokio::pin!(primary_future);
     let _primary_retry_permit = (retry_permit, attempt);
 
     let hedging = config.router().hedging;
     let Some((hedge_tier, hedge_tier_name)) = hedge_tier.filter(|_| hedging.enabled) else {
-        let result = primary_future.await;
-        return Some(SelectedAttempt {
-            result,
-            tier: tier.to_string(),
-            tier_name: tier_name.to_string(),
-            forced_non_streaming: primary_forced_non_streaming,
-            timer,
-            hedge_launched: false,
-        });
+        return Some(primary_future.await);
     };
 
     let hedge_sleep =
@@ -186,28 +164,13 @@ async fn execute_attempt<'a>(
         // Preserve tier preference if both attempts become ready on the same
         // wakeup; the hedge must be earlier, not merely lucky scheduling.
         biased;
-        result = &mut primary_future => Some(SelectedAttempt {
-            result,
-            tier: tier.to_string(),
-            tier_name: tier_name.to_string(),
-            forced_non_streaming: primary_forced_non_streaming,
-            timer,
-            hedge_launched: false,
-        }),
+        selected = &mut primary_future => Some(selected),
         _ = &mut hedge_sleep => {
             let Some(hedge_retry_permit) = state
                 .retry_budget
                 .acquire_retry(config.router().retry_budget_percent)
             else {
-                let result = primary_future.await;
-                return Some(SelectedAttempt {
-                    result,
-                    tier: tier.to_string(),
-                    tier_name: tier_name.to_string(),
-                    forced_non_streaming: primary_forced_non_streaming,
-                    timer,
-                    hedge_launched: false,
-                });
+                return Some(primary_future.await);
             };
             let _hedge_retry_permit = hedge_retry_permit;
             let hedge_provider = config.resolve_provider(hedge_tier);
@@ -223,131 +186,67 @@ async fn execute_attempt<'a>(
                     hedge_provider_token_limit,
                 )
             else {
-                let result = primary_future.await;
-                return Some(SelectedAttempt {
-                    result,
-                    tier: tier.to_string(),
-                    tier_name: tier_name.to_string(),
-                    forced_non_streaming: primary_forced_non_streaming,
-                    timer,
-                    hedge_launched: false,
-                });
+                return Some(primary_future.await);
             };
             let hedge_forced_non_streaming = forced_non_streaming(config, hedge_tier);
             let hedge_effective_stream = client_wants_stream && !hedge_forced_non_streaming;
             let hedge_retry_config = config.get_tier_retry(hedge_tier_name);
-            let hedge_timer = AttemptTimer::start(&state.ewma_tracker, hedge_tier_name);
-            let hedge_future = try_request(TryRequestArgs {
+            let hedge_future = dispatch_attempt(AttemptDispatchParams {
+                state,
                 config,
-                registry: &state.transformer_registry,
                 request,
                 passthrough,
-                effective_stream: hedge_effective_stream,
                 tier: hedge_tier,
                 tier_name: hedge_tier_name,
+                effective_stream: hedge_effective_stream,
+                forced_non_streaming: hedge_forced_non_streaming,
                 local_estimate,
                 stream_first_event_timeout: first_event_budget(
                     hedge_retry_config.stream_first_event_timeout(),
                 ),
                 stream_idle_timeout: hedge_retry_config.stream_idle_timeout(),
                 attempt_timeout,
-                ratelimit_tracker: state.ratelimit_tracker.clone(),
-                circuit_breaker: &state.circuit_breaker,
-                thought_signatures: state.thought_signatures.clone(),
                 admission_permit: hedge_admission_permit,
-                debug_capture: state.debug_capture.clone(),
-                render_refusal_as_anthropic_text: frontend == FrontendType::ClaudeCode,
+                frontend,
+                telemetry_frontend,
+                sticky_key,
+                probe_guard: None,
             });
             tokio::pin!(hedge_future);
             record_hedge_launched();
 
             tokio::select! {
                 biased;
-                result = &mut primary_future => match result {
-                    Ok(response) => {
+                primary_sel = &mut primary_future => {
+                    if primary_sel.result.is_ok() {
                         record_primary_hedge_win(tier);
-                        Some(SelectedAttempt {
-                            result: Ok(response),
-                            tier: tier.to_string(),
-                            tier_name: tier_name.to_string(),
-                            forced_non_streaming: primary_forced_non_streaming,
-                            timer,
-                            hedge_launched: true,
-                        })
-                    }
-                    Err(primary_err) => {
-                        // A failed primary is not a race win: the hedge may
-                        // already be mid-flight on a healthy tier, so await it
-                        // instead of cancelling usable fallback work.
-                        let hedge_result = hedge_future.await;
-                        if hedge_result.is_ok() {
+                        Some(primary_sel.with_hedge())
+                    } else {
+                        // A failed primary is not a race win: await the in-flight hedge.
+                        let hedge_sel = hedge_future.await;
+                        if hedge_sel.result.is_ok() {
                             record_hedge_win(hedge_tier);
-                            Some(SelectedAttempt {
-                                result: hedge_result,
-                                tier: hedge_tier.to_string(),
-                                tier_name: hedge_tier_name.to_string(),
-                                forced_non_streaming: hedge_forced_non_streaming,
-                                timer: hedge_timer,
-                                hedge_launched: true,
-                            })
+                            Some(hedge_sel.with_hedge())
                         } else {
-                            // Both attempts failed. Report the first failure
-                            // (the primary) so its classification drives the
-                            // tier handling; the hedge timer's Drop still
-                            // records the fallback failure for EWMA.
-                            Some(SelectedAttempt {
-                                result: Err(primary_err),
-                                tier: tier.to_string(),
-                                tier_name: tier_name.to_string(),
-                                forced_non_streaming: forced_non_streaming(config, tier),
-                                timer,
-                                hedge_launched: true,
-                            })
+                            Some(primary_sel.with_hedge())
                         }
                     }
-                },
-                result = &mut hedge_future => match result {
-                    Ok(response) => {
+                }
+                hedge_sel = &mut hedge_future => {
+                    if hedge_sel.result.is_ok() {
                         record_hedge_win(hedge_tier);
-                        Some(SelectedAttempt {
-                            result: Ok(response),
-                            tier: hedge_tier.to_string(),
-                            tier_name: hedge_tier_name.to_string(),
-                            forced_non_streaming: forced_non_streaming(config, hedge_tier),
-                            timer: hedge_timer,
-                            hedge_launched: true,
-                        })
-                    }
-                    Err(hedge_err) => {
-                        // A hedge failure must not kill a still-running
-                        // primary either; await it and prefer a usable result.
-                        let primary_result = primary_future.await;
-                        if primary_result.is_ok() {
+                        Some(hedge_sel.with_hedge())
+                    } else {
+                        // A hedge failure must not kill a still-running primary.
+                        let primary_sel = primary_future.await;
+                        if primary_sel.result.is_ok() {
                             record_primary_hedge_win(tier);
-                            Some(SelectedAttempt {
-                                result: primary_result,
-                                tier: tier.to_string(),
-                                tier_name: tier_name.to_string(),
-                                forced_non_streaming: forced_non_streaming(config, tier),
-                                timer,
-                                hedge_launched: true,
-                            })
+                            Some(primary_sel.with_hedge())
                         } else {
-                            // Both failed. The hedge finished first, so its
-                            // error is the chronological failure to report;
-                            // the dropped primary timer records its own
-                            // failure for EWMA.
-                            Some(SelectedAttempt {
-                                result: Err(hedge_err),
-                                tier: hedge_tier.to_string(),
-                                tier_name: hedge_tier_name.to_string(),
-                                forced_non_streaming: forced_non_streaming(config, hedge_tier),
-                                timer: hedge_timer,
-                                hedge_launched: true,
-                            })
+                            Some(hedge_sel.with_hedge())
                         }
                     }
-                },
+                }
             }
         }
     }
@@ -870,13 +769,15 @@ async fn handle_messages_scoped(
                 );
 
                 let effective_timeout_secs = config.api_timeout_ms() as f64 / 1000.0;
+                let is_probe = probe_guard.is_some();
                 let Some(SelectedAttempt {
                     result,
                     tier,
                     tier_name,
                     forced_non_streaming,
-                    timer,
+                    mut timer,
                     hedge_launched,
+                    stream_deferred,
                 }) = execute_attempt(
                     &state,
                     config,
@@ -890,6 +791,9 @@ async fn handle_messages_scoped(
                     retry_permit,
                     attempt,
                     frontend,
+                    telemetry_frontend,
+                    sticky_key.as_deref(),
+                    &mut probe_guard,
                     local_estimate,
                     client_wants_stream,
                     request_deadline,
@@ -969,45 +873,68 @@ async fn handle_messages_scoped(
                             break;
                         }
 
-                        if let Some(probe) = probe_guard.take() {
-                            if probe.route() == tier {
-                                probe.record_success();
+                        if stream_deferred {
+                            let (attempt_start, _) = timer.disarm();
+                            #[cfg(feature = "gp")]
+                            if let (Some(gp_router), Some(plan)) =
+                                (state.gp_router.as_ref(), gp_plan.as_ref())
+                            {
+                                gp_router.record_attempt(
+                                    plan,
+                                    tier,
+                                    attempt,
+                                    Some(attempt_start.elapsed().as_secs_f64()),
+                                    config,
+                                );
                             }
-                        }
-                        let attempt_duration =
-                            timer.finish_success_with_limit(effective_timeout_secs);
-                        #[cfg(feature = "gp")]
-                        if let (Some(gp_router), Some(plan)) =
-                            (state.gp_router.as_ref(), gp_plan.as_ref())
-                        {
-                            gp_router.record_attempt(
-                                plan,
-                                tier,
-                                attempt,
-                                Some(attempt_duration),
-                                config,
+                            record_request_with_frontend(tier_name, telemetry_frontend);
+                            info!(
+                                "Streaming started on {} after {:.2}s (pre-commit {:.3}s)",
+                                tier_name,
+                                start.elapsed().as_secs_f64(),
+                                attempt_start.elapsed().as_secs_f64()
+                            );
+                        } else {
+                            if let Some(probe) = probe_guard.take() {
+                                if probe.route() == tier {
+                                    probe.record_success();
+                                }
+                            }
+                            let attempt_duration =
+                                timer.finish_success_with_limit(effective_timeout_secs);
+                            #[cfg(feature = "gp")]
+                            if let (Some(gp_router), Some(plan)) =
+                                (state.gp_router.as_ref(), gp_plan.as_ref())
+                            {
+                                gp_router.record_attempt(
+                                    plan,
+                                    tier,
+                                    attempt,
+                                    Some(attempt_duration),
+                                    config,
+                                );
+                            }
+                            let total_duration = start.elapsed().as_secs_f64();
+                            if let Some(key) = sticky_key.as_deref() {
+                                if let Some(provider) = config
+                                    .resolve_provider(tier)
+                                    .map(|provider| provider.name.clone())
+                                {
+                                    state.sticky_sessions.remember(key, &provider);
+                                }
+                            }
+                            record_request_with_frontend(tier_name, telemetry_frontend);
+                            record_request_duration_with_frontend(
+                                tier_name,
+                                total_duration,
+                                telemetry_frontend,
+                            );
+                            sync_ewma_gauge(&state.ewma_tracker);
+                            info!(
+                                "Success on {} after {:.2}s (attempt {:.3}s)",
+                                tier_name, total_duration, attempt_duration
                             );
                         }
-                        let total_duration = start.elapsed().as_secs_f64();
-                        if let Some(key) = sticky_key.as_deref() {
-                            if let Some(provider) = config
-                                .resolve_provider(tier)
-                                .map(|provider| provider.name.clone())
-                            {
-                                state.sticky_sessions.remember(key, &provider);
-                            }
-                        }
-                        record_request_with_frontend(tier_name, telemetry_frontend);
-                        record_request_duration_with_frontend(
-                            tier_name,
-                            total_duration,
-                            telemetry_frontend,
-                        );
-                        sync_ewma_gauge(&state.ewma_tracker);
-                        info!(
-                            "Success on {} after {:.2}s (attempt {:.3}s)",
-                            tier_name, total_duration, attempt_duration
-                        );
 
                         let response = record_anthropic_response_tools_from_response(
                             response,
@@ -1130,7 +1057,7 @@ async fn handle_messages_scoped(
                         sync_ewma_gauge(&state.ewma_tracker);
                         warn!("Failed {} attempt {}: {}", tier_name, attempt + 1, e);
                         record_failure(tier_name, "request_failed");
-                        if probe_guard.is_some() {
+                        if is_probe {
                             break;
                         }
 

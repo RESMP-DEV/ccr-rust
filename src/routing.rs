@@ -191,6 +191,12 @@ impl EwmaTracker {
         state.get(tier).map(|s| (s.ewma, s.samples))
     }
 
+    /// Get the current consecutive failure count for a specific tier.
+    pub fn consecutive_failures(&self, tier: &str) -> u64 {
+        let state = self.state.read();
+        state.get(tier).map_or(0, |s| s.consecutive_failures)
+    }
+
     /// Get latencies for all tracked tiers.
     /// Returns `(tier_name, ewma_seconds, sample_count)` tuples.
     pub fn get_all_latencies(&self) -> Vec<(String, f64, u64)> {
