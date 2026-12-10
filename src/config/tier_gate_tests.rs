@@ -83,11 +83,13 @@ fn dynamic_tier_gate_and_non_overlapping_utc_windows_pass() {
     assert_eq!(offpeak.min_interval_remaining_pct, Some(10.0));
     assert_eq!(offpeak.min_interval_remaining_pct_at_reset, Some(5.0));
     assert!(!offpeak.promote_to_front);
+    assert!(!offpeak.bypass_on_direct);
 
     let peak = gate.effective_at_utc_hour(10);
     assert_eq!(peak.min_interval_remaining_pct, Some(35.0));
     assert_eq!(peak.max_prompt_tokens_at_full_quota, Some(140_000));
     assert!(peak.promote_to_front);
+    assert!(!peak.bypass_on_direct);
 }
 
 #[test]
@@ -232,7 +234,7 @@ fn dynamic_tier_gate_rejects_invalid_percentages_and_cross_field_bounds() {
         "{override_reset_gt_min}"
     );
 
-    // Missing prerequisites: quotaSource / taper window / maxPromptTokens
+    // Missing prerequisites: quotaSource / taper window / maxPromptTokens / dead taper floors
     for missing_prereq in [
         serde_json::json!({"maxPromptTokens": 100_000, "maxPromptTokensAtFullQuota": 160_000}),
         serde_json::json!({"quotaSource": "minimax_plan", "maxPromptTokensAtFullQuota": 160_000}),
@@ -240,12 +242,36 @@ fn dynamic_tier_gate_rejects_invalid_percentages_and_cross_field_bounds() {
         serde_json::json!({"intervalResetTaperWindowMs": 60_000}),
         serde_json::json!({"quotaSource": "minimax_plan", "intervalResetTaperWindowMs": 0}),
         serde_json::json!({"quotaSource": "minimax_plan", "minIntervalRemainingPctAtReset": 5.0}),
+        serde_json::json!({
+            "quotaSource": "minimax_plan",
+            "intervalResetTaperWindowMs": 60_000
+        }),
+        serde_json::json!({
+            "quotaSource": "minimax_plan",
+            "intervalResetTaperWindowMs": 60_000,
+            "minIntervalRemainingPctAtReset": 5.0
+        }),
     ] {
         assert!(
             load_config_from_router(router_with_gate(missing_prereq)).is_err(),
             "missing prerequisite must be rejected"
         );
     }
+
+    // minIntervalRemainingPctAtReset > promoteMinIntervalRemainingPct (with no minIntervalRemainingPct)
+    let reset_gt_promo = load_config_from_router(router_with_gate(serde_json::json!({
+        "quotaSource": "minimax_plan",
+        "promoteMinIntervalRemainingPct": 60.0,
+        "intervalResetTaperWindowMs": 60_000,
+        "minIntervalRemainingPctAtReset": 90.0
+    })))
+    .unwrap_err();
+    assert!(
+        reset_gt_promo.to_string().contains(
+            "minIntervalRemainingPctAtReset (90) must be <= promoteMinIntervalRemainingPct (60)"
+        ),
+        "{reset_gt_promo}"
+    );
 }
 
 #[test]
