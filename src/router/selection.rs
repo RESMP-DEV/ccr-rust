@@ -67,50 +67,68 @@ fn block_has_image(block: &Value) -> bool {
     }
 }
 
+fn effort_is_enabled(raw: Option<&Value>) -> bool {
+    raw.and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|effort| {
+            !effort.is_empty()
+                && !effort.eq_ignore_ascii_case("none")
+                && !effort.eq_ignore_ascii_case("off")
+                && !effort.eq_ignore_ascii_case("disabled")
+        })
+}
+
 impl RequestWorkload {
     pub(super) fn from_request(request: &AnthropicRequest, prompt_tokens: u64) -> Self {
         let is_tool_result_continuation = match request.messages.last() {
             Some(last) if last.role == "tool" => true,
-            Some(last) if last.role == "user" => last.content.as_array().is_some_and(|blocks| {
-                let has_tool_result = blocks
-                    .iter()
-                    .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"));
-                let has_nonempty_text = blocks.iter().any(|block| {
-                    block.get("type").and_then(Value::as_str) == Some("text")
-                        && block
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .is_some_and(|t| !t.trim().is_empty())
-                });
-                has_tool_result && !has_nonempty_text
-            }),
+            Some(last) if matches!(last.role.as_str(), "user" | "human") => {
+                last.content.as_array().is_some_and(|blocks| {
+                    let mut has_tool_result = false;
+                    let all_allowed = blocks.iter().all(|block| {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("tool_result") => {
+                                has_tool_result = true;
+                                true
+                            }
+                            Some("text") => block
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| t.trim().is_empty()),
+                            _ => false,
+                        }
+                    });
+                    has_tool_result && all_allowed
+                })
+            }
             _ => false,
         };
 
         let thinking_enabled = request.thinking.as_ref().is_some_and(|v| {
-            !v.is_null()
-                && v.as_bool() != Some(false)
-                && v.get("type").and_then(Value::as_str) != Some("disabled")
+            v.as_bool() == Some(true)
+                || v.get("type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|t| {
+                        t.eq_ignore_ascii_case("enabled") || t.eq_ignore_ascii_case("adaptive")
+                    })
         });
-        let effort_enabled = request
-            .output_config
-            .as_ref()
-            .and_then(|v| v.get("effort"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|effort| {
-                !effort.is_empty()
-                    && !effort.eq_ignore_ascii_case("none")
-                    && !effort.eq_ignore_ascii_case("off")
-                    && !effort.eq_ignore_ascii_case("disabled")
-            });
+        let effort_enabled =
+            effort_is_enabled(request.output_config.as_ref().and_then(|v| v.get("effort")))
+                || effort_is_enabled(request.extra.get("reasoning_effort"))
+                || effort_is_enabled(request.extra.get("reasoning").and_then(|v| v.get("effort")));
 
-        let has_images = request.messages.iter().any(|message| {
-            message
-                .content
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(block_has_image))
-        });
+        let has_images = request
+            .system
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| blocks.iter().any(block_has_image))
+            || request.messages.iter().any(|message| {
+                message
+                    .content
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(block_has_image))
+            });
 
         Self {
             prompt_tokens,
@@ -1545,6 +1563,72 @@ mod tests {
         let nested_wl = RequestWorkload::from_request(&nested_tool_image, 100);
         assert!(nested_wl.has_images);
         assert!(nested_wl.is_tool_result_continuation);
+
+        // "human" role tool_result continuation is accepted.
+        let human_tool_result = make_request(
+            vec![msg(
+                "human",
+                json!([{"type": "tool_result", "tool_use_id": "1", "content": "ok"}]),
+            )],
+            None,
+            None,
+        );
+        assert!(RequestWorkload::from_request(&human_tool_result, 100).is_tool_result_continuation);
+
+        // [tool_result, image] and [tool_result, document] carry new user content -> NOT pure continuation.
+        for extra_block in [
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}),
+            json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AA=="}}),
+        ] {
+            let req = make_request(
+                vec![msg(
+                    "user",
+                    json!([
+                        {"type": "tool_result", "tool_use_id": "1", "content": "ok"},
+                        extra_block
+                    ]),
+                )],
+                None,
+                None,
+            );
+            assert!(!RequestWorkload::from_request(&req, 100).is_tool_result_continuation);
+        }
+
+        // Strict thinking allowlist + extra.reasoning_effort / extra.reasoning.effort
+        for non_thinking in [json!({}), json!({"type": "DISABLED"}), json!("disabled")] {
+            let req = make_request(vec![msg("user", json!("hi"))], Some(non_thinking), None);
+            assert!(!RequestWorkload::from_request(&req, 10).has_thinking);
+        }
+        for active_thinking in [json!(true), json!({"type": "ADAPTIVE"})] {
+            let req = make_request(vec![msg("user", json!("hi"))], Some(active_thinking), None);
+            assert!(RequestWorkload::from_request(&req, 10).has_thinking);
+        }
+
+        let mut extra_effort_req = make_request(vec![msg("user", json!("hi"))], None, None);
+        extra_effort_req
+            .extra
+            .insert("reasoning_effort".to_string(), json!("high"));
+        assert!(RequestWorkload::from_request(&extra_effort_req, 10).has_thinking);
+
+        let mut extra_nested_effort_req = make_request(vec![msg("user", json!("hi"))], None, None);
+        extra_nested_effort_req
+            .extra
+            .insert("reasoning".to_string(), json!({"effort": "medium"}));
+        assert!(RequestWorkload::from_request(&extra_nested_effort_req, 10).has_thinking);
+
+        let mut extra_off_req = make_request(vec![msg("user", json!("hi"))], None, None);
+        extra_off_req
+            .extra
+            .insert("reasoning".to_string(), json!({"effort": "none"}));
+        assert!(!RequestWorkload::from_request(&extra_off_req, 10).has_thinking);
+
+        // Image block inside request.system array
+        let mut system_image_req = make_request(vec![msg("user", json!("hi"))], None, None);
+        system_image_req.system = Some(json!([
+            {"type": "text", "text": "system context"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+        ]));
+        assert!(RequestWorkload::from_request(&system_image_req, 10).has_images);
     }
 
     #[test]
@@ -1625,5 +1709,166 @@ mod tests {
                 "expected MiniMax-M4 to be gated out for {blocked:?}"
             );
         }
+    }
+
+    #[test]
+    fn workload_gates_respect_bypass_on_direct_and_strict() {
+        let tiers = vec![
+            "zai,glm-5.4".to_string(),
+            "minimax,MiniMax-M4".to_string(),
+            "minimax,MiniMax-M3.1-Flash".to_string(),
+        ];
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+        let direct_m4 = ResolvedModel {
+            client_model: "minimax,MiniMax-M4".to_string(),
+            requested_model: "minimax,MiniMax-M4".to_string(),
+            strict: None,
+        };
+        let strict_m4 = ResolvedModel {
+            client_model: "strict:minimax,MiniMax-M4".to_string(),
+            requested_model: "minimax,MiniMax-M4".to_string(),
+            strict: Some(StrictRoute {
+                route: "minimax,MiniMax-M4".to_string(),
+                tier_name: "minimax".to_string(),
+            }),
+        };
+        let continuation = RequestWorkload {
+            prompt_tokens: 100,
+            message_count: 3,
+            is_tool_result_continuation: true,
+            has_thinking: false,
+            has_images: false,
+        };
+
+        // bypassOnDirect: true (and bypassOnStrict: true) bypasses excludeToolContinuations.
+        let cfg_bypass = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "excludeToolContinuations": true,
+                "bypassOnDirect": true,
+                "bypassOnStrict": true
+            }
+        })));
+        let (direct_ok, direct_pin) = candidate_order_at_utc_hour(
+            &cfg_bypass,
+            &ewma,
+            &quota,
+            &tiers,
+            &direct_m4,
+            continuation,
+            12,
+        );
+        assert_eq!(direct_pin, 1);
+        assert_eq!(direct_ok[0].0, "minimax,MiniMax-M4");
+
+        let (strict_ok, strict_pin) = candidate_order_at_utc_hour(
+            &cfg_bypass,
+            &ewma,
+            &quota,
+            &tiers,
+            &strict_m4,
+            continuation,
+            12,
+        );
+        assert_eq!(strict_pin, 1);
+        assert_eq!(
+            strict_ok
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["minimax,MiniMax-M4"]
+        );
+
+        // bypassOnDirect: false enforces excludeToolContinuations on direct pin.
+        let cfg_enforce = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "excludeToolContinuations": true,
+                "bypassOnDirect": false
+            }
+        })));
+        let (direct_filtered, filtered_pin) = candidate_order_at_utc_hour(
+            &cfg_enforce,
+            &ewma,
+            &quota,
+            &tiers,
+            &direct_m4,
+            continuation,
+            12,
+        );
+        assert_eq!(filtered_pin, 0);
+        assert_eq!(
+            direct_filtered
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+    }
+
+    #[test]
+    fn workload_gates_switch_with_active_vs_inactive_utc_window_override() {
+        let cfg = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "minPromptTokens": 1_000,
+                "excludeToolContinuations": true,
+                "promoteToFront": true,
+                "windowOverrides": [{
+                    "startHourUtc": 15,
+                    "endHourUtc": 1,
+                    "minPromptTokens": 100,
+                    "excludeToolContinuations": false
+                }]
+            }
+        })));
+        let tiers = cfg.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+        let continuation_small = RequestWorkload {
+            prompt_tokens: 200,
+            message_count: 3,
+            is_tool_result_continuation: true,
+            has_thinking: false,
+            has_images: false,
+        };
+
+        // Peak hour (window inactive): minPromptTokens=1000 & excludeToolContinuations=true -> gated out.
+        let (peak_order, _) = candidate_order_at_utc_hour(
+            &cfg,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            continuation_small,
+            10,
+        );
+        assert_eq!(
+            peak_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+
+        // Off-peak hour (window active): minPromptTokens=100 & excludeToolContinuations=false -> admitted & promoted.
+        let (offpeak_order, _) = candidate_order_at_utc_hour(
+            &cfg,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            continuation_small,
+            20,
+        );
+        assert_eq!(
+            offpeak_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "minimax,MiniMax-M4",
+                "zai,glm-5.4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
     }
 }

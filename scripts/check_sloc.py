@@ -139,7 +139,13 @@ SOURCE_ROOT = ROOT / "src"
 # validation (config/validate.rs, config/tier_gate_tests.rs), and pre-quota
 # deterministic workload evaluation (router/selection.rs, router/mod.rs).
 # Measured total 59594; zero hotspot ceilings changed.
-TOTAL_CEILING = 59_594
+# Re-pinned 2026-12-10 for PR #104 Kilo review + adversarial-audit fixes:
+# strict tool_result continuation & human role + thinking/effort allowlist +
+# system image scanning (router/selection.rs), nested reasoning.effort forwarding
+# (router/reasoning_controls.rs), effective ceiling minPromptTokens validation
+# (config/validate.rs), and expanded unit/config/E2E test coverage.
+# Measured total 59877; zero hotspot ceilings changed.
+TOTAL_CEILING = 59_877
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

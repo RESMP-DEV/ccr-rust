@@ -354,4 +354,51 @@ fn workload_gate_fields_resolve_across_window_overrides_and_validate_bounds() {
             .contains("minPromptTokens (5000) must be <= maxPromptTokens (4000)"),
         "{override_max_lt_base_min}"
     );
+
+    // Accept minPromptTokens inside (base maxPromptTokens, maxPromptTokensAtFullQuota]
+    let full_quota_band = load_config_from_router(router_with_gate(serde_json::json!({
+        "quotaSource": "minimax_plan",
+        "maxPromptTokens": 50_000,
+        "maxPromptTokensAtFullQuota": 160_000,
+        "minPromptTokens": 100_000
+    })))
+    .expect("minPromptTokens between base and full-quota ceiling must be accepted");
+    assert_eq!(
+        full_quota_band.router().tier_gates["minimax,MiniMax-M4"].min_prompt_tokens,
+        Some(100_000)
+    );
+
+    // Reject minPromptTokens > maxPromptTokensAtFullQuota
+    let min_gt_full = load_config_from_router(router_with_gate(serde_json::json!({
+        "quotaSource": "minimax_plan",
+        "maxPromptTokens": 50_000,
+        "maxPromptTokensAtFullQuota": 160_000,
+        "minPromptTokens": 200_000
+    })))
+    .unwrap_err();
+    assert!(
+        min_gt_full
+            .to_string()
+            .contains("minPromptTokens (200000) must be <= maxPromptTokensAtFullQuota (160000)"),
+        "{min_gt_full}"
+    );
+}
+
+#[test]
+fn workload_gate_fields_deserialize_from_snake_case_aliases() {
+    let cfg = load_config_from_router(router_with_gate(serde_json::json!({
+        "min_prompt_tokens": 1_200,
+        "max_message_count": 6,
+        "exclude_tool_continuations": true,
+        "require_thinking": true,
+        "exclude_images": true
+    })))
+    .expect("snake_case workload gate aliases must deserialize");
+
+    let gate = &cfg.router().tier_gates["minimax,MiniMax-M4"];
+    assert_eq!(gate.min_prompt_tokens, Some(1_200));
+    assert_eq!(gate.max_message_count, Some(6));
+    assert!(gate.exclude_tool_continuations);
+    assert!(gate.require_thinking);
+    assert!(gate.exclude_images);
 }

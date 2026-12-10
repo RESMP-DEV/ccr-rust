@@ -460,18 +460,15 @@ fn validate_effective_tier_gate(
             "Router.tierGates '{tier_key}' ({scope}) maxMessageCount must be > 0"
         );
     }
-    if let (Some(min_tokens), Some(max_tokens)) = (eff.min_prompt_tokens, eff.max_prompt_tokens) {
+    if let (Some(min_tokens), Some((ceiling_field, ceiling))) = (
+        eff.min_prompt_tokens,
+        eff.max_prompt_tokens_at_full_quota
+            .map(|v| ("maxPromptTokensAtFullQuota", v))
+            .or_else(|| eff.max_prompt_tokens.map(|v| ("maxPromptTokens", v))),
+    ) {
         anyhow::ensure!(
-            min_tokens <= max_tokens,
-            "Router.tierGates '{tier_key}' ({scope}) minPromptTokens ({min_tokens}) must be <= maxPromptTokens ({max_tokens})"
-        );
-    }
-    if let (Some(min_tokens), Some(full_tokens)) =
-        (eff.min_prompt_tokens, eff.max_prompt_tokens_at_full_quota)
-    {
-        anyhow::ensure!(
-            min_tokens <= full_tokens,
-            "Router.tierGates '{tier_key}' ({scope}) minPromptTokens ({min_tokens}) must be <= maxPromptTokensAtFullQuota ({full_tokens})"
+            min_tokens <= ceiling,
+            "Router.tierGates '{tier_key}' ({scope}) minPromptTokens ({min_tokens}) must be <= {ceiling_field} ({ceiling})"
         );
     }
     if let Some(full) = eff.max_prompt_tokens_at_full_quota {
