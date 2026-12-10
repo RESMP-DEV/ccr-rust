@@ -94,7 +94,11 @@ SOURCE_ROOT = ROOT / "src"
 # Re-pinned 2026-12-10 for Phase 3A foundation: src/config/policy.rs,
 # Config::from_file_reusing_client, QuotaPollerSupervisor, and
 # QuotaTracker::retain_sources. Measured total 54865; no hotspot ceilings changed.
-TOTAL_CEILING = 54_865
+# Re-pinned 2026-12-10 for PR #100 review fixes: regular-file check and unit
+# test in quota.rs, in-flight HTTP arrival sync in supervisor cancellation
+# tests, and cfg!(feature = "gp") alignment in config/policy.rs.
+# Measured total 54893; no hotspot ceilings changed.
+TOTAL_CEILING = 54_893
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
