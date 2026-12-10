@@ -170,9 +170,13 @@ SOURCE_ROOT = ROOT / "src"
 # (config/types.rs, router/reasoning_tests.rs). Measured total 62419; zero
 # hotspot ceilings changed.
 # Re-pinned 2026-12-10 for x-ccr-cache-economics header coordination
-# (config/{types,validate,mod}.rs, router/{cache_economics,mod,dispatch,selection}.rs).
-# Measured total 62845; zero hotspot ceilings changed.
-TOTAL_CEILING = 62_845
+# (config/{types,validate,mod}.rs, router/{cache_economics,mod,dispatch,selection}.rs)
+# plus PR #109 Kilo + CodeRabbit review fixes (shared
+# ProviderProtocol::cache_economics_defaults in config/types.rs, effective
+# (alpha, beta) cross-field check in config/validate.rs, and missing-field
+# validation tests in router/cache_economics.rs).
+# Measured total 62866; zero hotspot ceilings changed.
+TOTAL_CEILING = 62_866
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

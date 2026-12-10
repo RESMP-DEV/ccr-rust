@@ -461,6 +461,17 @@ pub enum ProviderProtocol {
     Responses,
 }
 
+impl ProviderProtocol {
+    /// Protocol-level KV-cache pricing defaults: `(alpha, beta, effort_in_cache_key)`.
+    pub(crate) const fn cache_economics_defaults(self) -> (f64, f64, bool) {
+        match self {
+            Self::Responses => (0.10, 1.0, true),
+            Self::Anthropic => (0.10, 1.25, false),
+            Self::Openai => (0.10, 1.0, false),
+        }
+    }
+}
+
 /// Configuration for web search routing.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WebSearchConfig {

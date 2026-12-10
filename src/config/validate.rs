@@ -633,16 +633,17 @@ pub(crate) fn validate_provider_contracts(providers: &[Provider]) -> Result<()> 
                 provider.name,
                 beta
             );
-            if let Some(alpha) = provider.cache_read_discount {
-                anyhow::ensure!(
-                    beta >= alpha,
-                    "provider '{}' cacheWriteMultiplier ({}) must be >= cacheReadDiscount ({})",
-                    provider.name,
-                    beta,
-                    alpha
-                );
-            }
         }
+        let (default_alpha, default_beta, _) = provider.protocol.cache_economics_defaults();
+        let effective_alpha = provider.cache_read_discount.unwrap_or(default_alpha);
+        let effective_beta = provider.cache_write_multiplier.unwrap_or(default_beta);
+        anyhow::ensure!(
+            effective_beta >= effective_alpha,
+            "provider '{}' effective cacheWriteMultiplier ({}) must be >= effective cacheReadDiscount ({})",
+            provider.name,
+            effective_beta,
+            effective_alpha
+        );
         model_map::validate(provider)?;
         let Some(reasoning_effort) = provider.force_reasoning_effort.as_deref() else {
             continue;

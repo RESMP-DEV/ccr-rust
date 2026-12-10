@@ -11,7 +11,7 @@ use axum::{http::HeaderValue, response::Response};
 use serde::{Deserialize, Serialize};
 
 use super::selection::{current_utc_hour, effective_max_prompt_tokens, fresh_snapshot};
-use crate::config::{Config, ProviderProtocol};
+use crate::config::Config;
 use crate::quota::QuotaTracker;
 
 pub(super) const X_CCR_CACHE_ECONOMICS_HEADER: &str = "x-ccr-cache-economics";
@@ -28,14 +28,6 @@ pub(super) struct CacheEconomicsHeader {
     pub weekly_remaining_pct: Option<f64>,
 }
 
-fn protocol_cache_economics_defaults(protocol: ProviderProtocol) -> (f64, f64, bool) {
-    match protocol {
-        ProviderProtocol::Responses => (0.10, 1.0, true),
-        ProviderProtocol::Anthropic => (0.10, 1.25, false),
-        ProviderProtocol::Openai => (0.10, 1.0, false),
-    }
-}
-
 pub(super) fn build_cache_economics_header(
     config: &Config,
     quota_tracker: &QuotaTracker,
@@ -43,7 +35,7 @@ pub(super) fn build_cache_economics_header(
 ) -> Option<HeaderValue> {
     let provider = config.resolve_provider(tier)?;
     let (default_alpha, default_beta, default_effort_in_cache_key) =
-        protocol_cache_economics_defaults(provider.protocol);
+        provider.protocol.cache_economics_defaults();
     let alpha = provider.cache_read_discount.unwrap_or(default_alpha);
     let beta = provider.cache_write_multiplier.unwrap_or(default_beta);
     let effort_in_cache_key = provider
@@ -252,6 +244,10 @@ mod tests {
             json!({"cacheReadDiscount": 1.01}),
             json!({"cacheWriteMultiplier": -0.01}),
             json!({"cacheWriteMultiplier": 10.01}),
+            json!({"cacheWriteMultiplier": 0.0}),
+            json!({"cacheWriteMultiplier": 0.05}),
+            json!({"protocol": "anthropic", "cacheWriteMultiplier": 0.05}),
+            json!({"protocol": "responses", "cacheWriteMultiplier": 0.05}),
             json!({"cacheReadDiscount": 0.5, "cacheWriteMultiplier": 0.4}),
         ];
         for overrides in invalid_configs {
@@ -314,9 +310,22 @@ mod tests {
                 "api_base_url": "https://api.example.test/v1",
                 "api_key": "k",
                 "models": ["m"],
-                "cacheWriteMultiplier": 0.0
+                "cacheReadDiscount": 1.0
             }, {
                 "name": "p3",
+                "api_base_url": "https://api.example.test/v1",
+                "api_key": "k",
+                "protocol": "anthropic",
+                "models": ["m"],
+                "cacheReadDiscount": 1.0
+            }, {
+                "name": "p4",
+                "api_base_url": "https://api.example.test/v1",
+                "api_key": "k",
+                "models": ["m"],
+                "cacheWriteMultiplier": 0.10
+            }, {
+                "name": "p5",
                 "api_base_url": "https://api.example.test/v1",
                 "api_key": "k",
                 "models": ["m"],
