@@ -324,7 +324,8 @@ mod tests {
     async fn reload_swaps_providers_reuses_client_and_preserves_unchanged_gp_router() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        write_config(&path, &base_config_json(true, vec!["p1,m1", "p2,m2"]));
+        let gp_enabled = cfg!(feature = "gp");
+        write_config(&path, &base_config_json(gp_enabled, vec!["p1,m1", "p2,m2"]));
 
         let custom_client = reqwest::Client::builder()
             .user_agent("ccr-reload-pool-test/1.0")
@@ -336,7 +337,7 @@ mod tests {
         let prev = RuntimePolicy::from_config(initial_config).unwrap();
 
         // Update provider base URL and add a model alias while keeping tiers and gpRouting identical.
-        let mut updated = base_config_json(true, vec!["p1,m1", "p2,m2"]);
+        let mut updated = base_config_json(gp_enabled, vec!["p1,m1", "p2,m2"]);
         updated["Providers"][0]["api_base_url"] = json!("http://127.0.0.1:9999/v1");
         updated["Router"]["modelAliases"] = json!({ "alias-m2": "p2,m2" });
         write_config(&path, &updated);
@@ -394,7 +395,7 @@ mod tests {
         }
 
         // Changing tiers must rebuild GpRequestRouter rather than reusing stale indices.
-        write_config(&path, &base_config_json(true, vec!["p2,m2", "p1,m1"]));
+        write_config(&path, &base_config_json(gp_enabled, vec!["p2,m2", "p1,m1"]));
         let (reordered, _) = RuntimePolicy::reload_from_file(
             &path,
             next.config.http_client().clone(),
