@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 pub mod admission;
+pub mod circuit_breaker;
 pub mod client_auth;
 pub mod config;
 #[cfg(feature = "dashboard")]
