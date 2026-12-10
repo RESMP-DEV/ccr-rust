@@ -3,11 +3,36 @@
 //! blocking healthy routes or penalizing caller-caused 400/422 rejections.
 
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
+
+/// Classify an upstream HTTP error status into a circuit-breaker failure kind.
+/// `429` is handled by `RateLimitTracker` (`None`); `400`/`422` and other
+/// caller/validation 4xx statuses map to `ClientRejected` (never trip).
+pub fn classify_http_status(
+    status: reqwest::StatusCode,
+    _is_context_window_error: bool,
+) -> Option<CircuitFailureKind> {
+    match status.as_u16() {
+        429 => None,
+        401 | 402 | 404 | 408 => Some(CircuitFailureKind::EndpointAuthOrMissing),
+        500..=599 => Some(CircuitFailureKind::ServerError),
+        400..=499 => Some(CircuitFailureKind::ClientRejected),
+        _ => None,
+    }
+}
+
+/// Classify a transport/timeout `reqwest::Error` for the circuit breaker.
+pub fn classify_reqwest_error(err: &reqwest::Error) -> CircuitFailureKind {
+    if err.is_timeout() {
+        CircuitFailureKind::Timeout
+    } else {
+        CircuitFailureKind::ConnectionOrTransport
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CircuitFailureKind {
@@ -308,6 +333,76 @@ impl CircuitBreaker {
             Some(RouteState::HalfOpen(_, _)) => CircuitStateKind::HalfOpen,
         }
     }
+
+    pub fn record_http_status(
+        &self,
+        route: &str,
+        status: reqwest::StatusCode,
+        is_context_window_error: bool,
+    ) {
+        if let Some(kind) = classify_http_status(status, is_context_window_error) {
+            self.record_failure(route, kind);
+        }
+    }
+
+    pub fn record_reqwest_error(&self, route: &str, err: &reqwest::Error) {
+        self.record_failure(route, classify_reqwest_error(err));
+    }
+
+    /// If every non-rejected, non-rate-limited route in `routes` is currently
+    /// `Open` (not `Closed` and not ready to probe), return the route with the
+    /// shortest remaining cooldown so the router fails open instead of skipping
+    /// every candidate.
+    pub fn fail_open_candidate<'a>(
+        &self,
+        routes: &[&'a (String, String)],
+        rejected: &HashSet<String>,
+        ratelimit: &crate::ratelimit::RateLimitTracker,
+        config: &crate::config::Config,
+    ) -> Option<&'a str> {
+        self.fail_open_candidate_at(
+            routes,
+            rejected,
+            ratelimit,
+            |tier| {
+                config
+                    .resolve_provider(tier)
+                    .map(|p| p.honor_ratelimit_headers)
+                    .unwrap_or(true)
+            },
+            Instant::now(),
+        )
+    }
+
+    pub fn fail_open_candidate_at<'a>(
+        &self,
+        routes: &[&'a (String, String)],
+        rejected: &HashSet<String>,
+        ratelimit: &crate::ratelimit::RateLimitTracker,
+        honor_remaining_for: impl Fn(&str) -> bool,
+        now: Instant,
+    ) -> Option<&'a str> {
+        let guard = self.inner.routes.read();
+        let mut best: Option<(&'a str, Duration)> = None;
+        for (tier, _) in routes {
+            if rejected.contains(tier.as_str())
+                || ratelimit.should_skip_tier(tier.as_str(), honor_remaining_for(tier.as_str()))
+            {
+                continue;
+            }
+            let Some(RouteState::Open(until, _)) = guard.get(tier.as_str()) else {
+                return None;
+            };
+            if now >= *until {
+                return None;
+            }
+            let remaining = until.saturating_duration_since(now);
+            if best.is_none_or(|(_, cur)| remaining < cur) {
+                best = Some((tier.as_str(), remaining));
+            }
+        }
+        best.map(|(route, _)| route)
+    }
 }
 
 #[cfg(test)]
@@ -443,5 +538,91 @@ mod tests {
                 .sum()
         });
         assert_eq!(probes, 1);
+    }
+
+    #[test]
+    fn http_status_classification_covers_429_4xx_auth_and_5xx() {
+        assert_eq!(
+            classify_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS, false),
+            None
+        );
+        assert_eq!(
+            classify_http_status(reqwest::StatusCode::BAD_REQUEST, false),
+            Some(CircuitFailureKind::ClientRejected)
+        );
+        assert_eq!(
+            classify_http_status(reqwest::StatusCode::BAD_REQUEST, true),
+            Some(CircuitFailureKind::ClientRejected)
+        );
+        assert_eq!(
+            classify_http_status(reqwest::StatusCode::UNPROCESSABLE_ENTITY, true),
+            Some(CircuitFailureKind::ClientRejected)
+        );
+        assert_eq!(
+            classify_http_status(reqwest::StatusCode::FORBIDDEN, false),
+            Some(CircuitFailureKind::ClientRejected)
+        );
+        for status in [
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::PAYMENT_REQUIRED,
+            reqwest::StatusCode::NOT_FOUND,
+            reqwest::StatusCode::REQUEST_TIMEOUT,
+        ] {
+            assert_eq!(
+                classify_http_status(status, false),
+                Some(CircuitFailureKind::EndpointAuthOrMissing)
+            );
+        }
+        assert_eq!(
+            classify_http_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR, false),
+            Some(CircuitFailureKind::ServerError)
+        );
+        assert_eq!(
+            classify_http_status(reqwest::StatusCode::SERVICE_UNAVAILABLE, false),
+            Some(CircuitFailureKind::ServerError)
+        );
+    }
+
+    #[test]
+    fn fail_open_selects_shortest_open_route_only_when_all_eligible_are_open() {
+        let (cb, t0) = (CircuitBreaker::new(), Instant::now());
+        let rl = crate::ratelimit::RateLimitTracker::new();
+        let r0 = ("p0,m".to_string(), "t0".to_string());
+        let r1 = ("p1,m".to_string(), "t1".to_string());
+        let r2 = ("p2,m".to_string(), "t2".to_string());
+        let routes = [&r0, &r1, &r2];
+        let mut rejected = HashSet::new();
+
+        cb.record_failure_at("p0,m", CircuitFailureKind::EndpointAuthOrMissing, t0);
+        cb.record_failure_at(
+            "p1,m",
+            CircuitFailureKind::EndpointAuthOrMissing,
+            t0 + sec(5),
+        );
+        // p2,m is still closed -> do not fail open.
+        assert_eq!(
+            cb.fail_open_candidate_at(&routes, &rejected, &rl, |_| true, t0 + sec(6)),
+            None
+        );
+
+        // Reject p2,m -> all eligible routes (p0,m and p1,m) are Open; p0,m has 9s vs 14s.
+        rejected.insert("p2,m".to_string());
+        assert_eq!(
+            cb.fail_open_candidate_at(&routes, &rejected, &rl, |_| true, t0 + sec(6)),
+            Some("p0,m")
+        );
+
+        // Rate-limit p0,m -> only p1,m remains eligible and is Open -> pick p1,m.
+        rl.record_429("p0,m", Some(sec(30)));
+        assert_eq!(
+            cb.fail_open_candidate_at(&routes, &rejected, &rl, |_| true, t0 + sec(6)),
+            Some("p1,m")
+        );
+
+        // Once p1,m's cooldown expires (t0 + 20s), it is ready to probe -> None.
+        assert_eq!(
+            cb.fail_open_candidate_at(&routes, &rejected, &rl, |_| true, t0 + sec(20)),
+            None
+        );
     }
 }

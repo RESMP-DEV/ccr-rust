@@ -45,6 +45,7 @@ fn build_test_state(config: Config) -> AppState {
         active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         max_streams: 0,
         ratelimit_tracker: Arc::new(ccr_rust::ratelimit::RateLimitTracker::new()),
+        circuit_breaker: Arc::new(ccr_rust::circuit_breaker::CircuitBreaker::new()),
         admission_tracker: Arc::new(ccr_rust::admission::AdmissionTracker::new()),
         retry_budget: Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
         sticky_sessions: Arc::new(ccr_rust::stickiness::StickySessionTracker::new(
@@ -349,6 +350,60 @@ async fn responses_stream_holds_guards_mid_stream_with_single_stream_count() {
 
     wait_for_guards_to_settle(&state, req_baseline, stream_baseline).await;
     assert!(upstream_closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn responses_stream_early_client_drop_cancels_upstream_and_guards() {
+    if skip_if_localhost_bind_unavailable(
+        "responses_stream_early_client_drop_cancels_upstream_and_guards",
+    ) {
+        return;
+    }
+    let _lock = STREAM_GUARD_TEST_LOCK.lock().await;
+    let req_baseline = get_active_requests();
+    let stream_baseline = get_active_streams();
+
+    let tail_gate = Arc::new(Notify::new());
+    let upstream_closed = Arc::new(AtomicBool::new(false));
+    let mock_url = start_gated_openai_sse_server(tail_gate.clone(), upstream_closed.clone()).await;
+    let state = build_test_state(load_test_config(&mock_url, "openai"));
+    let router_url = start_router_server(state.clone()).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{router_url}/v1/responses"))
+        .json(&json!({
+            "model": "mock,test-model",
+            "input": "hello",
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let mut body_stream = resp.bytes_stream();
+    let first_chunk = timeout(Duration::from_secs(2), body_stream.next())
+        .await
+        .expect("first SSE chunk")
+        .expect("stream item")
+        .expect("bytes");
+    assert!(!first_chunk.is_empty());
+
+    wait_for_mid_stream_guards(&state, req_baseline, stream_baseline).await;
+    assert_eq!(get_active_streams(), stream_baseline + 1.0);
+    assert_eq!(state.active_streams.load(Ordering::Relaxed), 1);
+    assert_eq!(state.retry_budget.active_requests(), 1);
+
+    drop(body_stream);
+    wait_for_guards_to_settle(&state, req_baseline, stream_baseline).await;
+    timeout(Duration::from_secs(2), async {
+        while !upstream_closed.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("upstream producer should abort on /v1/responses client drop");
 }
 
 #[tokio::test]

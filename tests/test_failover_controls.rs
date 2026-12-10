@@ -78,6 +78,7 @@ fn build_app_with_retry_budget(
         active_streams: Arc::new(AtomicUsize::new(0)),
         max_streams: 0,
         ratelimit_tracker: Arc::new(ccr_rust::ratelimit::RateLimitTracker::new()),
+        circuit_breaker: Arc::new(ccr_rust::circuit_breaker::CircuitBreaker::new()),
         admission_tracker: Arc::new(ccr_rust::admission::AdmissionTracker::new()),
         retry_budget,
         sticky_sessions: Arc::new(ccr_rust::stickiness::StickySessionTracker::new(

@@ -19,6 +19,7 @@ fn build_app(config: ccr_rust::config::Config) -> Router {
         active_streams: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         max_streams: 0,
         ratelimit_tracker: std::sync::Arc::new(ccr_rust::ratelimit::RateLimitTracker::new()),
+        circuit_breaker: std::sync::Arc::new(ccr_rust::circuit_breaker::CircuitBreaker::new()),
         admission_tracker: std::sync::Arc::new(ccr_rust::admission::AdmissionTracker::new()),
         retry_budget: std::sync::Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
         sticky_sessions: std::sync::Arc::new(ccr_rust::stickiness::StickySessionTracker::new(

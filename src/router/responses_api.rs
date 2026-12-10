@@ -1211,7 +1211,15 @@ async fn convert_openai_stream_response_to_responses(response: Response) -> Resp
             .with_custom_tool_names(custom_tool_names);
         let mut received_bytes = 0_usize;
 
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                next = stream.next() => match next {
+                    Some(chunk) => chunk,
+                    None => break,
+                },
+            };
             let bytes = match chunk {
                 Ok(bytes) => bytes,
                 Err(err) => {

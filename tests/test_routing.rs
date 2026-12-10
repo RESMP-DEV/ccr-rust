@@ -563,6 +563,7 @@ fn build_app(config: ccr_rust::config::Config) -> Router {
         active_streams,
         max_streams: 0,
         ratelimit_tracker,
+        circuit_breaker: std::sync::Arc::new(ccr_rust::circuit_breaker::CircuitBreaker::new()),
         admission_tracker: std::sync::Arc::new(ccr_rust::admission::AdmissionTracker::new()),
         retry_budget: std::sync::Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
         sticky_sessions: std::sync::Arc::new(ccr_rust::stickiness::StickySessionTracker::new(
@@ -1336,13 +1337,13 @@ async fn adaptive_backoff_per_tier_configuration() {
             "default": "tier0prov,m0",
             "think": "tier1prov,m1",
             "tierRetries": {
-                "tier-0": {
+                "tier0prov": {
                     "max_retries": 2,
                     "base_backoff_ms": 50,
                     "backoff_multiplier": 2.0,
                     "max_backoff_ms": 1000
                 },
-                "tier-1": {
+                "tier1prov": {
                     "max_retries": 2,
                     "base_backoff_ms": 200,
                     "backoff_multiplier": 1.5,
@@ -1414,7 +1415,7 @@ async fn adaptive_backoff_zero_base_no_delay() {
     // Configure: 0ms base backoff = no delay between retries
     let mut tier_retries = HashMap::new();
     tier_retries.insert(
-        "tier-0".to_string(),
+        "mock".to_string(),
         TierRetryConfig {
             max_retries: 3,
             base_backoff_ms: 0,
@@ -2534,10 +2535,9 @@ async fn strict_header_parses_truthy_and_falsy_values() {
         .await;
 
     let config = two_provider_tier_config(&tier0.uri(), &tier1.uri(), true);
-    let app = app_from_config_value(config);
 
     let post_with_header = |val: &'static str| {
-        let app = app.clone();
+        let app = app_from_config_value(config.clone());
         async move {
             let body = json!({
                 "model": "tier1,m1",

@@ -155,6 +155,7 @@ async fn execute_attempt<'a>(
         stream_idle_timeout: retry_config.stream_idle_timeout(),
         attempt_timeout,
         ratelimit_tracker: state.ratelimit_tracker.clone(),
+        circuit_breaker: &state.circuit_breaker,
         thought_signatures: state.thought_signatures.clone(),
         admission_permit,
         debug_capture: state.debug_capture.clone(),
@@ -250,6 +251,7 @@ async fn execute_attempt<'a>(
                 stream_idle_timeout: hedge_retry_config.stream_idle_timeout(),
                 attempt_timeout,
                 ratelimit_tracker: state.ratelimit_tracker.clone(),
+                circuit_breaker: &state.circuit_breaker,
                 thought_signatures: state.thought_signatures.clone(),
                 admission_permit: hedge_admission_permit,
                 debug_capture: state.debug_capture.clone(),
@@ -732,6 +734,12 @@ async fn handle_messages_scoped(
             .into_iter()
             .chain(admission_deferred.iter().copied())
             .collect();
+        let fail_open_route = state.circuit_breaker.fail_open_candidate(
+            &pass_order,
+            &rejected_tiers,
+            &state.ratelimit_tracker,
+            config,
+        );
 
         // Try each tier with retries.
         for (pass_index, (tier, tier_name)) in pass_order.iter().enumerate() {
@@ -783,6 +791,24 @@ async fn handle_messages_scoped(
                 tracing::debug!(tier = %tier_name, "Skipping rate-limited tier");
                 continue;
             }
+            let mut probe_guard = if fail_open_route == Some(tier.as_str()) {
+                None
+            } else {
+                match state.circuit_breaker.try_acquire(tier.as_str()) {
+                    crate::circuit_breaker::CircuitDecision::Allow => None,
+                    crate::circuit_breaker::CircuitDecision::AllowProbe(probe) => Some(probe),
+                    crate::circuit_breaker::CircuitDecision::Skip { retry_after } => {
+                        tracing::debug!(
+                            tier = %tier_name,
+                            retry_after_secs = retry_after.as_secs(),
+                            "Skipping circuit-open tier"
+                        );
+                        saw_non_rate_limit_failure = true;
+                        saw_retryable_failure = true;
+                        continue;
+                    }
+                }
+            };
             // Pre-request token audit: estimate input tokens before dispatching
             let local_estimate = record_pre_request_tokens(
                 tier_name,
@@ -797,7 +823,11 @@ async fn handle_messages_scoped(
                 pass_order
                     .get(pass_index + 1)
                     .map(|(next_tier, next_tier_name)| (next_tier.clone(), next_tier_name.clone()))
-                    .filter(|(next_tier, _)| !rejected_tiers.contains(next_tier))
+                    .filter(|(next_tier, _)| {
+                        !rejected_tiers.contains(next_tier)
+                            && state.circuit_breaker.state_snapshot(next_tier)
+                                != crate::circuit_breaker::CircuitStateKind::Open
+                    })
             } else {
                 None
             };
@@ -938,6 +968,11 @@ async fn handle_messages_scoped(
                             break;
                         }
 
+                        if let Some(probe) = probe_guard.take() {
+                            if probe.route() == tier {
+                                probe.record_success();
+                            }
+                        }
                         let attempt_duration =
                             timer.finish_success_with_limit(effective_timeout_secs);
                         #[cfg(feature = "gp")]
@@ -1094,6 +1129,9 @@ async fn handle_messages_scoped(
                         sync_ewma_gauge(&state.ewma_tracker);
                         warn!("Failed {} attempt {}: {}", tier_name, attempt + 1, e);
                         record_failure(tier_name, "request_failed");
+                        if probe_guard.is_some() {
+                            break;
+                        }
 
                         if attempt < max_retries {
                             // Get current EWMA for this tier for dynamic backoff scaling
@@ -1975,71 +2013,5 @@ mod tests {
     }
 }
 
-/// End-to-end image transport: a `/v1/responses` request containing an
-/// `input_image` must reach Anthropic-protocol providers as a native
-/// Anthropic `image` block, both on the first turn (no tool messages) and
-/// after the tool-loop normalization round-trip.
 #[cfg(test)]
-mod image_transport_tests {
-    use super::openai_compat::internal_request_to_anthropic_request;
-    use super::responses_api::responses_request_to_openai_chat_request;
-    use super::translate_request::translate_request_anthropic_to_openai;
-    use crate::frontend::codex::CodexFrontend;
-    use crate::frontend::Frontend;
-    use crate::transform::openai_to_anthropic::OpenAiToAnthropicTransformer;
-    use crate::transformer::Transformer;
-
-    #[test]
-    fn responses_image_requests_deliver_anthropic_image_blocks() {
-        let responses_body = serde_json::json!({
-            "model": "glm-5.3",
-            "stream": false,
-            "input": [
-                {"type": "message", "role": "user", "content": [
-                    {"type": "input_text", "text": "what is in this image?"},
-                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
-                ]}
-            ]
-        });
-
-        // Full /v1/responses pipeline: Responses -> chat -> frontend -> anthropic.
-        let chat = responses_request_to_openai_chat_request(&responses_body)
-            .expect("responses conversion");
-        let internal = CodexFrontend::new()
-            .parse_request(chat)
-            .expect("frontend parse");
-        let anthropic = internal_request_to_anthropic_request(internal);
-        let content = &anthropic.messages[0].content;
-        let blocks = content.as_array().expect("array content");
-        assert_eq!(blocks[0]["type"], "text");
-        assert_eq!(
-            blocks[1]["type"], "image",
-            "first-turn image must be Anthropic-shaped, got: {content}"
-        );
-        assert_eq!(blocks[1]["source"]["type"], "base64");
-        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
-        assert_eq!(blocks[1]["source"]["data"], "AAAA");
-
-        // Tool-loop normalization round-trip (the needs_normalization path).
-        let roundtrip_openai = translate_request_anthropic_to_openai(&anthropic, "glm-5.3");
-        let roundtrip_value = serde_json::to_value(&roundtrip_openai).unwrap();
-        let transformed = OpenAiToAnthropicTransformer
-            .transform_request(roundtrip_value)
-            .expect("transform");
-        let message = &transformed["messages"][0];
-        let roundtrip_blocks = message["content"]
-            .as_array()
-            .expect("round-trip array content");
-        let image_blocks: Vec<_> = roundtrip_blocks
-            .iter()
-            .filter(|b| b["type"] == "image")
-            .collect();
-        assert_eq!(
-            image_blocks.len(),
-            1,
-            "image must survive the tool round-trip, got: {message}"
-        );
-        assert_eq!(image_blocks[0]["source"]["media_type"], "image/png");
-        assert_eq!(image_blocks[0]["source"]["data"], "AAAA");
-    }
-}
+mod image_transport_tests;

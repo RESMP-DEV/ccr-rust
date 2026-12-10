@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 pub use super::thought_signatures::ThoughtSignatureCache;
 use crate::admission::AdmissionTracker;
+use crate::circuit_breaker::CircuitBreaker;
 use crate::config::Config;
 use crate::debug_capture::DebugCapture;
 #[cfg(feature = "gp")]
@@ -81,6 +82,7 @@ pub struct AppState {
     pub active_streams: Arc<AtomicUsize>,
     pub max_streams: usize,
     pub ratelimit_tracker: Arc<RateLimitTracker>,
+    pub circuit_breaker: Arc<CircuitBreaker>,
     pub admission_tracker: Arc<AdmissionTracker>,
     pub retry_budget: Arc<RetryBudget>,
     pub sticky_sessions: Arc<StickySessionTracker>,
