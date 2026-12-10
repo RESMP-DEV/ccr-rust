@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 import urllib.error
+from datetime import datetime, timezone
 from email.message import Message
 from pathlib import Path
 from unittest import mock
@@ -155,6 +157,27 @@ class ParkFixTests(unittest.TestCase):
         self.assertEqual(audit["event"], "park_runaway_queue")
         self.assertEqual(audit["changed"], 1)
 
+    def test_park_uses_online_backup_on_open_wal_database(self):
+        writer = sqlite3.connect(self.db)
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute(
+            "INSERT INTO jobs VALUES ('o/r', 9, 'p', 'pending', 1, 555, NULL, NULL)"
+        )
+        writer.commit()
+        try:
+            result = ccr_anomaly.park_runaway_queue("o/r", 7, "p", yes=True)
+        finally:
+            writer.close()
+        backup_conn = sqlite3.connect(result["backup"])
+        try:
+            check = backup_conn.execute("PRAGMA integrity_check").fetchone()
+            self.assertEqual(check, ("ok",))
+            backup_rows = dict(backup_conn.execute("SELECT pr, status FROM jobs"))
+        finally:
+            backup_conn.close()
+        # Backup captured the WAL-resident row 9 and pre-mutation row 7 state.
+        self.assertEqual(backup_rows, {7: "running", 8: "pending", 9: "pending"})
+
 
 class CapacityTests(unittest.TestCase):
     """A dead seat must be reported, not counted as a healthy one."""
@@ -287,6 +310,118 @@ class CapacityTests(unittest.TestCase):
             probe = ccr_anomaly.probe_endpoint("http://127.0.0.1:8082/v1")
         self.assertTrue(probe["reachable"])
         self.assertFalse(probe["refused"])
+
+    def test_single_rate_limit_is_quiet_and_streak_detail_excludes_old_hits(self):
+        single = {
+            "zai": {
+                "attempts": 10,
+                "successes": 2,
+                "rate_limits": 1,
+                "failures": 0,
+                "last_success": "2026-12-09T10:00:00Z",
+                "outcomes_after_last_success": 1,
+                "all_rate_limited": True,
+            }
+        }
+        self.assertEqual(ccr_anomaly.evaluate_capacity([], single), [])
+
+        streak = {
+            "zai": {
+                "attempts": 50,
+                "successes": 40,
+                "rate_limits": 25,
+                "failures": 0,
+                "last_success": "2026-12-09T10:00:00Z",
+                "outcomes_after_last_success": 4,
+                "all_rate_limited": True,
+            }
+        }
+        findings = ccr_anomaly.evaluate_capacity([], streak)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("4 consecutive rate limits", findings[0]["detail"])
+        self.assertNotIn("25", findings[0]["detail"])
+
+
+class LaneRateAndTriageTests(unittest.TestCase):
+    def test_malformed_token_audit_payload_degrades_gracefully(self):
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        class FakeResponse:
+            def __init__(self, payload: object) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def __enter__(self) -> FakeResponse:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._raw
+
+        payloads = {
+            3456: {"unexpected": "envelope"},
+            3457: "not-a-list",
+            3458: [
+                "not-a-dict",
+                {"tier": "zai", "timestamp": now_iso},
+                {"tier": "zai", "timestamp": 123},
+            ],
+            3461: [{"tier": "zai", "timestamp": now_iso}],
+        }
+
+        def fake_urlopen(url: str, timeout: float = 6) -> FakeResponse:
+            for port, body in payloads.items():
+                if f":{port}/" in url:
+                    return FakeResponse(body)
+            raise AssertionError(f"unexpected url: {url}")
+
+        with mock.patch.object(
+            ccr_anomaly.urllib.request, "urlopen", side_effect=fake_urlopen
+        ):
+            rates = ccr_anomaly.collect_lane_rates()
+        self.assertEqual(rates, {"ocr": 1, "auth": 1})
+
+    def test_launch_triage_uses_documented_entrypoint_and_audits_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            brief = root / "brief.txt"
+            brief.write_text("inspect logs", encoding="utf-8")
+            with (
+                mock.patch.object(ccr_anomaly, "STATE", root / "state"),
+                mock.patch.object(ccr_anomaly, "AUDIT", root / "state/audit.jsonl"),
+                mock.patch.object(
+                    ccr_anomaly.subprocess,
+                    "run",
+                    side_effect=FileNotFoundError("codex-ccr-worker not found"),
+                ) as run_mock,
+            ):
+                result = ccr_anomaly.launch_triage(brief, root, "deep", yes=True)
+            self.assertIsNone(result["exit_code"])
+            self.assertIn("FileNotFoundError", result["error"])
+            self.assertEqual(run_mock.call_args.args[0][0], "codex-ccr-worker")
+            self.assertGreaterEqual(run_mock.call_args.kwargs["timeout"], 3600)
+            audit_line = json.loads(
+                (root / "state/audit.jsonl").read_text().splitlines()[-1]
+            )
+            self.assertEqual(audit_line["event"], "launch_triage")
+            self.assertIsNone(audit_line["exit_code"])
+            self.assertIn("FileNotFoundError", audit_line["error"])
+
+            with (
+                mock.patch.object(ccr_anomaly, "STATE", root / "state"),
+                mock.patch.object(ccr_anomaly, "AUDIT", root / "state/audit.jsonl"),
+                mock.patch.object(
+                    ccr_anomaly.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired("codex-ccr-worker", 930),
+                ),
+            ):
+                timeout_result = ccr_anomaly.launch_triage(
+                    brief, root, "quick", yes=True
+                )
+            self.assertIsNone(timeout_result["exit_code"])
+            self.assertIn("TimeoutExpired", timeout_result["error"])
 
 
 if __name__ == "__main__":

@@ -13,17 +13,16 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CATALOG = Path.home() / ".codex" / "ccr-live-model-catalog.json"
-# The metadata donor for every generated entry. It is the model CCR serves as
-# its canonical Z.AI coding-plan primary, and 2026-11-23 moved it from
-# glm-5.3 to glm-5.4. The donor must exist in the live catalog with its own
-# real capability fields: the builder never clones another model's context
-# window, modalities, or effort labels onto a slug that has no entry of its
-# own, because a cloned profile would assert capability fields nobody
-# measured. A live catalog without a glm-5.4 entry therefore fails the sync
-# with a structured error instead of writing a fabricated glm-5.4 profile.
-# A route whose upstream model was measured on its own is the exception:
-# SLUG_CAPABILITY_OVERRIDES carries that measured profile, so the clone
-# describes the model the route actually serves.
+# The metadata donor for every generated CCR entry. It is the model CCR serves
+# as its canonical Z.AI coding-plan primary, and 2026-11-23 moved it from
+# glm-5.3 to glm-5.4. The donor itself must exist in the live catalog with its
+# own real capability fields: the builder never synthesizes a missing glm-5.4
+# profile by cloning an older model such as glm-5.3, so a live catalog without
+# glm-5.4 fails the sync with a structured error. Other CCR route slugs clone
+# the glm-5.4 donor's Codex harness profile because CCR translates Responses
+# calls across tiers, except where SLUG_CAPABILITY_OVERRIDES supplies a
+# route-specific measured override (such as Strata's 1M native window and
+# tool surface).
 SOURCE_SLUG = "glm-5.4"
 GLM_REASONING_EFFORTS = ("low", "high", "max")
 
@@ -42,6 +41,10 @@ def served_targets(policy: dict[str, Any] | None = None) -> dict[str, dict[str, 
         policy = ccr_fallback_policy.load_policy()
     routes = set(policy.get("routes", []))
     for consumer in policy.get("consumers", {}).values():
+        primary = consumer.get("primary")
+        if primary:
+            routes.add(primary)
+        routes.update(consumer.get("additional_routes", []))
         routes.update(consumer.get("direct_routes", []))
     targets: dict[str, dict[str, str]] = {}
     for route in sorted(routes):
@@ -230,7 +233,8 @@ def catalog_sync(
         if result["errors"]:
             raise ValueError("; ".join(result["errors"]))
 
-        for slug, metadata in served_targets(policy).items():
+        targets = served_targets(policy)
+        for slug, metadata in targets.items():
             target = {"slug": slug, **metadata}
             matches = [entry for entry in models if entry.get("slug") == slug]
             derived = derive_entry(source, target)
@@ -241,7 +245,7 @@ def catalog_sync(
             models = [entry for entry in models if entry.get("slug") != slug]
             models.append(derived)
 
-        target_slugs = set(served_targets(policy))
+        target_slugs = set(targets)
         # Keep the donor even if a future policy drops its bare alias.
         target_slugs.add(SOURCE_SLUG)
         pruned = [entry for entry in models if entry.get("slug") in target_slugs]

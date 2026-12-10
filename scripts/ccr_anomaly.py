@@ -13,7 +13,6 @@ import argparse
 import errno
 import json
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -66,6 +65,8 @@ PENDING_RETRY_FLOOR = 3
 # an operator can tell a blocked tier from a broken one.
 CAPACITY_PROBE_TIMEOUT_SECONDS = 3.0
 CAPACITY_LOG_TAIL_BYTES = 4_000_000
+CAPACITY_RATE_LIMIT_STREAK_FLOOR = 3
+TRIAGE_TIMEOUT_SECONDS = {"quick": 930, "review": 1830, "deep": 3630}
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 LANE_STDERR_LOGS = {
     "main": HOME / ".claude-code-router/logs/service.stderr.log",
@@ -221,10 +222,15 @@ def collect_lane_rates() -> dict[str, int]:
                 entries = json.loads(response.read())
         except (urllib.error.URLError, OSError, ValueError):
             continue
+        if not isinstance(entries, list):
+            continue
         count = sum(
             1
             for e in entries
-            if e.get("tier") == "zai" and (e.get("timestamp") or "") >= cutoff
+            if isinstance(e, dict)
+            and e.get("tier") == "zai"
+            and isinstance(e.get("timestamp"), str)
+            and e["timestamp"] >= cutoff
         )
         rates[name] = count
     return rates
@@ -667,10 +673,19 @@ def evaluate_capacity(seats: list[dict], outcomes: dict[str, dict]) -> list[dict
     for provider, data in outcomes.items():
         if not data.get("all_rate_limited"):
             continue
-        detail = (
-            f"{provider} took {data['rate_limits']} rate limits with no success"
-            " in the scanned log window"
-        )
+        streak = data.get("outcomes_after_last_success", data.get("rate_limits", 0))
+        if streak < CAPACITY_RATE_LIMIT_STREAK_FLOOR:
+            continue
+        if data.get("last_success"):
+            detail = (
+                f"{provider} took {streak} consecutive rate limits with no"
+                f" success since {data['last_success']}"
+            )
+        else:
+            detail = (
+                f"{provider} took {streak} rate limits with no success"
+                " in the scanned log window"
+            )
         condition = conditions.get(provider)
         if condition:
             detail = f"{detail}. Restore condition: {condition}"
@@ -740,7 +755,22 @@ def park_runaway_queue(repo: str, pr: int, profile: str, yes: bool) -> dict:
     backups = STATE / "backups"
     backups.mkdir(parents=True, exist_ok=True)
     backup = backups / f"queue-{now_utc()}.sqlite3"
-    shutil.copy2(QUEUE_DB, backup)
+    src_conn = sqlite3.connect(f"file:{QUEUE_DB}?mode=ro", uri=True, timeout=30)
+    dst_conn = sqlite3.connect(backup)
+    try:
+        src_conn.execute("PRAGMA busy_timeout=30000")
+        src_conn.backup(dst_conn)
+        check = dst_conn.execute("PRAGMA integrity_check").fetchone()
+        if not check or check[0] != "ok":
+            raise RuntimeError(f"Queue backup integrity check failed: {check}")
+    except BaseException:
+        dst_conn.close()
+        backup.unlink(missing_ok=True)
+        raise
+    else:
+        dst_conn.close()
+    finally:
+        src_conn.close()
     conn = sqlite3.connect(QUEUE_DB, timeout=30)
     try:
         conn.execute("PRAGMA busy_timeout=30000")
@@ -796,7 +826,7 @@ def launch_triage(brief_file: Path, cwd: Path, profile: str, yes: bool) -> dict:
     STATE.mkdir(parents=True, exist_ok=True)
     output = STATE / f"triage-{now_utc()}.txt"
     command = [
-        "ccr-worker",
+        "codex-ccr-worker",
         "--cwd",
         str(cwd),
         "--read-only",
@@ -806,9 +836,27 @@ def launch_triage(brief_file: Path, cwd: Path, profile: str, yes: bool) -> dict:
         str(output),
         brief,
     ]
-    result = subprocess.run(
-        command, capture_output=True, text=True, timeout=120, check=False
-    )
+    timeout = TRIAGE_TIMEOUT_SECONDS.get(profile, 930)
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        audit(
+            "launch_triage",
+            cwd=str(cwd),
+            profile=profile,
+            output=str(output),
+            exit_code=None,
+            error=error,
+        )
+        return {
+            "exit_code": None,
+            "output": str(output),
+            "stderr": "",
+            "error": error,
+        }
     audit(
         "launch_triage",
         cwd=str(cwd),
@@ -878,12 +926,11 @@ cumulative counters. Use the structured endpoints and recorded baselines here.""
             print(json.dumps(restart_listener(args.service, args.yes)))
             return 0
     if args.verb == "launch":
-        print(
-            json.dumps(
-                launch_triage(args.brief_file, args.cwd, args.timeout_profile, args.yes)
-            )
+        result = launch_triage(
+            args.brief_file, args.cwd, args.timeout_profile, args.yes
         )
-        return 0
+        print(json.dumps(result))
+        return 0 if result.get("exit_code") == 0 else 1
     return 2
 
 

@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1459,7 +1460,9 @@ class PolicyTests(unittest.TestCase):
         with (
             unittest.mock.patch.dict(os.environ, {"LAST_KEY": "inherited"}),
             unittest.mock.patch.object(policy, "installed_binary", lambda: fake),
-            unittest.mock.patch.object(policy, "should_recovery_snapshot", lambda _: False),
+            unittest.mock.patch.object(
+                policy, "should_recovery_snapshot", lambda _: False
+            ),
             unittest.mock.patch(
                 "os.execve", side_effect=lambda *args: execve.append(args)
             ),
@@ -1486,6 +1489,79 @@ class PolicyTests(unittest.TestCase):
             policy.serve(self.root / "worker.json", ["start"], root=self.root)
         self.assertEqual(execve, [])
         self.assertEqual((self.root / "worker.json").read_bytes(), before)
+
+    def test_serve_reinodes_symlink_target_preserving_symlink(self) -> None:
+        store = self.root / "store"
+        bin_dir = self.root / "bin"
+        store.mkdir()
+        bin_dir.mkdir()
+        marker = self.root / "bad-inode"
+        target = store / "fake-ccr-rust"
+        target.write_text(
+            f'#!/bin/sh\n[ "$(stat -L -f %i "$0")" = "$(cat {marker})" ] && exit 137\nexit 0\n',
+            encoding="utf-8",
+        )
+        target.chmod(0o755)
+        bad_inode = target.stat().st_ino
+        marker.write_text(str(bad_inode), encoding="utf-8")
+        link = bin_dir / "fake-ccr-rust"
+        link.symlink_to(target)
+        execve = []
+        with (
+            unittest.mock.patch.dict(os.environ, {"LAST_KEY": "inherited"}),
+            unittest.mock.patch.object(policy, "installed_binary", lambda: link),
+            unittest.mock.patch.object(
+                policy, "should_recovery_snapshot", lambda _: False
+            ),
+            unittest.mock.patch(
+                "os.execve", side_effect=lambda *args: execve.append(args)
+            ),
+        ):
+            policy.serve(self.root / "worker.json", ["start"], root=self.root)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), target.resolve())
+        self.assertNotEqual(target.stat().st_ino, bad_inode)
+        self.assertEqual(len(execve), 1)
+        self.assertEqual(list(store.glob(".fake-ccr-rust.reinode.*")), [])
+
+    def test_serve_does_not_reinode_on_timeout_or_non_sigkill(self) -> None:
+        fake = self.root / "fake-ccr-rust"
+        fake.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+        fake.chmod(0o755)
+        before_ino = fake.stat().st_ino
+        with self.assertRaises(RuntimeError):
+            policy.ensure_binary_executes(fake)
+        self.assertEqual(fake.stat().st_ino, before_ino)
+        with (
+            unittest.mock.patch(
+                "subprocess.run", side_effect=subprocess.TimeoutExpired("fake", 30)
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            policy.ensure_binary_executes(fake)
+        self.assertEqual(fake.stat().st_ino, before_ino)
+
+    def test_ensure_binary_executes_refuses_concurrent_modification(self) -> None:
+        fake = (self.root / "fake-ccr-rust").resolve()
+        fake.write_text("#!/bin/sh\nexit 137\n", encoding="utf-8")
+        fake.chmod(0o755)
+        real_copyfileobj = shutil.copyfileobj
+
+        def concurrent_copy(src: Any, dst: Any) -> None:
+            real_copyfileobj(src, dst)
+            # Simulate concurrent cargo install rewriting the binary mid-copy.
+            fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake.chmod(0o755)
+
+        with (
+            unittest.mock.patch.object(
+                shutil, "copyfileobj", side_effect=concurrent_copy
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            policy.ensure_binary_executes(fake)
+        self.assertIn("exit 0", fake.read_text(encoding="utf-8"))
+        self.assertEqual(list(self.root.glob(".fake-ccr-rust.reinode.*")), [])
 
 
 if __name__ == "__main__":

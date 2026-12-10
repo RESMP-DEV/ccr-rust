@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -1374,7 +1375,8 @@ def installed_binary() -> Path | None:
     return Path(found) if found else None
 
 
-def _binary_executes(binary: Path) -> bool:
+def _probe_binary(binary: Path) -> tuple[bool, bool]:
+    """Return (executed_ok, killed_by_sigkill)."""
     try:
         result = subprocess.run(
             [str(binary), "--help"],
@@ -1385,8 +1387,24 @@ def _binary_executes(binary: Path) -> bool:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0
+        return False, False
+    return result.returncode == 0, result.returncode in (
+        -signal.SIGKILL,
+        128 + signal.SIGKILL,
+    )
+
+
+def _binary_executes(binary: Path) -> bool:
+    ok, _ = _probe_binary(binary)
+    return ok
+
+
+def _fsync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def ensure_binary_executes(binary: Path) -> None:
@@ -1399,20 +1417,53 @@ def ensure_binary_executes(binary: Path) -> None:
     over 13 hours without serving. Copying to a sibling path and renaming it
     over the original gives identical bytes a fresh inode, which clears it.
     """
-    if _binary_executes(binary):
+    ok, killed = _probe_binary(binary)
+    if ok:
         return
-    sibling = binary.with_name(f".{binary.name}.reinode.{os.getpid()}")
+    if not killed:
+        raise RuntimeError(
+            f"{binary} failed its exec probe without SIGKILL; skipping re-inode"
+        )
+    target = binary.resolve()
+    if not target.is_file():
+        raise RuntimeError(f"{binary} resolved to non-file target {target}")
+    before = target.stat()
+    fd, sibling_name = tempfile.mkstemp(
+        prefix=f".{target.name}.reinode.", dir=target.parent
+    )
+    sibling = Path(sibling_name)
     try:
-        shutil.copy2(binary, sibling)
-        os.replace(sibling, binary)
+        with os.fdopen(fd, "wb") as dst, target.open("rb") as src:
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.chmod(sibling, before.st_mode & 0o7777)
+        os.utime(sibling, ns=(before.st_atime_ns, before.st_mtime_ns))
+        current = target.stat()
+        if (current.st_ino, current.st_size, current.st_mtime_ns) != (
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+        ):
+            raise RuntimeError(
+                f"{target} changed while re-inoding; refusing to overwrite concurrent install"
+            )
+        os.replace(sibling, target)
+        _fsync_directory(target.parent)
     finally:
         sibling.unlink(missing_ok=True)
+    after = target.stat()
+    if after.st_ino == before.st_ino:
+        raise RuntimeError(f"Re-inoding {target} did not assign a new inode")
     if not _binary_executes(binary):
         raise RuntimeError(
             f"{binary} does not execute even after re-inoding it; reinstall with"
             " cargo install --path . --force"
         )
-    print(f"ccr-rust launcher: re-inoded {binary} after a failed exec probe", file=sys.stderr)
+    print(
+        f"ccr-rust launcher: re-inoded {target} after a failed exec probe",
+        file=sys.stderr,
+    )
 
 
 def serve(config_path: Path, arguments: list[str], root: Path = ROOT) -> None:

@@ -248,6 +248,41 @@ class CodexCatalogTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("every catalog model entry", result["errors"][0])
 
+    def test_sync_includes_consumer_primaries_and_additional_only_routes(self) -> None:
+        self.policy["consumers"]["config.json"] = {
+            "primary": "zai,glm-5.4-primary-only",
+            "additional_routes": ["minimax,MiniMax-M4-Additional-Only"],
+            "direct_routes": ["holo4,holo4-35b-a3b"],
+        }
+        result = catalog.catalog_sync(
+            self.path,
+            apply=True,
+            snapshot_root=self.root / "snapshots",
+            take_snapshot=False,
+            policy=self.policy,
+        )
+        self.assertTrue(result["ok"])
+        document = json.loads(self.path.read_text())
+        slugs = {entry["slug"] for entry in document["models"]}
+        self.assertIn("zai,glm-5.4-primary-only", slugs)
+        self.assertIn("glm-5.4-primary-only", slugs)
+        self.assertIn("minimax,MiniMax-M4-Additional-Only", slugs)
+        self.assertIn("MiniMax-M4-Additional-Only", slugs)
+
+    def test_sync_computes_served_targets_once_per_run(self) -> None:
+        with mock.patch(
+            "ccr_codex_catalog.served_targets", wraps=catalog.served_targets
+        ) as wrapped:
+            result = catalog.catalog_sync(
+                self.path,
+                apply=True,
+                snapshot_root=self.root / "snapshots",
+                take_snapshot=False,
+                policy=self.policy,
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(wrapped.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

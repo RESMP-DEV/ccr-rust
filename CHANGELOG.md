@@ -315,42 +315,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dispatch to Tetra until live host authorization, the SSH tunnel, credential
   resolution, and endpoint health are restored together. This avoids making a
   currently unavailable guest endpoint the final route behind the new primary.
-- Added an objective per-model benchmark harness for the local CCR HTTP API.
-  `python3 scripts/ccr_model_benchmark.py --models zai,glm-5.4` sends a fixed
-  five-scenario suite (exact instruction following, strict JSON conformance, a
-  deterministic Python bug fix whose returned snippet is executed locally, a
-  multi-step arithmetic word problem, and a two-color vision question) to an
-  explicit route, repeats it, and writes one scorecard per route to
-  `build/reports/model-benchmark/<slug>.json`. Each run records pass or fail,
-  TTFT, wall time, output and input tokens, error class, and output text
-  length; each route aggregates accuracy, median TTFT, median wall time,
-  tokens per second, stability, and failure rate, with correctness kept
-  separate from speed. The vision scenario is skipped with an explicit reason
-  for routes that are not declared vision-capable, the code-fix scenario is
-  skipped under `--no-exec` instead of executing returned snippets, and
-  `--dry-run` parses the whole suite without contacting the router. The
-  harness is Python standard library only, changes no Rust, routing, or
-  configuration, and its offline tests run inside the existing Python helper
-  gate. It measures this fixed suite on this machine and network path; it does
-  not measure general model quality and does not prove which route suits a
-  real workflow.
-- Recorded tier provenance in the per-model benchmark harness so a scorecard
-  no longer credits fallback output to the requested model. The transport now
-  captures the `x-ccr-tier` and `x-ccr-rate-limited-tiers` response headers
-  that CCR already emits, every run record and every serialized scorecard run
-  carries them, and each route's scorecard gains a `summary.tier_provenance`
-  block with the requested provider, the counts of runs served by another
-  provider, the counts of runs that observed rate limited tiers, the
-  combined contaminated-run count, the served-tier histogram, and a `clean`
-  flag that is true only when no run was contaminated and every attempted run
-  reported its served tier. A run with no served tier is counted as unknown
-  provenance rather than as a fallback, and the exit code contract and the
-  scorecard schema are unchanged, because the new fields are additive. A
-  clean per-model comparison should use a single-tier listener or inspect
-  the served-tier fields: a multi-tier listener answers the requested model
-  only while that model serves the request, so accuracy measured across a
-  fallback window describes the chain that served it rather than the
-  requested model.
 - Exposed Qoder lane fields in `ccr-rust workers list` and `workers show`.
   List entries and show detail now carry `engine`, `served_route`,
   `model_identity`, `qoder_primary_requested`, `qoder_bypass_reason`, and
