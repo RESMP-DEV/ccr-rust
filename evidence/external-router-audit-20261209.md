@@ -1,6 +1,6 @@
 # External LLM Router Code Audit & `ccr-rust` Hardening Plan (2026-12-09)
 
-Comparative primary-source audit of `ccr-rust` (`71c642d`) against four open-source LLM routers cloned into `/Users/kearm/Archives/upstream/` (shallow fetch-only checkouts; `bifrost @ d31207f` is treeless-cloned only because GitHub pack transfer throttled to 5 KB/s on its blob checkout):
+Comparative primary-source audit of `ccr-rust` (`71c642d`) against four open-source LLM routers cloned into `/Users/kearm/Archives/upstream/` (shallow fetch-only checkouts; `bifrost @ d31207f` is treeless-cloned only because the local WAN connection was spotty during its blob checkout):
 
 | Repo | Language | Pinned HEAD | Audited Scope |
 | --- | --- | --- | --- |
