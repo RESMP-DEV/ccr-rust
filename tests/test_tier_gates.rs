@@ -868,3 +868,301 @@ async fn utc_window_override_e2e_enforces_peak_vs_offpeak_even_on_direct_pin() {
     assert_eq!(m4_hits_peak.load(Ordering::SeqCst), 0);
     assert_eq!(zai_hits_peak.load(Ordering::SeqCst), 1);
 }
+
+async fn send_payload(app: &Router, payload: Value) -> (StatusCode, Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({"raw_body": String::from_utf8_lossy(&bytes).to_string()}));
+    (status, value)
+}
+
+#[tokio::test]
+async fn workload_gate_e2e_promotes_fresh_prompt_and_skips_tool_continuations() {
+    if skip_if_localhost_bind_unavailable(
+        "workload_gate_e2e_promotes_fresh_prompt_and_skips_tool_continuations",
+    ) {
+        return;
+    }
+
+    let (zai_url, zai_hits) = spawn_zai_ok_upstream().await;
+    let (minimax_url, m4_hits, _) = spawn_minimax_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let config_json = json!({
+        "Providers": [
+            {
+                "name": "tier_fast",
+                "api_base_url": zai_url,
+                "api_key": "fast-key",
+                "models": ["glm-5.4"]
+            },
+            {
+                "name": "tier_flagship",
+                "api_base_url": minimax_url,
+                "api_key": "flagship-key",
+                "models": ["MiniMax-M4"]
+            }
+        ],
+        "Router": {
+            "default": "tier_fast,glm-5.4",
+            "strictTierOrder": true,
+            "tiers": [
+                "tier_fast,glm-5.4",
+                "tier_flagship,MiniMax-M4"
+            ],
+            "tierGates": {
+                "tier_flagship,MiniMax-M4": {
+                    "promoteToFront": true,
+                    "excludeToolContinuations": true
+                }
+            }
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    std::fs::write(&path, serde_json::to_vec(&config_json).unwrap()).unwrap();
+    let config = ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap();
+    let state = ccr_rust::router::AppState::from_config(config).unwrap();
+    let app = Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .with_state(state);
+
+    // Fresh user prompt promotes to tier_flagship.
+    let (status, body) = send_payload(
+        &app,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Investigate why tests failed"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "M4_SERVED");
+    assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(zai_hits.load(Ordering::SeqCst), 0);
+
+    // Pure tool_result continuation skips tier_flagship and routes directly to tier_fast.
+    let (status, body) = send_payload(
+        &app,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "Run tests"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"cmd": "ls"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}]}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "ZAI_SERVED");
+    assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(zai_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn workload_gate_e2e_enforces_exclude_images_require_thinking_and_max_messages() {
+    if skip_if_localhost_bind_unavailable(
+        "workload_gate_e2e_enforces_exclude_images_require_thinking_and_max_messages",
+    ) {
+        return;
+    }
+
+    let (zai_url, zai_hits) = spawn_zai_ok_upstream().await;
+    let (minimax_url, m4_hits, _) = spawn_minimax_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let config_json = json!({
+        "Providers": [
+            {
+                "name": "zai",
+                "api_base_url": zai_url,
+                "api_key": "zai-key",
+                "models": ["glm-5.4"]
+            },
+            {
+                "name": "minimax",
+                "api_base_url": minimax_url,
+                "api_key": "mm-key",
+                "models": ["MiniMax-M4"]
+            }
+        ],
+        "Router": {
+            "default": "zai,glm-5.4",
+            "strictTierOrder": true,
+            "tiers": [
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4"
+            ],
+            "tierGates": {
+                "minimax,MiniMax-M4": {
+                    "promoteToFront": true,
+                    "excludeImages": true,
+                    "requireThinking": true,
+                    "maxMessageCount": 3
+                }
+            }
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    std::fs::write(&path, serde_json::to_vec(&config_json).unwrap()).unwrap();
+    let config = ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap();
+    let state = ccr_rust::router::AppState::from_config(config).unwrap();
+    let app = Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .with_state(state);
+
+    // 1. Thinking enabled + no images + <= 3 messages -> hits MiniMax-M4.
+    let (status, body) = send_payload(
+        &app,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{"role": "user", "content": "Solve this"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "M4_SERVED");
+    assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(zai_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Non-thinking request -> skips MiniMax-M4 -> routes to Z.AI.
+    let (status, body) = send_payload(
+        &app,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "No thinking"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "ZAI_SERVED");
+    assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(zai_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Image-bearing request (even with thinking enabled) -> skips MiniMax-M4 -> routes to Z.AI.
+    let (status, body) = send_payload(
+        &app,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is in this screenshot?"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+                ]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "ZAI_SERVED");
+    assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(zai_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Deep conversation (4 messages > maxMessageCount 3) -> skips MiniMax-M4 -> routes to Z.AI.
+    let (status, body) = send_payload(
+        &app,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "messages": [
+                {"role": "user", "content": "turn 1"},
+                {"role": "assistant", "content": "reply 1"},
+                {"role": "user", "content": "turn 2"},
+                {"role": "assistant", "content": "reply 2"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "ZAI_SERVED");
+    assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(zai_hits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn workload_gate_e2e_enforces_min_prompt_tokens() {
+    if skip_if_localhost_bind_unavailable("workload_gate_e2e_enforces_min_prompt_tokens") {
+        return;
+    }
+
+    let (zai_url, zai_hits) = spawn_zai_ok_upstream().await;
+    let (minimax_url, m4_hits, _) = spawn_minimax_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let config_json = json!({
+        "Providers": [
+            {
+                "name": "zai",
+                "api_base_url": zai_url,
+                "api_key": "zai-key",
+                "models": ["glm-5.4"]
+            },
+            {
+                "name": "minimax",
+                "api_base_url": minimax_url,
+                "api_key": "mm-key",
+                "models": ["MiniMax-M4"]
+            }
+        ],
+        "Router": {
+            "default": "zai,glm-5.4",
+            "strictTierOrder": true,
+            "tiers": [
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4"
+            ],
+            "tierGates": {
+                "minimax,MiniMax-M4": {
+                    "promoteToFront": true,
+                    "minPromptTokens": 200
+                }
+            }
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    std::fs::write(&path, serde_json::to_vec(&config_json).unwrap()).unwrap();
+    let config = ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap();
+    let state = ccr_rust::router::AppState::from_config(config).unwrap();
+    let app = Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .with_state(state);
+
+    // 1. Short prompt (< 200 estimated tokens) skips MiniMax-M4 -> routes to Z.AI.
+    let (status, body) = send_message(&app, "claude-sonnet-4-6", "short prompt").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "ZAI_SERVED");
+    assert_eq!(zai_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(m4_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Large prompt (>= 200 estimated tokens) satisfies minPromptTokens -> promotes to MiniMax-M4.
+    let large_prompt = "token ".repeat(600);
+    let (status, body) = send_message(&app, "claude-sonnet-4-6", &large_prompt).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "M4_SERVED");
+    assert_eq!(zai_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
+}

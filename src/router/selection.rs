@@ -11,6 +11,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, EffectiveTierGate, TierGateConfig};
@@ -43,6 +44,99 @@ pub(super) fn gp_request_features(
             .iter()
             .any(|message| message.role == "tool"),
         stream: request.stream.unwrap_or(false),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RequestWorkload {
+    pub prompt_tokens: u64,
+    pub message_count: usize,
+    pub is_tool_result_continuation: bool,
+    pub has_thinking: bool,
+    pub has_images: bool,
+}
+
+fn block_has_image(block: &Value) -> bool {
+    match block.get("type").and_then(Value::as_str) {
+        Some("image" | "image_url") => true,
+        Some("tool_result") => block
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|nested| nested.iter().any(block_has_image)),
+        _ => false,
+    }
+}
+
+fn effort_is_enabled(raw: Option<&Value>) -> bool {
+    raw.and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|effort| {
+            !effort.is_empty()
+                && !effort.eq_ignore_ascii_case("none")
+                && !effort.eq_ignore_ascii_case("off")
+                && !effort.eq_ignore_ascii_case("disabled")
+        })
+}
+
+impl RequestWorkload {
+    pub(super) fn from_request(request: &AnthropicRequest, prompt_tokens: u64) -> Self {
+        let is_tool_result_continuation = match request.messages.last() {
+            Some(last) if last.role == "tool" => true,
+            Some(last) if matches!(last.role.as_str(), "user" | "human") => {
+                last.content.as_array().is_some_and(|blocks| {
+                    let mut has_tool_result = false;
+                    let all_allowed = blocks.iter().all(|block| {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("tool_result") => {
+                                has_tool_result = true;
+                                true
+                            }
+                            Some("text") => block
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| t.trim().is_empty()),
+                            _ => false,
+                        }
+                    });
+                    has_tool_result && all_allowed
+                })
+            }
+            _ => false,
+        };
+
+        let thinking_enabled = request.thinking.as_ref().is_some_and(|v| {
+            v.as_bool() == Some(true)
+                || v.get("type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|t| {
+                        t.eq_ignore_ascii_case("enabled") || t.eq_ignore_ascii_case("adaptive")
+                    })
+        });
+        let effort_enabled =
+            effort_is_enabled(request.output_config.as_ref().and_then(|v| v.get("effort")))
+                || effort_is_enabled(request.extra.get("reasoning_effort"))
+                || effort_is_enabled(request.extra.get("reasoning").and_then(|v| v.get("effort")));
+
+        let has_images = request
+            .system
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| blocks.iter().any(block_has_image))
+            || request.messages.iter().any(|message| {
+                message
+                    .content
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(block_has_image))
+            });
+
+        Self {
+            prompt_tokens,
+            message_count: request.messages.len(),
+            is_tool_result_continuation,
+            has_thinking: thinking_enabled || effort_enabled,
+            has_images,
+        }
     }
 }
 
@@ -125,14 +219,58 @@ fn fresh_snapshot(
 fn gate_allows_candidate(
     tier: &str,
     eff: &EffectiveTierGate<'_>,
-    prompt_tokens: u64,
+    workload: RequestWorkload,
     snapshot: Option<&QuotaSnapshot>,
 ) -> bool {
-    if let Some(max_tokens) = effective_max_prompt_tokens(eff, snapshot) {
-        if prompt_tokens > max_tokens {
+    if let Some(min_tokens) = eff.min_prompt_tokens {
+        if workload.prompt_tokens < min_tokens {
             info!(
                 tier = %tier,
-                prompt_tokens,
+                prompt_tokens = workload.prompt_tokens,
+                min_prompt_tokens = min_tokens,
+                "Tier gated out by minPromptTokens"
+            );
+            return false;
+        }
+    }
+    if let Some(max_msgs) = eff.max_message_count {
+        if workload.message_count > max_msgs {
+            info!(
+                tier = %tier,
+                message_count = workload.message_count,
+                max_message_count = max_msgs,
+                "Tier gated out by maxMessageCount"
+            );
+            return false;
+        }
+    }
+    if eff.exclude_tool_continuations && workload.is_tool_result_continuation {
+        info!(
+            tier = %tier,
+            "Tier gated out by excludeToolContinuations"
+        );
+        return false;
+    }
+    if eff.require_thinking && !workload.has_thinking {
+        info!(
+            tier = %tier,
+            "Tier gated out by requireThinking"
+        );
+        return false;
+    }
+    if eff.exclude_images && workload.has_images {
+        info!(
+            tier = %tier,
+            "Tier gated out by excludeImages"
+        );
+        return false;
+    }
+
+    if let Some(max_tokens) = effective_max_prompt_tokens(eff, snapshot) {
+        if workload.prompt_tokens > max_tokens {
+            info!(
+                tier = %tier,
+                prompt_tokens = workload.prompt_tokens,
                 max_prompt_tokens = max_tokens,
                 "Tier gated out by maxPromptTokens"
             );
@@ -230,11 +368,11 @@ fn gate_allows_promotion(eff: &EffectiveTierGate<'_>, snapshot: Option<&QuotaSna
 fn evaluate_tier_gate_snapshot(
     tier: &str,
     eff: &EffectiveTierGate<'_>,
-    prompt_tokens: u64,
+    workload: RequestWorkload,
     bypassed: bool,
     snapshot: Option<&QuotaSnapshot>,
 ) -> (bool, bool) {
-    let allowed = bypassed || gate_allows_candidate(tier, eff, prompt_tokens, snapshot);
+    let allowed = bypassed || gate_allows_candidate(tier, eff, workload, snapshot);
     let promote = allowed && gate_allows_promotion(eff, snapshot);
     (allowed, promote)
 }
@@ -253,7 +391,7 @@ pub(super) fn candidate_order(
     quota_tracker: &QuotaTracker,
     tiers: &[String],
     resolved_model: &ResolvedModel,
-    prompt_tokens: u64,
+    workload: RequestWorkload,
 ) -> (Vec<(String, String)>, usize) {
     candidate_order_at_utc_hour(
         config,
@@ -261,7 +399,7 @@ pub(super) fn candidate_order(
         quota_tracker,
         tiers,
         resolved_model,
-        prompt_tokens,
+        workload,
         current_utc_hour(),
     )
 }
@@ -272,7 +410,7 @@ pub(super) fn candidate_order_at_utc_hour(
     quota_tracker: &QuotaTracker,
     tiers: &[String],
     resolved_model: &ResolvedModel,
-    prompt_tokens: u64,
+    workload: RequestWorkload,
     utc_hour: u8,
 ) -> (Vec<(String, String)>, usize) {
     let strict_model = resolved_model.strict.is_some();
@@ -358,7 +496,7 @@ pub(super) fn candidate_order_at_utc_hour(
                 let snapshot = fresh_snapshot(config, quota_tracker, eff.quota_source);
                 let bypassed = (strict_model && eff.bypass_on_strict)
                     || (!strict_model && idx < pinned_prefix_len && eff.bypass_on_direct);
-                evaluate_tier_gate_snapshot(&tier, &eff, prompt_tokens, bypassed, snapshot.as_ref())
+                evaluate_tier_gate_snapshot(&tier, &eff, workload, bypassed, snapshot.as_ref())
             }
         };
         if keep {
@@ -371,7 +509,7 @@ pub(super) fn candidate_order_at_utc_hour(
 
     if surviving.is_empty() {
         warn!(
-            prompt_tokens,
+            prompt_tokens = workload.prompt_tokens,
             "All candidate tiers were gated out; failing open with original candidate order"
         );
         return (original_ordered, original_pinned_prefix_len);
@@ -468,6 +606,41 @@ mod tests {
         }
     }
 
+    fn workload_tokens(prompt_tokens: u64) -> RequestWorkload {
+        RequestWorkload {
+            prompt_tokens,
+            message_count: 1,
+            ..Default::default()
+        }
+    }
+
+    fn make_request(
+        messages: Vec<crate::router::types::Message>,
+        thinking: Option<Value>,
+        output_config: Option<Value>,
+    ) -> AnthropicRequest {
+        AnthropicRequest {
+            model: "claude-sonnet-4-6".to_string(),
+            messages,
+            system: None,
+            max_tokens: Some(64),
+            temperature: None,
+            stream: None,
+            tools: None,
+            thinking,
+            output_config,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    fn msg(role: &str, content: Value) -> crate::router::types::Message {
+        crate::router::types::Message {
+            role: role.to_string(),
+            content,
+            tool_call_id: None,
+        }
+    }
+
     #[test]
     fn context_gate_keeps_short_prompt_and_skips_long_prompt() {
         let config = load_test_config(base_router(json!({
@@ -479,8 +652,14 @@ mod tests {
         let ewma = EwmaTracker::new();
         let quota = QuotaTracker::new();
 
-        let (short_order, short_pin) =
-            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 10_000);
+        let (short_order, short_pin) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(10_000),
+        );
         assert_eq!(short_pin, 0);
         assert_eq!(
             short_order
@@ -494,8 +673,14 @@ mod tests {
             ]
         );
 
-        let (long_order, _) =
-            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 10_001);
+        let (long_order, _) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(10_001),
+        );
         assert_eq!(
             long_order
                 .iter()
@@ -520,13 +705,26 @@ mod tests {
 
         // Healthy headroom on both interval and weekly -> kept.
         quota.update("minimax_plan", QuotaSnapshot::new(Some(50.0), Some(20.0)));
-        let (ok_order, _) = candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 100);
+        let (ok_order, _) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+        );
         assert_eq!(ok_order.len(), 3);
 
         // Interval below floor -> gated out.
         quota.update("minimax_plan", QuotaSnapshot::new(Some(49.9), Some(80.0)));
-        let (low_interval, _) =
-            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 100);
+        let (low_interval, _) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+        );
         assert_eq!(
             low_interval
                 .iter()
@@ -537,8 +735,14 @@ mod tests {
 
         // Weekly below floor -> gated out.
         quota.update("minimax_plan", QuotaSnapshot::new(Some(90.0), Some(19.9)));
-        let (low_weekly, _) =
-            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 100);
+        let (low_weekly, _) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+        );
         assert_eq!(
             low_weekly
                 .iter()
@@ -561,8 +765,14 @@ mod tests {
         let quota = QuotaTracker::new();
 
         // Missing snapshot -> fail open.
-        let (missing_order, _) =
-            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 100);
+        let (missing_order, _) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+        );
         assert_eq!(missing_order.len(), 3);
 
         // Stale snapshot -> fail open even if remaining pct was below floor.
@@ -576,8 +786,14 @@ mod tests {
                 captured_at: Instant::now() - Duration::from_secs(120),
             },
         );
-        let (stale_order, _) =
-            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 100);
+        let (stale_order, _) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+        );
         assert_eq!(stale_order.len(), 3);
     }
 
@@ -602,8 +818,14 @@ mod tests {
             requested_model: "minimax,MiniMax-M4".to_string(),
             strict: None,
         };
-        let (direct_order, direct_pin) =
-            candidate_order(&config, &ewma, &quota, &tiers, &direct_model, 50_000);
+        let (direct_order, direct_pin) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &direct_model,
+            workload_tokens(50_000),
+        );
         assert_eq!(direct_pin, 1);
         assert_eq!(direct_order[0].0, "minimax,MiniMax-M4");
 
@@ -615,8 +837,14 @@ mod tests {
                 tier_name: "minimax".to_string(),
             }),
         };
-        let (strict_order, strict_pin) =
-            candidate_order(&config, &ewma, &quota, &tiers, &strict_model, 50_000);
+        let (strict_order, strict_pin) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &strict_model,
+            workload_tokens(50_000),
+        );
         assert_eq!(strict_pin, 1);
         assert_eq!(
             strict_order
@@ -634,8 +862,14 @@ mod tests {
                 "bypassOnDirect": false
             }
         })));
-        let (filtered_direct, filtered_pin) =
-            candidate_order(&no_direct_bypass, &ewma, &quota, &tiers, &direct_model, 100);
+        let (filtered_direct, filtered_pin) = candidate_order(
+            &no_direct_bypass,
+            &ewma,
+            &quota,
+            &tiers,
+            &direct_model,
+            workload_tokens(100),
+        );
         assert_eq!(filtered_pin, 0);
         assert_eq!(
             filtered_direct
@@ -662,8 +896,14 @@ mod tests {
         quota.update("minimax_plan", QuotaSnapshot::new(Some(80.0), Some(80.0)));
 
         // Unpinned and surviving -> promoted to front, preserving relative order of rest.
-        let (promoted_order, promoted_pin) =
-            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 500);
+        let (promoted_order, promoted_pin) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(500),
+        );
         assert_eq!(promoted_pin, 0);
         assert_eq!(
             promoted_order
@@ -683,8 +923,14 @@ mod tests {
             requested_model: "zai,glm-5.4".to_string(),
             strict: None,
         };
-        let (pinned_order, pinned_len) =
-            candidate_order(&config, &ewma, &quota, &tiers, &direct_zai, 500);
+        let (pinned_order, pinned_len) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &direct_zai,
+            workload_tokens(500),
+        );
         assert_eq!(pinned_len, 1);
         assert_eq!(pinned_order[0].0, "zai,glm-5.4");
 
@@ -694,8 +940,14 @@ mod tests {
             requested_model: "zai,glm-5.4".to_string(),
             strict: None,
         };
-        let (aliased_order, aliased_pin) =
-            candidate_order(&config, &ewma, &quota, &tiers, &alias_default, 500);
+        let (aliased_order, aliased_pin) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &alias_default,
+            workload_tokens(500),
+        );
         assert_eq!(aliased_pin, 1);
         assert_eq!(aliased_order[0].0, "minimax,MiniMax-M4");
     }
@@ -728,16 +980,28 @@ mod tests {
         let quota = QuotaTracker::new();
 
         // A prompt that fits the advertised window keeps the Strata tier.
-        let (fits, _) =
-            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 1_044_480);
+        let (fits, _) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(1_044_480),
+        );
         assert_eq!(
             fits.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
             vec!["strata-b550,qwen4-35b-a3b-strata", "zai,glm-5.4"]
         );
 
         // One token over the ceiling drops the tier before dispatch.
-        let (oversized, _) =
-            candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 1_044_481);
+        let (oversized, _) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(1_044_481),
+        );
         assert_eq!(
             oversized
                 .iter()
@@ -753,8 +1017,14 @@ mod tests {
             requested_model: "strata-b550,qwen4-35b-a3b-strata".to_string(),
             strict: None,
         };
-        let (pinned_order, pinned_len) =
-            candidate_order(&config, &ewma, &quota, &tiers, &pinned, 1_044_481);
+        let (pinned_order, pinned_len) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &pinned,
+            workload_tokens(1_044_481),
+        );
         assert_eq!(pinned_len, 0);
         assert_eq!(
             pinned_order
@@ -782,7 +1052,14 @@ mod tests {
         let ewma = EwmaTracker::new();
         let quota = QuotaTracker::new();
 
-        let (order, _) = candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 50_000);
+        let (order, _) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(50_000),
+        );
         assert_eq!(
             order.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
             vec!["minimax,MiniMax-M4"]
@@ -797,8 +1074,14 @@ mod tests {
                 tier_name: "minimax".to_string(),
             }),
         };
-        let (strict_order, strict_pin) =
-            candidate_order(&config, &ewma, &quota, &tiers, &strict_model, 50_000);
+        let (strict_order, strict_pin) = candidate_order(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &strict_model,
+            workload_tokens(50_000),
+        );
         assert_eq!(strict_pin, 1);
         assert_eq!(
             strict_order
@@ -834,8 +1117,15 @@ mod tests {
                 captured_at: Instant::now(),
             },
         );
-        let (far_order, _) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        let (far_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
         assert_eq!(
             far_order
                 .iter()
@@ -855,8 +1145,15 @@ mod tests {
                 captured_at: Instant::now(),
             },
         );
-        let (near_order, _) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        let (near_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
         assert_eq!(
             near_order
                 .iter()
@@ -880,8 +1177,15 @@ mod tests {
                 captured_at: Instant::now(),
             },
         );
-        let (below_reset_order, _) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        let (below_reset_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
         assert_eq!(
             below_reset_order
                 .iter()
@@ -907,8 +1211,15 @@ mod tests {
         let quota = QuotaTracker::new();
 
         // Missing snapshot -> fails closed for promotion (Z.AI stays first), fails open for fallback.
-        let (missing_order, _) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        let (missing_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
         assert_eq!(
             missing_order
                 .iter()
@@ -923,8 +1234,15 @@ mod tests {
 
         // 65% interval + 50% weekly -> M4 promotes ahead of Z.AI.
         quota.update("minimax_plan", QuotaSnapshot::new(Some(65.0), Some(50.0)));
-        let (high_order, _) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        let (high_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
         assert_eq!(
             high_order
                 .iter()
@@ -939,8 +1257,15 @@ mod tests {
 
         // 35% interval + 50% weekly -> does NOT promote ahead of Z.AI, stays eligible as fallback.
         quota.update("minimax_plan", QuotaSnapshot::new(Some(35.0), Some(50.0)));
-        let (mid_order, _) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        let (mid_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
         assert_eq!(
             mid_order
                 .iter()
@@ -955,8 +1280,15 @@ mod tests {
 
         // 65% interval + 20% weekly -> weekly below promoteMinWeeklyRemainingPct, stays behind Z.AI.
         quota.update("minimax_plan", QuotaSnapshot::new(Some(65.0), Some(20.0)));
-        let (low_weekly_promote, _) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        let (low_weekly_promote, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
         assert_eq!(
             low_weekly_promote
                 .iter()
@@ -971,8 +1303,15 @@ mod tests {
 
         // 10% interval -> gated out completely.
         quota.update("minimax_plan", QuotaSnapshot::new(Some(10.0), Some(50.0)));
-        let (low_order, _) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        let (low_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
         assert_eq!(
             low_order
                 .iter()
@@ -1004,7 +1343,7 @@ mod tests {
             &quota,
             &tiers,
             &unpinned_model(),
-            140_000,
+            workload_tokens(140_000),
             12,
         );
         assert_eq!(
@@ -1020,7 +1359,7 @@ mod tests {
             &quota,
             &tiers,
             &unpinned_model(),
-            140_000,
+            workload_tokens(140_000),
             12,
         );
         assert_eq!(
@@ -1036,7 +1375,7 @@ mod tests {
             &quota,
             &tiers,
             &unpinned_model(),
-            140_000,
+            workload_tokens(140_000),
             12,
         );
         assert_eq!(
@@ -1052,7 +1391,7 @@ mod tests {
             &quota,
             &tiers,
             &unpinned_model(),
-            140_000,
+            workload_tokens(140_000),
             12,
         );
         assert_eq!(
@@ -1084,7 +1423,7 @@ mod tests {
             &quota,
             &tiers,
             &unpinned_model(),
-            140_000,
+            workload_tokens(140_000),
             12,
         );
         assert_eq!(
@@ -1106,7 +1445,7 @@ mod tests {
             &quota,
             &tiers,
             &unpinned_model(),
-            140_000,
+            workload_tokens(140_000),
             12,
         );
         assert_eq!(
@@ -1115,6 +1454,505 @@ mod tests {
                 .map(|(t, _)| t.as_str())
                 .collect::<Vec<_>>(),
             vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+    }
+
+    #[test]
+    fn utc_window_overrides_wrap_midnight_and_enforce_bypass_on_direct() {
+        let config = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "quotaSource": "minimax_plan",
+                "minIntervalRemainingPct": 35.0,
+                "bypassOnDirect": false,
+                "windowOverrides": [
+                    {
+                        "startHourUtc": 15,
+                        "endHourUtc": 1,
+                        "minIntervalRemainingPct": 10.0
+                    }
+                ]
+            }
+        })));
+        let tiers = config.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(25.0), Some(80.0)));
+
+        let direct_m4 = ResolvedModel {
+            client_model: "minimax,MiniMax-M4".to_string(),
+            requested_model: "minimax,MiniMax-M4".to_string(),
+            strict: None,
+        };
+
+        // Peak UTC hours [1..15) -> base minInterval 35%, bypassOnDirect=false -> 25% gated out!
+        for peak_hour in [1_u8, 8, 14] {
+            let (order, pin) = candidate_order_at_utc_hour(
+                &config,
+                &ewma,
+                &quota,
+                &tiers,
+                &direct_m4,
+                workload_tokens(100),
+                peak_hour,
+            );
+            assert_eq!(pin, 0, "peak hour {peak_hour} must drop direct pin");
+            assert_eq!(
+                order.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+                vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+            );
+        }
+
+        // Off-peak UTC hours [15..24) and [0..1) -> override minInterval 10% -> 25% allowed!
+        for offpeak_hour in [15_u8, 20, 23, 0] {
+            let (order, pin) = candidate_order_at_utc_hour(
+                &config,
+                &ewma,
+                &quota,
+                &tiers,
+                &direct_m4,
+                workload_tokens(100),
+                offpeak_hour,
+            );
+            assert_eq!(pin, 1, "off-peak hour {offpeak_hour} must keep direct pin");
+            assert_eq!(order[0].0, "minimax,MiniMax-M4");
+        }
+    }
+
+    #[test]
+    fn request_workload_extraction_classifies_continuations_thinking_and_images() {
+        // Fresh human user text
+        let fresh = make_request(vec![msg("user", json!("Summarize this file"))], None, None);
+        assert_eq!(
+            RequestWorkload::from_request(&fresh, 420),
+            RequestWorkload {
+                prompt_tokens: 420,
+                message_count: 1,
+                is_tool_result_continuation: false,
+                has_thinking: false,
+                has_images: false,
+            }
+        );
+
+        // Pure tool_result continuation (Anthropic blocks, whitespace-only text allowed)
+        let pure_tool_result = make_request(
+            vec![
+                msg("user", json!("run ls")),
+                msg(
+                    "assistant",
+                    json!([{"type": "tool_use", "id": "1", "name": "ls", "input": {}}]),
+                ),
+                msg(
+                    "user",
+                    json!([
+                        {"type": "tool_result", "tool_use_id": "1", "content": "ok"},
+                        {"type": "text", "text": "   \n "}
+                    ]),
+                ),
+            ],
+            None,
+            None,
+        );
+        let wl = RequestWorkload::from_request(&pure_tool_result, 800);
+        assert!(wl.is_tool_result_continuation);
+        assert_eq!(wl.message_count, 3);
+
+        // Role == "tool" continuation
+        let role_tool = make_request(vec![msg("tool", json!("output"))], None, None);
+        assert!(RequestWorkload::from_request(&role_tool, 100).is_tool_result_continuation);
+
+        // Mixed tool_result + non-whitespace user text -> NOT pure continuation
+        let mixed = make_request(
+            vec![msg(
+                "user",
+                json!([
+                    {"type": "tool_result", "tool_use_id": "1", "content": "ok"},
+                    {"type": "text", "text": "Now explain why it failed"}
+                ]),
+            )],
+            None,
+            None,
+        );
+        assert!(!RequestWorkload::from_request(&mixed, 100).is_tool_result_continuation);
+
+        // Thinking enabled vs disabled & output_config.effort
+        let thinking_on = make_request(
+            vec![msg("user", json!("hi"))],
+            Some(json!({"type": "enabled", "budget_tokens": 1024})),
+            None,
+        );
+        assert!(RequestWorkload::from_request(&thinking_on, 10).has_thinking);
+
+        for disabled_thinking in [json!({"type": "disabled"}), json!(false), Value::Null] {
+            let req = make_request(
+                vec![msg("user", json!("hi"))],
+                Some(disabled_thinking),
+                None,
+            );
+            assert!(!RequestWorkload::from_request(&req, 10).has_thinking);
+        }
+
+        let effort_high = make_request(
+            vec![msg("user", json!("hi"))],
+            Some(json!({"type": "disabled"})),
+            Some(json!({"effort": "high"})),
+        );
+        assert!(RequestWorkload::from_request(&effort_high, 10).has_thinking);
+
+        for off_effort in ["", "   ", "none", "off", "disabled", "NONE"] {
+            let req = make_request(
+                vec![msg("user", json!("hi"))],
+                None,
+                Some(json!({"effort": off_effort})),
+            );
+            assert!(!RequestWorkload::from_request(&req, 10).has_thinking);
+        }
+
+        // Top-level image / image_url and nested tool_result image
+        let top_image = make_request(
+            vec![
+                msg(
+                    "user",
+                    json!([{"type": "image", "source": {"type": "base64"}}]),
+                ),
+                msg("assistant", json!("seen")),
+                msg("user", json!("follow-up")),
+            ],
+            None,
+            None,
+        );
+        assert!(RequestWorkload::from_request(&top_image, 100).has_images);
+
+        let top_image_url = make_request(
+            vec![msg(
+                "user",
+                json!([{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]),
+            )],
+            None,
+            None,
+        );
+        assert!(RequestWorkload::from_request(&top_image_url, 100).has_images);
+
+        let nested_tool_image = make_request(
+            vec![msg(
+                "user",
+                json!([{
+                    "type": "tool_result",
+                    "tool_use_id": "1",
+                    "content": [{"type": "image", "source": {"type": "base64"}}]
+                }]),
+            )],
+            None,
+            None,
+        );
+        let nested_wl = RequestWorkload::from_request(&nested_tool_image, 100);
+        assert!(nested_wl.has_images);
+        assert!(nested_wl.is_tool_result_continuation);
+
+        // "human" role tool_result continuation is accepted.
+        let human_tool_result = make_request(
+            vec![msg(
+                "human",
+                json!([{"type": "tool_result", "tool_use_id": "1", "content": "ok"}]),
+            )],
+            None,
+            None,
+        );
+        assert!(RequestWorkload::from_request(&human_tool_result, 100).is_tool_result_continuation);
+
+        // [tool_result, image] and [tool_result, document] carry new user content -> NOT pure continuation.
+        for extra_block in [
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}),
+            json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AA=="}}),
+        ] {
+            let req = make_request(
+                vec![msg(
+                    "user",
+                    json!([
+                        {"type": "tool_result", "tool_use_id": "1", "content": "ok"},
+                        extra_block
+                    ]),
+                )],
+                None,
+                None,
+            );
+            assert!(!RequestWorkload::from_request(&req, 100).is_tool_result_continuation);
+        }
+
+        // Strict thinking allowlist + extra.reasoning_effort / extra.reasoning.effort
+        for non_thinking in [json!({}), json!({"type": "DISABLED"}), json!("disabled")] {
+            let req = make_request(vec![msg("user", json!("hi"))], Some(non_thinking), None);
+            assert!(!RequestWorkload::from_request(&req, 10).has_thinking);
+        }
+        for active_thinking in [json!(true), json!({"type": "ADAPTIVE"})] {
+            let req = make_request(vec![msg("user", json!("hi"))], Some(active_thinking), None);
+            assert!(RequestWorkload::from_request(&req, 10).has_thinking);
+        }
+
+        let mut extra_effort_req = make_request(vec![msg("user", json!("hi"))], None, None);
+        extra_effort_req
+            .extra
+            .insert("reasoning_effort".to_string(), json!("high"));
+        assert!(RequestWorkload::from_request(&extra_effort_req, 10).has_thinking);
+
+        let mut extra_nested_effort_req = make_request(vec![msg("user", json!("hi"))], None, None);
+        extra_nested_effort_req
+            .extra
+            .insert("reasoning".to_string(), json!({"effort": "medium"}));
+        assert!(RequestWorkload::from_request(&extra_nested_effort_req, 10).has_thinking);
+
+        let mut extra_off_req = make_request(vec![msg("user", json!("hi"))], None, None);
+        extra_off_req
+            .extra
+            .insert("reasoning".to_string(), json!({"effort": "none"}));
+        assert!(!RequestWorkload::from_request(&extra_off_req, 10).has_thinking);
+
+        // Image block inside request.system array
+        let mut system_image_req = make_request(vec![msg("user", json!("hi"))], None, None);
+        system_image_req.system = Some(json!([
+            {"type": "text", "text": "system context"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+        ]));
+        assert!(RequestWorkload::from_request(&system_image_req, 10).has_images);
+    }
+
+    #[test]
+    fn workload_gates_filter_by_tokens_messages_continuations_thinking_and_images() {
+        let config = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "minPromptTokens": 200,
+                "maxMessageCount": 4,
+                "excludeToolContinuations": true,
+                "requireThinking": true,
+                "excludeImages": true
+            }
+        })));
+        let tiers = config.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+
+        let eligible = RequestWorkload {
+            prompt_tokens: 200,
+            message_count: 4,
+            is_tool_result_continuation: false,
+            has_thinking: true,
+            has_images: false,
+        };
+        let (ok, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            eligible,
+            12,
+        );
+        assert_eq!(
+            ok.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+            vec![
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+
+        let blocked_cases = [
+            RequestWorkload {
+                prompt_tokens: 199,
+                ..eligible
+            },
+            RequestWorkload {
+                message_count: 5,
+                ..eligible
+            },
+            RequestWorkload {
+                is_tool_result_continuation: true,
+                ..eligible
+            },
+            RequestWorkload {
+                has_thinking: false,
+                ..eligible
+            },
+            RequestWorkload {
+                has_images: true,
+                ..eligible
+            },
+        ];
+        for blocked in blocked_cases {
+            let (order, _) = candidate_order_at_utc_hour(
+                &config,
+                &ewma,
+                &quota,
+                &tiers,
+                &unpinned_model(),
+                blocked,
+                12,
+            );
+            assert_eq!(
+                order.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+                vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"],
+                "expected MiniMax-M4 to be gated out for {blocked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workload_gates_respect_bypass_on_direct_and_strict() {
+        let tiers = vec![
+            "zai,glm-5.4".to_string(),
+            "minimax,MiniMax-M4".to_string(),
+            "minimax,MiniMax-M3.1-Flash".to_string(),
+        ];
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+        let direct_m4 = ResolvedModel {
+            client_model: "minimax,MiniMax-M4".to_string(),
+            requested_model: "minimax,MiniMax-M4".to_string(),
+            strict: None,
+        };
+        let strict_m4 = ResolvedModel {
+            client_model: "strict:minimax,MiniMax-M4".to_string(),
+            requested_model: "minimax,MiniMax-M4".to_string(),
+            strict: Some(StrictRoute {
+                route: "minimax,MiniMax-M4".to_string(),
+                tier_name: "minimax".to_string(),
+            }),
+        };
+        let continuation = RequestWorkload {
+            prompt_tokens: 100,
+            message_count: 3,
+            is_tool_result_continuation: true,
+            has_thinking: false,
+            has_images: false,
+        };
+
+        // bypassOnDirect: true (and bypassOnStrict: true) bypasses excludeToolContinuations.
+        let cfg_bypass = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "excludeToolContinuations": true,
+                "bypassOnDirect": true,
+                "bypassOnStrict": true
+            }
+        })));
+        let (direct_ok, direct_pin) = candidate_order_at_utc_hour(
+            &cfg_bypass,
+            &ewma,
+            &quota,
+            &tiers,
+            &direct_m4,
+            continuation,
+            12,
+        );
+        assert_eq!(direct_pin, 1);
+        assert_eq!(direct_ok[0].0, "minimax,MiniMax-M4");
+
+        let (strict_ok, strict_pin) = candidate_order_at_utc_hour(
+            &cfg_bypass,
+            &ewma,
+            &quota,
+            &tiers,
+            &strict_m4,
+            continuation,
+            12,
+        );
+        assert_eq!(strict_pin, 1);
+        assert_eq!(
+            strict_ok
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["minimax,MiniMax-M4"]
+        );
+
+        // bypassOnDirect: false enforces excludeToolContinuations on direct pin.
+        let cfg_enforce = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "excludeToolContinuations": true,
+                "bypassOnDirect": false
+            }
+        })));
+        let (direct_filtered, filtered_pin) = candidate_order_at_utc_hour(
+            &cfg_enforce,
+            &ewma,
+            &quota,
+            &tiers,
+            &direct_m4,
+            continuation,
+            12,
+        );
+        assert_eq!(filtered_pin, 0);
+        assert_eq!(
+            direct_filtered
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+    }
+
+    #[test]
+    fn workload_gates_switch_with_active_vs_inactive_utc_window_override() {
+        let cfg = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "minPromptTokens": 1_000,
+                "excludeToolContinuations": true,
+                "promoteToFront": true,
+                "windowOverrides": [{
+                    "startHourUtc": 15,
+                    "endHourUtc": 1,
+                    "minPromptTokens": 100,
+                    "excludeToolContinuations": false
+                }]
+            }
+        })));
+        let tiers = cfg.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+        let continuation_small = RequestWorkload {
+            prompt_tokens: 200,
+            message_count: 3,
+            is_tool_result_continuation: true,
+            has_thinking: false,
+            has_images: false,
+        };
+
+        // Peak hour (window inactive): minPromptTokens=1000 & excludeToolContinuations=true -> gated out.
+        let (peak_order, _) = candidate_order_at_utc_hour(
+            &cfg,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            continuation_small,
+            10,
+        );
+        assert_eq!(
+            peak_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+
+        // Off-peak hour (window active): minPromptTokens=100 & excludeToolContinuations=false -> admitted & promoted.
+        let (offpeak_order, _) = candidate_order_at_utc_hour(
+            &cfg,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            continuation_small,
+            20,
+        );
+        assert_eq!(
+            offpeak_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "minimax,MiniMax-M4",
+                "zai,glm-5.4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
         );
     }
 
@@ -1154,7 +1992,7 @@ mod tests {
             &quota,
             &tiers,
             &unpinned_model(),
-            100,
+            workload_tokens(100),
             12,
         );
         assert_eq!(
@@ -1186,7 +2024,7 @@ mod tests {
             &quota,
             &tiers,
             &unpinned_model(),
-            100,
+            workload_tokens(100),
             12,
         );
         assert_eq!(
@@ -1229,7 +2067,7 @@ mod tests {
             &quota,
             &tiers,
             &unpinned_model(),
-            100,
+            workload_tokens(100),
             12,
         );
         assert_eq!(
@@ -1239,61 +2077,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
         );
-    }
-
-    #[test]
-    fn utc_window_overrides_wrap_midnight_and_enforce_bypass_on_direct() {
-        let config = load_test_config(base_router(json!({
-            "minimax,MiniMax-M4": {
-                "quotaSource": "minimax_plan",
-                "minIntervalRemainingPct": 35.0,
-                "bypassOnDirect": false,
-                "windowOverrides": [
-                    {
-                        "startHourUtc": 15,
-                        "endHourUtc": 1,
-                        "minIntervalRemainingPct": 10.0
-                    }
-                ]
-            }
-        })));
-        let tiers = config.backend_tiers();
-        let ewma = EwmaTracker::new();
-        let quota = QuotaTracker::new();
-        quota.update("minimax_plan", QuotaSnapshot::new(Some(25.0), Some(80.0)));
-
-        let direct_m4 = ResolvedModel {
-            client_model: "minimax,MiniMax-M4".to_string(),
-            requested_model: "minimax,MiniMax-M4".to_string(),
-            strict: None,
-        };
-
-        // Peak UTC hours [1..15) -> base minInterval 35%, bypassOnDirect=false -> 25% gated out!
-        for peak_hour in [1_u8, 8, 14] {
-            let (order, pin) = candidate_order_at_utc_hour(
-                &config, &ewma, &quota, &tiers, &direct_m4, 100, peak_hour,
-            );
-            assert_eq!(pin, 0, "peak hour {peak_hour} must drop direct pin");
-            assert_eq!(
-                order.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
-                vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
-            );
-        }
-
-        // Off-peak UTC hours [15..24) and [0..1) -> override minInterval 10% -> 25% allowed!
-        for offpeak_hour in [15_u8, 20, 23, 0] {
-            let (order, pin) = candidate_order_at_utc_hour(
-                &config,
-                &ewma,
-                &quota,
-                &tiers,
-                &direct_m4,
-                100,
-                offpeak_hour,
-            );
-            assert_eq!(pin, 1, "off-peak hour {offpeak_hour} must keep direct pin");
-            assert_eq!(order[0].0, "minimax,MiniMax-M4");
-        }
     }
 
     #[test]
@@ -1326,8 +2109,15 @@ mod tests {
         };
 
         // Peak hour (10 UTC): bypassOnDirect=false -> 5% < 35% -> direct pin gated out.
-        let (peak_order, peak_pin) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &direct_m4, 100, 10);
+        let (peak_order, peak_pin) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &direct_m4,
+            workload_tokens(100),
+            10,
+        );
         assert_eq!(peak_pin, 0);
         assert_eq!(
             peak_order
@@ -1338,8 +2128,15 @@ mod tests {
         );
 
         // Off-peak hour (20 UTC): override bypassOnDirect=true -> direct pin bypasses 35% floor.
-        let (offpeak_order, offpeak_pin) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &direct_m4, 100, 20);
+        let (offpeak_order, offpeak_pin) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &direct_m4,
+            workload_tokens(100),
+            20,
+        );
         assert_eq!(offpeak_pin, 1);
         assert_eq!(offpeak_order[0].0, "minimax,MiniMax-M4");
     }
@@ -1367,7 +2164,7 @@ mod tests {
         assert!(gate_allows_candidate(
             "minimax,MiniMax-M4",
             &eff,
-            100,
+            workload_tokens(100),
             Some(&fallback_snap)
         ));
         assert!(!gate_allows_promotion(&eff, Some(&fallback_snap)));
@@ -1375,7 +2172,7 @@ mod tests {
             evaluate_tier_gate_snapshot(
                 "minimax,MiniMax-M4",
                 &eff,
-                100,
+                workload_tokens(100),
                 false,
                 Some(&fallback_snap)
             ),
@@ -1389,14 +2186,14 @@ mod tests {
         assert!(!gate_allows_candidate(
             "minimax,MiniMax-M4",
             &eff,
-            100,
+            workload_tokens(100),
             Some(&weekly_blocked_snap)
         ));
         assert_eq!(
             evaluate_tier_gate_snapshot(
                 "minimax,MiniMax-M4",
                 &eff,
-                100,
+                workload_tokens(100),
                 false,
                 Some(&weekly_blocked_snap)
             ),
@@ -1409,7 +2206,7 @@ mod tests {
             evaluate_tier_gate_snapshot(
                 "minimax,MiniMax-M4",
                 &eff,
-                100,
+                workload_tokens(100),
                 false,
                 Some(&promote_snap)
             ),
@@ -1422,8 +2219,15 @@ mod tests {
         let quota = QuotaTracker::new();
 
         quota.update("minimax_plan", fallback_snap);
-        let (fallback_order, _) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        let (fallback_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
         assert_eq!(
             fallback_order
                 .iter()
@@ -1437,8 +2241,15 @@ mod tests {
         );
 
         quota.update("minimax_plan", weekly_blocked_snap);
-        let (rejected_order, _) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        let (rejected_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
         assert_eq!(
             rejected_order
                 .iter()
@@ -1448,8 +2259,15 @@ mod tests {
         );
 
         quota.update("minimax_plan", promote_snap);
-        let (promoted_order, _) =
-            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        let (promoted_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
         assert_eq!(
             promoted_order
                 .iter()

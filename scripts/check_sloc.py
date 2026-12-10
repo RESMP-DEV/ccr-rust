@@ -144,7 +144,21 @@ SOURCE_ROOT = ROOT / "src"
 # (pct, remains_ms) quota folding in parse_minimax_remains_percent (quota.rs)
 # and single-snapshot fallback/promotion evaluation per tier
 # (router/selection.rs). Measured total 59515; zero hotspot ceilings changed.
-TOTAL_CEILING = 59_515
+# Re-pinned 2026-12-10 for Phase 3.5B deterministic workload-cost gates:
+# RequestWorkload extraction (router/selection.rs), minPromptTokens /
+# maxMessageCount / excludeToolContinuations / requireThinking / excludeImages
+# fields and UTC window override resolution (config/types.rs), cross-field
+# validation (config/validate.rs, config/tier_gate_tests.rs), and pre-quota
+# deterministic workload evaluation (router/selection.rs, router/mod.rs).
+# Re-pinned 2026-12-10 for PR #104 Kilo review + adversarial-audit fixes
+# reconciled with main (7fe062f): strict tool_result continuation & human role +
+# thinking/effort allowlist + system image scanning (router/selection.rs),
+# nested reasoning.effort forwarding (router/reasoning_controls.rs), effective
+# ceiling minPromptTokens validation (config/validate.rs), single-snapshot
+# evaluation with RequestWorkload (router/selection.rs), and expanded
+# unit/config/E2E test coverage. Measured total 60532; zero hotspot ceilings
+# changed.
+TOTAL_CEILING = 60_532
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

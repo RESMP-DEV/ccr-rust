@@ -16,7 +16,16 @@ pub(super) fn from_extra_params(extra: Option<&Value>) -> (Option<Value>, Option
         .get("output_config")
         .filter(|value| !value.is_null())
         .cloned();
-    if let Some(effort) = extra.get("reasoning_effort").and_then(Value::as_str) {
+    let effort = extra
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            extra
+                .get("reasoning")
+                .and_then(|v| v.get("effort"))
+                .and_then(Value::as_str)
+        });
+    if let Some(effort) = effort {
         let output = output_config.get_or_insert_with(|| Value::Object(Map::new()));
         // Preserve malformed native values for Anthropic provider validation.
         // A non-null native effort wins; null behaves like an absent member.
@@ -43,6 +52,11 @@ mod tests {
             let (thinking, output) = from_extra_params(Some(&json!({"reasoning_effort": effort})));
             assert_eq!(thinking, None);
             assert_eq!(output, Some(json!({"effort": effort})));
+
+            let (thinking_nested, output_nested) =
+                from_extra_params(Some(&json!({"reasoning": {"effort": effort}})));
+            assert_eq!(thinking_nested, None);
+            assert_eq!(output_nested, Some(json!({"effort": effort})));
         }
     }
 
