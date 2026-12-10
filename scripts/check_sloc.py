@@ -100,7 +100,12 @@ SOURCE_ROOT = ROOT / "src"
 # (router/mod.rs, responses_api/handler.rs), and main.rs boot-state wiring.
 # Measured total 54906; router/mod.rs stays at 1923 (ceiling 1927), no hotspot
 # ceilings changed.
-TOTAL_CEILING = 54_906
+# Re-pinned 2026-12-10 for Phase 3C reload triggers: src/reload.rs
+# (ReloadCoordinator, ReloadReport, resolve_reload_path, loopback-only CSRF
+# Origin guard, handle_admin_reload, spawn_sighup_handler), src/lib.rs export,
+# and src/main.rs SIGHUP + local-only POST /admin/reload + shutdown drain
+# wiring. Measured total 55320; zero hotspot ceilings changed.
+TOTAL_CEILING = 55_320
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

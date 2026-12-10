@@ -468,7 +468,15 @@ async fn run_server(
         .with_shutdown_timeout(shutdown_timeout)
         .with_debug_capture(debug_capture);
     let max_request_body_bytes = state.max_request_body_bytes;
-    ccr_rust::quota::spawn_quota_pollers(&state.policy().config, state.quota_tracker.clone());
+    let abs_config_path = ccr_rust::reload::resolve_reload_path(config_path);
+    let reload_coordinator = Arc::new(ccr_rust::reload::ReloadCoordinator::new(
+        abs_config_path,
+        state.clone(),
+    ));
+    let shutdown_token = tokio_util::sync::CancellationToken::new();
+    #[cfg(unix)]
+    let sighup_handle =
+        ccr_rust::reload::spawn_sighup_handler(reload_coordinator.clone(), shutdown_token.clone());
 
     let addr = SocketAddr::from((host.parse::<std::net::IpAddr>()?, port));
     if auth_port == Some(port) {
@@ -502,17 +510,26 @@ async fn run_server(
         false,
         max_request_body_bytes,
         telemetry_enabled,
+        Some(reload_coordinator.clone()),
     );
     let local_server =
         axum::serve(listener, local_app).with_graceful_shutdown(shutdown_signal(shutdown_timeout));
-    if let Some(auth_listener) = auth_listener {
-        let auth_app = build_router(state, true, max_request_body_bytes, telemetry_enabled);
+    let serve_result = if let Some(auth_listener) = auth_listener {
+        let auth_app = build_router(state, true, max_request_body_bytes, telemetry_enabled, None);
         let auth_server = axum::serve(auth_listener, auth_app)
             .with_graceful_shutdown(shutdown_signal(shutdown_timeout));
-        tokio::try_join!(local_server, auth_server)?;
+        tokio::try_join!(local_server, auth_server).map(|_| ())
     } else {
-        local_server.await?;
+        local_server.await
+    };
+
+    shutdown_token.cancel();
+    #[cfg(unix)]
+    if let Some(handle) = sighup_handle {
+        let _ = handle.await;
     }
+    reload_coordinator.shutdown().await;
+    serve_result?;
 
     Ok(())
 }
@@ -522,6 +539,7 @@ fn build_router(
     authenticated: bool,
     max_request_body_bytes: usize,
     telemetry_enabled: bool,
+    reload_coordinator: Option<Arc<ccr_rust::reload::ReloadCoordinator>>,
 ) -> Router {
     let app = Router::new()
         .route("/v1/messages", post(router::handle_messages))
@@ -553,6 +571,11 @@ fn build_router(
             state.clone(),
             router::require_client_auth,
         ))
+    } else if let Some(coordinator) = reload_coordinator {
+        app.route(
+            "/admin/reload",
+            post(ccr_rust::reload::handle_admin_reload).with_state(coordinator),
+        )
     } else {
         app
     };
@@ -992,7 +1015,7 @@ mod client_listener_tests {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    fn app(authenticated: bool) -> Router {
+    fn app(authenticated: bool) -> (Router, tempfile::TempDir) {
         let config_json = serde_json::json!({
             "CLIENT_API_KEY": "test-client-key",
             "AUTH_HOST": "127.0.0.1",
@@ -1010,21 +1033,46 @@ mod client_listener_tests {
         std::fs::write(&path, serde_json::to_vec(&config_json).unwrap()).unwrap();
         let config = Config::from_file(path.to_str().unwrap()).unwrap();
         let state = AppState::from_config(config).unwrap();
-        build_router(state, authenticated, 1024 * 1024, false)
+        let coordinator = if authenticated {
+            None
+        } else {
+            Some(Arc::new(ccr_rust::reload::ReloadCoordinator::new(
+                path,
+                state.clone(),
+            )))
+        };
+        (
+            build_router(state, authenticated, 1024 * 1024, false, coordinator),
+            directory,
+        )
     }
 
     #[tokio::test]
     async fn local_listener_remains_unauthenticated_and_auth_listener_gates_api() {
-        let local = app(false)
+        let (local_router, _local_dir) = app(false);
+        let local = local_router
             .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(local.status(), StatusCode::OK);
 
-        let authenticated = app(true)
+        let (auth_router, _auth_dir) = app(true);
+        let authenticated = auth_router
+            .clone()
             .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(authenticated.status(), StatusCode::UNAUTHORIZED);
+
+        let admin_reload = auth_router
+            .oneshot(
+                Request::post("/admin/reload")
+                    .header("authorization", "Bearer test-client-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_reload.status(), StatusCode::NOT_FOUND);
     }
 }
