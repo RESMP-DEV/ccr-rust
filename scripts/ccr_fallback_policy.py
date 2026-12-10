@@ -182,37 +182,160 @@ MACHINE_QUOTA_SOURCES: dict[str, dict[str, Any]] = {
         "requestTimeoutMs": 5000,
     },
 }
-# Measured basis: MiniMax legacy Token Plan Max is calibrated at ~$3.20/5h and
-# ~$32/wk on M4 (evidence/m4-judgment-direct-only-20261204.md), shared with
-# M3.1-Flash workers; a 100K prompt ceiling + 50% 5h / 20% weekly reserve floor
-# keeps M4 on short/fresh main turns without starving M3.1-Flash workers or
-# burning the bar on 280K loops, and promoteToFront lets friendly-alias main
-# traffic consume the idle MiniMax bar while the reserve floors hold. The
-# Dec 3-5 deeper-context CDF puts this at ~71% combined weekly utilization
-# (evidence/phase3-encoders-and-quota-audits-20261204.md). Explicit/strict M4
-# pins bypass the gate.
+# Measured basis (2026-12-10, 13,854 snapshots across 98 five-hour windows in
+# minimax.jsonl): MiniMax Token Plan Max (~$3.20/5h, ~$32/wk on M4) is shared
+# with M3.1-Flash workers and OCR reviewers. MiniMax's 50% off-peak window is
+# 23:00-09:00 UTC+8 (15:00-01:00 UTC, 07:00-17:00 PST), where daytime windows
+# averaged 7.0%-49.8% used while awake peak (16:00-02:00 PST) averaged
+# 91.2%-99.8% used. Previously, foreground M4 cut off hard at 50% while
+# background M3.1-Flash drained the window. Priority-stratified gates now
+# let foreground M4 run down to a 15% interval / 10% weekly floor (tapering
+# to 5% in the final hour before reset), promote to front above 50% peak /
+# 25% off-peak, expand prompt ceilings at full quota (160K peak, 200K
+# off-peak), and apply dynamic reasoningPolicy modulation. Explicit/strict
+# pins still bypass the gate.
 _M4_MAIN_TIER_GATE: dict[str, Any] = {
     "maxPromptTokens": 100000,
+    "maxPromptTokensAtFullQuota": 160000,
     "quotaSource": "minimax",
-    "minIntervalRemainingPct": 50.0,
-    "minWeeklyRemainingPct": 20.0,
+    "minIntervalRemainingPct": 15.0,
+    "minWeeklyRemainingPct": 10.0,
+    "promoteMinIntervalRemainingPct": 50.0,
+    "promoteMinWeeklyRemainingPct": 20.0,
+    "intervalResetTaperWindowMs": 3600000,
+    "minIntervalRemainingPctAtReset": 5.0,
     "bypassOnDirect": True,
     "bypassOnStrict": True,
     "promoteToFront": True,
+    "reasoningPolicy": {
+        "toolContinuationMaxEffort": "low",
+        "largePromptTokens": 100000,
+        "largePromptMaxEffort": "medium",
+        "quotaLowIntervalPct": 35.0,
+        "quotaLowMaxEffort": "low",
+        "retryStepDown": 1,
+        "hedgeMaxEffort": "low",
+        "bypassOnStrict": True,
+    },
+    "windowOverrides": [
+        {
+            "startHourUtc": 15,
+            "endHourUtc": 1,
+            "promoteMinIntervalRemainingPct": 25.0,
+            "maxPromptTokensAtFullQuota": 200000,
+            "reasoningPolicy": {
+                "toolContinuationMaxEffort": "medium",
+                "quotaLowIntervalPct": 25.0,
+                "quotaLowMaxEffort": "low",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "low",
+                "bypassOnStrict": True,
+            },
+        }
+    ],
 }
-# 2026-12-07: MiniMax M3.1-Flash is the pinned task-worker primary, but its
-# 5-hour window can read 0% remaining while the weekly window still has headroom
-# (observed 0% interval, 69% weekly, resetting 21:00 Pacific). The worker lane
-# therefore carries a measured interval floor: an exhausted window skips the
-# tier instead of emitting truncated tool calls, traffic falls through to the
-# next approved tier, and the tier returns automatically when the window
-# resets. Explicit and strict pins still bypass the gate.
-_M31_WORKER_TIER_GATE: dict[str, Any] = {
+# 2026-12-10: foreground main/auth fallback M3.1-Flash carries a 5% interval /
+# 5% weekly reserve floor with reasoning caps on tool continuations, >=120K
+# prompts, retries, and hedges so interactive traffic remains available after
+# M4 steps aside while explicit/strict pins bypass.
+_M31_MAIN_TIER_GATE: dict[str, Any] = {
     "quotaSource": "minimax",
-    "minIntervalRemainingPct": 10.0,
-    "minWeeklyRemainingPct": 10.0,
+    "minIntervalRemainingPct": 5.0,
+    "minWeeklyRemainingPct": 5.0,
     "bypassOnDirect": True,
     "bypassOnStrict": True,
+    "reasoningPolicy": {
+        "toolContinuationMaxEffort": "low",
+        "largePromptTokens": 120000,
+        "largePromptMaxEffort": "low",
+        "retryStepDown": 1,
+        "hedgeMaxEffort": "minimal",
+        "bypassOnStrict": True,
+    },
+}
+# 2026-12-10: background worker M3.1-Flash (glm-workers.json, :3457) previously
+# used minIntervalRemainingPct 10.0 with bypassOnDirect=True, making the gate
+# a live no-op for explicit worker pins and starving foreground M4 during
+# awake peak (91.2%-99.8% used). Setting bypassOnDirect=False enforces a 35%
+# interval / 15% weekly peak floor (tapering to 10% in the final 30 minutes
+# before reset) and drops to 10% interval / 10% weekly (5% at reset) during
+# the 15:00-01:00 UTC off-peak window, with concurrency/quota/prompt reasoning
+# modulation. Strict pins still bypass.
+_M31_WORKER_TIER_GATE: dict[str, Any] = {
+    "quotaSource": "minimax",
+    "minIntervalRemainingPct": 35.0,
+    "minWeeklyRemainingPct": 15.0,
+    "intervalResetTaperWindowMs": 1800000,
+    "minIntervalRemainingPctAtReset": 10.0,
+    "bypassOnDirect": False,
+    "bypassOnStrict": True,
+    "reasoningPolicy": {
+        "maxEffort": "medium",
+        "toolContinuationMaxEffort": "low",
+        "largePromptTokens": 80000,
+        "largePromptMaxEffort": "low",
+        "quotaLowIntervalPct": 50.0,
+        "quotaLowMaxEffort": "low",
+        "retryStepDown": 1,
+        "hedgeMaxEffort": "minimal",
+        "highConcurrencyThreshold": 4,
+        "highConcurrencyMaxEffort": "low",
+        "bypassOnStrict": True,
+    },
+    "windowOverrides": [
+        {
+            "startHourUtc": 15,
+            "endHourUtc": 1,
+            "minIntervalRemainingPct": 10.0,
+            "minWeeklyRemainingPct": 10.0,
+            "intervalResetTaperWindowMs": 1800000,
+            "minIntervalRemainingPctAtReset": 5.0,
+            "reasoningPolicy": {
+                "maxEffort": "high",
+                "toolContinuationMaxEffort": "low",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "minimal",
+                "highConcurrencyThreshold": 6,
+                "highConcurrencyMaxEffort": "low",
+                "bypassOnStrict": True,
+            },
+        }
+    ],
+}
+# 2026-12-10: OCR/review M3.1-Flash (ocr-reviewers.json, :3458) previously had
+# no MiniMax quota gate. Mirror the background 35% peak / 10% off-peak
+# interval floors (with bypassOnDirect=False) and cap peak reasoning effort
+# at medium (high off-peak) so background reviews cannot starve foreground M4.
+_M31_OCR_TIER_GATE: dict[str, Any] = {
+    "quotaSource": "minimax",
+    "minIntervalRemainingPct": 35.0,
+    "minWeeklyRemainingPct": 15.0,
+    "intervalResetTaperWindowMs": 1800000,
+    "minIntervalRemainingPctAtReset": 10.0,
+    "bypassOnDirect": False,
+    "bypassOnStrict": True,
+    "reasoningPolicy": {
+        "maxEffort": "medium",
+        "toolContinuationMaxEffort": "low",
+        "retryStepDown": 1,
+        "bypassOnStrict": True,
+    },
+    "windowOverrides": [
+        {
+            "startHourUtc": 15,
+            "endHourUtc": 1,
+            "minIntervalRemainingPct": 10.0,
+            "minWeeklyRemainingPct": 10.0,
+            "intervalResetTaperWindowMs": 1800000,
+            "minIntervalRemainingPctAtReset": 5.0,
+            "reasoningPolicy": {
+                "maxEffort": "high",
+                "toolContinuationMaxEffort": "low",
+                "retryStepDown": 1,
+                "bypassOnStrict": True,
+            },
+        }
+    ],
 }
 # The Strata Qwen4-35B server on B550 is raised to its native 1,048,576-token
 # context (model max_position_embeddings, rope_scaling null, so 1M is native
@@ -238,23 +361,32 @@ _STRATA_QWEN4_35B_GATES: dict[str, dict[str, Any]] = {
 }
 MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
     name: {
-        "minimax,MiniMax-M4": dict(_M4_MAIN_TIER_GATE),
-        **{route: dict(gate) for route, gate in _STRATA_QWEN4_35B_GATES.items()},
+        "minimax,MiniMax-M4": copy.deepcopy(_M4_MAIN_TIER_GATE),
+        "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_MAIN_TIER_GATE),
+        **{route: copy.deepcopy(gate) for route, gate in _STRATA_QWEN4_35B_GATES.items()},
     }
     for name in ("config.json", "config-auth.json")
 }
 # The Strata context gates are retained so an explicit direct pin still
 # carries its context gate even though no consumer reaches a Strata tier
 # through the automatic chains any more. The MiniMax M4 quota gate stays
-# main/auth only.
+# main/auth only, while workers and OCR carry priority-stratified M3.1-Flash
+# gates with bypassOnDirect=False.
 MACHINE_CONSUMER_TIER_GATES.update(
     {
         "glm-workers.json": {
-            **{route: dict(gate) for route, gate in _STRATA_QWEN4_35B_GATES.items()},
-            "minimax,MiniMax-M3.1-Flash": dict(_M31_WORKER_TIER_GATE),
+            **{
+                route: copy.deepcopy(gate)
+                for route, gate in _STRATA_QWEN4_35B_GATES.items()
+            },
+            "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_WORKER_TIER_GATE),
         },
         "ocr-reviewers.json": {
-            route: dict(gate) for route, gate in _STRATA_QWEN4_35B_GATES.items()
+            **{
+                route: copy.deepcopy(gate)
+                for route, gate in _STRATA_QWEN4_35B_GATES.items()
+            },
+            "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_OCR_TIER_GATE),
         },
     }
 )
@@ -619,7 +751,14 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # are byte-identical to the previous body. Recomputed with the same
     # hashing load_policy applies to the machine policy body,
     # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "3931d619190962dff79aa7111db3ec55a6a7374d37f9cd92fcdfaadd155b020f"
+    # 2026-12-10 (Phase 3.5D): deploy priority-stratified MiniMax quota gates,
+    # 15:00-01:00 UTC (23:00-09:00 UTC+8 / 07:00-17:00 PST) off-peak
+    # windowOverrides, reset-taper floors, and reasoningPolicy across all
+    # four consumers (main/auth M4 + M3.1-Flash, worker M3.1-Flash with
+    # bypassOnDirect=False, and OCR M3.1-Flash with bypassOnDirect=False).
+    # Recomputed with the same hashing load_policy applies to the machine
+    # policy body, sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "4f69632eaa6f64c00c7128fc53dc737415dd538ca157c852509c535f301b1998"
 )
 
 

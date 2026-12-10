@@ -815,7 +815,7 @@ class PolicyTests(unittest.TestCase):
                         minimax["models"], ["MiniMax-M4", "MiniMax-M3.1-Flash"]
                     )
 
-    def test_m4_gate_is_main_auth_only_and_worker_carries_its_own_gate(self) -> None:
+    def test_m4_gate_is_main_auth_only_and_workers_ocr_carry_own_gates(self) -> None:
         machine_policy = policy.default_policy()
         expected_pin = hashlib.sha256(
             json.dumps(machine_policy, sort_keys=True).encode()
@@ -829,14 +829,45 @@ class PolicyTests(unittest.TestCase):
                 "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
             },
         }
-        expected_gate = {
+        expected_m4_gate = {
             "maxPromptTokens": 100000,
+            "maxPromptTokensAtFullQuota": 160000,
             "quotaSource": "minimax",
-            "minIntervalRemainingPct": 50.0,
-            "minWeeklyRemainingPct": 20.0,
+            "minIntervalRemainingPct": 15.0,
+            "minWeeklyRemainingPct": 10.0,
+            "promoteMinIntervalRemainingPct": 50.0,
+            "promoteMinWeeklyRemainingPct": 20.0,
+            "intervalResetTaperWindowMs": 3600000,
+            "minIntervalRemainingPctAtReset": 5.0,
             "bypassOnDirect": True,
             "bypassOnStrict": True,
             "promoteToFront": True,
+            "reasoningPolicy": {
+                "toolContinuationMaxEffort": "low",
+                "largePromptTokens": 100000,
+                "largePromptMaxEffort": "medium",
+                "quotaLowIntervalPct": 35.0,
+                "quotaLowMaxEffort": "low",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "low",
+                "bypassOnStrict": True,
+            },
+            "windowOverrides": [
+                {
+                    "startHourUtc": 15,
+                    "endHourUtc": 1,
+                    "promoteMinIntervalRemainingPct": 25.0,
+                    "maxPromptTokensAtFullQuota": 200000,
+                    "reasoningPolicy": {
+                        "toolContinuationMaxEffort": "medium",
+                        "quotaLowIntervalPct": 25.0,
+                        "quotaLowMaxEffort": "low",
+                        "retryStepDown": 1,
+                        "hedgeMaxEffort": "low",
+                        "bypassOnStrict": True,
+                    },
+                }
+            ],
         }
         expected_source = {
             "kind": "minimax_remains_percent",
@@ -853,7 +884,11 @@ class PolicyTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     derived["Router"]["tierGates"]["minimax,MiniMax-M4"],
-                    expected_gate,
+                    expected_m4_gate,
+                )
+                self.assertIn(
+                    "minimax,MiniMax-M3.1-Flash",
+                    derived["Router"]["tierGates"],
                 )
                 self.assertEqual(
                     derived["Router"]["quotaSources"],
@@ -864,21 +899,95 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(consumer=consumer):
                 stale_config = copy.deepcopy(base_config)
                 stale_config["Router"]["tierGates"] = {
-                    "minimax,MiniMax-M4": copy.deepcopy(expected_gate)
+                    "minimax,MiniMax-M4": copy.deepcopy(expected_m4_gate)
                 }
                 stale_config["Router"]["quotaSources"] = {
                     "minimax": copy.deepcopy(expected_source)
                 }
                 derived = policy.derive(stale_config, machine_policy, consumer)
                 self.assertNotIn("minimax,MiniMax-M4", derived["Router"]["tierGates"])
-                if consumer == "glm-workers.json":
-                    # 2026-12-07: the worker lane carries its own MiniMax
-                    # interval gate, so it publishes exactly that source.
-                    self.assertEqual(
-                        set(derived["Router"]["quotaSources"]), {"minimax"}
-                    )
-                else:
-                    self.assertNotIn("quotaSources", derived["Router"])
+                self.assertIn(
+                    "minimax,MiniMax-M3.1-Flash",
+                    derived["Router"]["tierGates"],
+                )
+                # 2026-12-10: both workers and OCR reviewers carry their own
+                # MiniMax quota gate, so both publish the minimax source.
+                self.assertEqual(
+                    derived["Router"]["quotaSources"],
+                    {"minimax": expected_source},
+                )
+
+    def test_phase35d_priority_stratified_gates_windows_and_reasoning_policy(
+        self,
+    ) -> None:
+        machine_policy = policy.default_policy()
+        base_config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+            },
+        }
+        for consumer in ("config.json", "config-auth.json"):
+            derived = policy.derive(
+                copy.deepcopy(base_config), machine_policy, consumer
+            )
+            gates = derived["Router"]["tierGates"]
+            m4 = gates["minimax,MiniMax-M4"]
+            self.assertEqual(m4["windowOverrides"][0]["startHourUtc"], 15)
+            self.assertEqual(m4["windowOverrides"][0]["endHourUtc"], 1)
+            self.assertEqual(m4["windowOverrides"][0]["promoteMinIntervalRemainingPct"], 25.0)
+            self.assertEqual(m4["windowOverrides"][0]["maxPromptTokensAtFullQuota"], 200000)
+            self.assertEqual(
+                m4["reasoningPolicy"]["toolContinuationMaxEffort"], "low"
+            )
+            self.assertEqual(
+                m4["windowOverrides"][0]["reasoningPolicy"][
+                    "toolContinuationMaxEffort"
+                ],
+                "medium",
+            )
+            m31 = gates["minimax,MiniMax-M3.1-Flash"]
+            self.assertEqual(m31["minIntervalRemainingPct"], 5.0)
+            self.assertEqual(m31["minWeeklyRemainingPct"], 5.0)
+            self.assertTrue(m31["bypassOnDirect"])
+            self.assertEqual(m31["reasoningPolicy"]["largePromptTokens"], 120000)
+            self.assertIn("minimax", derived["Router"]["quotaSources"])
+
+        workers = policy.derive(
+            copy.deepcopy(base_config), machine_policy, "glm-workers.json"
+        )
+        w_m31 = workers["Router"]["tierGates"]["minimax,MiniMax-M3.1-Flash"]
+        self.assertFalse(w_m31["bypassOnDirect"])
+        self.assertTrue(w_m31["bypassOnStrict"])
+        self.assertEqual(w_m31["minIntervalRemainingPct"], 35.0)
+        self.assertEqual(w_m31["minWeeklyRemainingPct"], 15.0)
+        self.assertEqual(w_m31["minIntervalRemainingPctAtReset"], 10.0)
+        self.assertEqual(w_m31["reasoningPolicy"]["maxEffort"], "medium")
+        self.assertEqual(w_m31["reasoningPolicy"]["highConcurrencyThreshold"], 4)
+        w_ov = w_m31["windowOverrides"][0]
+        self.assertEqual((w_ov["startHourUtc"], w_ov["endHourUtc"]), (15, 1))
+        self.assertEqual(w_ov["minIntervalRemainingPct"], 10.0)
+        self.assertEqual(w_ov["minWeeklyRemainingPct"], 10.0)
+        self.assertEqual(w_ov["minIntervalRemainingPctAtReset"], 5.0)
+        self.assertEqual(w_ov["reasoningPolicy"]["maxEffort"], "high")
+        self.assertEqual(w_ov["reasoningPolicy"]["highConcurrencyThreshold"], 6)
+        self.assertIn("minimax", workers["Router"]["quotaSources"])
+
+        ocr = policy.derive(
+            copy.deepcopy(base_config), machine_policy, "ocr-reviewers.json"
+        )
+        o_m31 = ocr["Router"]["tierGates"]["minimax,MiniMax-M3.1-Flash"]
+        self.assertFalse(o_m31["bypassOnDirect"])
+        self.assertTrue(o_m31["bypassOnStrict"])
+        self.assertEqual(o_m31["minIntervalRemainingPct"], 35.0)
+        self.assertEqual(o_m31["minWeeklyRemainingPct"], 15.0)
+        self.assertEqual(o_m31["reasoningPolicy"]["maxEffort"], "medium")
+        o_ov = o_m31["windowOverrides"][0]
+        self.assertEqual((o_ov["startHourUtc"], o_ov["endHourUtc"]), (15, 1))
+        self.assertEqual(o_ov["minIntervalRemainingPct"], 10.0)
+        self.assertEqual(o_ov["reasoningPolicy"]["maxEffort"], "high")
+        self.assertIn("minimax", ocr["Router"]["quotaSources"])
 
     def test_strata_context_gate_remains_pinned_after_chain_removal(self) -> None:
         # The Strata Qwen4-35B server advertises the model's native
@@ -913,15 +1022,11 @@ class PolicyTests(unittest.TestCase):
                 )
                 self.assertNotIn(route, derived["Router"]["tiers"])
                 self.assertEqual(derived["Router"]["tierGates"][route], expected_gate)
-                # The Strata gate names no quota source. A consumer publishes
-                # a quota source only when another gate needs one: the worker
-                # lane since 2026-12-07, for its MiniMax interval gate.
-                if consumer == "glm-workers.json":
-                    self.assertEqual(
-                        set(derived["Router"]["quotaSources"]), {"minimax"}
-                    )
-                elif consumer not in ("config.json", "config-auth.json"):
-                    self.assertNotIn("quotaSources", derived["Router"])
+                # The Strata gate names no quota source, while all four
+                # machine consumers now carry MiniMax quota-gated tiers.
+                self.assertEqual(
+                    set(derived["Router"]["quotaSources"]), {"minimax"}
+                )
 
     def test_derive_filters_unreferenced_quota_sources_and_rejects_unknown(
         self,
