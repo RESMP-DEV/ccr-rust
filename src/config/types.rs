@@ -870,6 +870,25 @@ pub struct TierGateWindowOverride {
 
     #[serde(default, rename = "promoteToFront", alias = "promote_to_front")]
     pub promote_to_front: Option<bool>,
+
+    #[serde(default, rename = "minPromptTokens", alias = "min_prompt_tokens")]
+    pub min_prompt_tokens: Option<u64>,
+
+    #[serde(default, rename = "maxMessageCount", alias = "max_message_count")]
+    pub max_message_count: Option<usize>,
+
+    #[serde(
+        default,
+        rename = "excludeToolContinuations",
+        alias = "exclude_tool_continuations"
+    )]
+    pub exclude_tool_continuations: Option<bool>,
+
+    #[serde(default, rename = "requireThinking", alias = "require_thinking")]
+    pub require_thinking: Option<bool>,
+
+    #[serde(default, rename = "excludeImages", alias = "exclude_images")]
+    pub exclude_images: Option<bool>,
 }
 
 impl TierGateWindowOverride {
@@ -900,6 +919,11 @@ pub struct EffectiveTierGate<'a> {
     pub bypass_on_direct: bool,
     pub bypass_on_strict: bool,
     pub promote_to_front: bool,
+    pub min_prompt_tokens: Option<u64>,
+    pub max_message_count: Option<usize>,
+    pub exclude_tool_continuations: bool,
+    pub require_thinking: bool,
+    pub exclude_images: bool,
 }
 
 /// Per-tier context and quota-reserve gate evaluated during candidate selection.
@@ -977,6 +1001,25 @@ pub struct TierGateConfig {
     #[serde(default, rename = "promoteToFront", alias = "promote_to_front")]
     pub promote_to_front: bool,
 
+    #[serde(default, rename = "minPromptTokens", alias = "min_prompt_tokens")]
+    pub min_prompt_tokens: Option<u64>,
+
+    #[serde(default, rename = "maxMessageCount", alias = "max_message_count")]
+    pub max_message_count: Option<usize>,
+
+    #[serde(
+        default,
+        rename = "excludeToolContinuations",
+        alias = "exclude_tool_continuations"
+    )]
+    pub exclude_tool_continuations: bool,
+
+    #[serde(default, rename = "requireThinking", alias = "require_thinking")]
+    pub require_thinking: bool,
+
+    #[serde(default, rename = "excludeImages", alias = "exclude_images")]
+    pub exclude_images: bool,
+
     #[serde(default, rename = "windowOverrides", alias = "window_overrides")]
     pub window_overrides: Vec<TierGateWindowOverride>,
 }
@@ -1018,6 +1061,21 @@ impl TierGateConfig {
             promote_to_front: ov
                 .and_then(|o| o.promote_to_front)
                 .unwrap_or(self.promote_to_front),
+            min_prompt_tokens: ov
+                .and_then(|o| o.min_prompt_tokens)
+                .or(self.min_prompt_tokens),
+            max_message_count: ov
+                .and_then(|o| o.max_message_count)
+                .or(self.max_message_count),
+            exclude_tool_continuations: ov
+                .and_then(|o| o.exclude_tool_continuations)
+                .unwrap_or(self.exclude_tool_continuations),
+            require_thinking: ov
+                .and_then(|o| o.require_thinking)
+                .unwrap_or(self.require_thinking),
+            exclude_images: ov
+                .and_then(|o| o.exclude_images)
+                .unwrap_or(self.exclude_images),
         }
     }
 }
@@ -1037,6 +1095,11 @@ impl Default for TierGateConfig {
             bypass_on_direct: default_true(),
             bypass_on_strict: default_true(),
             promote_to_front: false,
+            min_prompt_tokens: None,
+            max_message_count: None,
+            exclude_tool_continuations: false,
+            require_thinking: false,
+            exclude_images: false,
             window_overrides: Vec::new(),
         }
     }

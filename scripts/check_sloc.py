@@ -132,7 +132,14 @@ SOURCE_ROOT = ROOT / "src"
 # config/tier_gate_tests.rs), and rollover tapering, split promote-vs-fallback,
 # headroom-scaled maxPromptTokens, and UTC window evaluation
 # (router/selection.rs). Measured total 58895; zero hotspot ceilings changed.
-TOTAL_CEILING = 58_895
+# Re-pinned 2026-12-10 for Phase 3.5B deterministic workload-cost gates:
+# RequestWorkload extraction (router/selection.rs), minPromptTokens /
+# maxMessageCount / excludeToolContinuations / requireThinking / excludeImages
+# fields and UTC window override resolution (config/types.rs), cross-field
+# validation (config/validate.rs, config/tier_gate_tests.rs), and pre-quota
+# deterministic workload evaluation (router/selection.rs, router/mod.rs).
+# Measured total 59594; zero hotspot ceilings changed.
+TOTAL_CEILING = 59_594
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

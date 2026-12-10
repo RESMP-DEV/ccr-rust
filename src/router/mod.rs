@@ -479,13 +479,15 @@ async fn handle_messages_scoped(
     let admission_token_estimate =
         estimate_request_tokens(&msg_values, request.system.as_ref(), tool_values.as_deref());
 
+    let workload = selection::RequestWorkload::from_request(&request, admission_token_estimate);
+
     let (mut ordered, mut pinned_prefix_len) = selection::candidate_order(
         config,
         &state.ewma_tracker,
         &state.quota_tracker,
         &tiers,
         &resolved_model,
-        admission_token_estimate,
+        workload,
     );
 
     // Check for web search

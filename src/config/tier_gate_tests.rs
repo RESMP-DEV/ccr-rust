@@ -247,3 +247,111 @@ fn dynamic_tier_gate_rejects_invalid_percentages_and_cross_field_bounds() {
         );
     }
 }
+
+#[test]
+fn workload_gate_fields_resolve_across_window_overrides_and_validate_bounds() {
+    let cfg = load_config_from_router(router_with_gate(serde_json::json!({
+        "minPromptTokens": 500,
+        "maxPromptTokens": 10_000,
+        "maxMessageCount": 12,
+        "excludeToolContinuations": true,
+        "requireThinking": false,
+        "excludeImages": true,
+        "windowOverrides": [
+            {
+                "startHourUtc": 15,
+                "endHourUtc": 1,
+                "minPromptTokens": 100,
+                "maxMessageCount": 24,
+                "excludeToolContinuations": false,
+                "requireThinking": true,
+                "excludeImages": false
+            }
+        ]
+    })))
+    .expect("valid workload gate config must load");
+
+    let gate = &cfg.router().tier_gates["minimax,MiniMax-M4"];
+    let peak = gate.effective_at_utc_hour(10);
+    assert_eq!(peak.min_prompt_tokens, Some(500));
+    assert_eq!(peak.max_message_count, Some(12));
+    assert!(peak.exclude_tool_continuations);
+    assert!(!peak.require_thinking);
+    assert!(peak.exclude_images);
+
+    let offpeak = gate.effective_at_utc_hour(20);
+    assert_eq!(offpeak.min_prompt_tokens, Some(100));
+    assert_eq!(offpeak.max_message_count, Some(24));
+    assert!(!offpeak.exclude_tool_continuations);
+    assert!(offpeak.require_thinking);
+    assert!(!offpeak.exclude_images);
+
+    // Reject maxMessageCount: 0 (base and override)
+    let base_zero_msgs = load_config_from_router(router_with_gate(serde_json::json!({
+        "maxMessageCount": 0
+    })))
+    .unwrap_err();
+    assert!(
+        base_zero_msgs
+            .to_string()
+            .contains("maxMessageCount must be > 0"),
+        "{base_zero_msgs}"
+    );
+
+    let override_zero_msgs = load_config_from_router(router_with_gate(serde_json::json!({
+        "maxMessageCount": 5,
+        "windowOverrides": [
+            {"startHourUtc": 2, "endHourUtc": 6, "maxMessageCount": 0}
+        ]
+    })))
+    .unwrap_err();
+    assert!(
+        override_zero_msgs
+            .to_string()
+            .contains("maxMessageCount must be > 0"),
+        "{override_zero_msgs}"
+    );
+
+    // Reject minPromptTokens > maxPromptTokens (base and override)
+    let base_min_gt_max = load_config_from_router(router_with_gate(serde_json::json!({
+        "minPromptTokens": 20_000,
+        "maxPromptTokens": 10_000
+    })))
+    .unwrap_err();
+    assert!(
+        base_min_gt_max
+            .to_string()
+            .contains("minPromptTokens (20000) must be <= maxPromptTokens (10000)"),
+        "{base_min_gt_max}"
+    );
+
+    let override_min_gt_max = load_config_from_router(router_with_gate(serde_json::json!({
+        "minPromptTokens": 1_000,
+        "maxPromptTokens": 10_000,
+        "windowOverrides": [
+            {"startHourUtc": 2, "endHourUtc": 6, "minPromptTokens": 15_000}
+        ]
+    })))
+    .unwrap_err();
+    assert!(
+        override_min_gt_max
+            .to_string()
+            .contains("minPromptTokens (15000) must be <= maxPromptTokens (10000)"),
+        "{override_min_gt_max}"
+    );
+
+    let override_max_lt_base_min = load_config_from_router(router_with_gate(serde_json::json!({
+        "minPromptTokens": 5_000,
+        "maxPromptTokens": 10_000,
+        "windowOverrides": [
+            {"startHourUtc": 2, "endHourUtc": 6, "maxPromptTokens": 4_000}
+        ]
+    })))
+    .unwrap_err();
+    assert!(
+        override_max_lt_base_min
+            .to_string()
+            .contains("minPromptTokens (5000) must be <= maxPromptTokens (4000)"),
+        "{override_max_lt_base_min}"
+    );
+}

@@ -325,6 +325,11 @@ fn validate_quota_and_tier_gates_with_override(
             bypass_on_direct: gate.bypass_on_direct,
             bypass_on_strict: gate.bypass_on_strict,
             promote_to_front: gate.promote_to_front,
+            min_prompt_tokens: gate.min_prompt_tokens,
+            max_message_count: gate.max_message_count,
+            exclude_tool_continuations: gate.exclude_tool_continuations,
+            require_thinking: gate.require_thinking,
+            exclude_images: gate.exclude_images,
         };
         validate_effective_tier_gate(tier_key, "base config", &base_eff)?;
 
@@ -345,6 +350,12 @@ fn validate_quota_and_tier_gates_with_override(
                 anyhow::ensure!(
                     max_tokens > 0,
                     "Router.tierGates '{tier_key}' {scope} maxPromptTokens must be > 0"
+                );
+            }
+            if let Some(max_msgs) = ov.max_message_count {
+                anyhow::ensure!(
+                    max_msgs > 0,
+                    "Router.tierGates '{tier_key}' {scope} maxMessageCount must be > 0"
                 );
             }
             if let Some(full_tokens) = ov.max_prompt_tokens_at_full_quota {
@@ -443,6 +454,26 @@ fn validate_effective_tier_gate(
     scope: &str,
     eff: &EffectiveTierGate<'_>,
 ) -> Result<()> {
+    if let Some(max_msgs) = eff.max_message_count {
+        anyhow::ensure!(
+            max_msgs > 0,
+            "Router.tierGates '{tier_key}' ({scope}) maxMessageCount must be > 0"
+        );
+    }
+    if let (Some(min_tokens), Some(max_tokens)) = (eff.min_prompt_tokens, eff.max_prompt_tokens) {
+        anyhow::ensure!(
+            min_tokens <= max_tokens,
+            "Router.tierGates '{tier_key}' ({scope}) minPromptTokens ({min_tokens}) must be <= maxPromptTokens ({max_tokens})"
+        );
+    }
+    if let (Some(min_tokens), Some(full_tokens)) =
+        (eff.min_prompt_tokens, eff.max_prompt_tokens_at_full_quota)
+    {
+        anyhow::ensure!(
+            min_tokens <= full_tokens,
+            "Router.tierGates '{tier_key}' ({scope}) minPromptTokens ({min_tokens}) must be <= maxPromptTokensAtFullQuota ({full_tokens})"
+        );
+    }
     if let Some(full) = eff.max_prompt_tokens_at_full_quota {
         anyhow::ensure!(
             full > 0,
