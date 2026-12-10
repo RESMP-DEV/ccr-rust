@@ -94,13 +94,18 @@ SOURCE_ROOT = ROOT / "src"
 # Re-pinned 2026-12-10 for Phase 3A foundation: src/config/policy.rs,
 # Config::from_file_reusing_client, QuotaPollerSupervisor, and
 # QuotaTracker::retain_sources. Measured total 54865; no hotspot ceilings changed.
+# Re-pinned 2026-12-10 for PR #100 review fixes: O_NONBLOCK handle-based
+# regular-file check and Unix FIFO regression test in quota.rs, in-flight HTTP
+# arrival sync in supervisor cancellation tests, and cfg!(feature = "gp")
+# alignment in config/policy.rs. Measured total 54932; no hotspot ceilings
+# changed.
 # Re-pinned 2026-12-10 for Phase 3B AppState ArcSwap<RuntimePolicy> snapshot
 # wiring: AppState::from_config + builders (router/types.rs), fail-closed
 # require_client_auth (client_auth.rs), single-snapshot router handlers
 # (router/mod.rs, responses_api/handler.rs), and main.rs boot-state wiring.
-# Measured total 54906; router/mod.rs stays at 1923 (ceiling 1927), no hotspot
+# Measured total 54973; router/mod.rs stays at 1923 (ceiling 1927), no hotspot
 # ceilings changed.
-TOTAL_CEILING = 54_906
+TOTAL_CEILING = 54_973
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

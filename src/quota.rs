@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
+use tokio::io::AsyncReadExt;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -267,18 +268,52 @@ async fn poll_once(
                 return None;
             };
             let path = expand_home_prefix(raw_path);
-            let contents = match tokio::fs::read_to_string(&path).await {
-                Ok(contents) => contents,
+            let mut open_opts = tokio::fs::OpenOptions::new();
+            open_opts.read(true);
+            #[cfg(unix)]
+            open_opts.custom_flags(libc::O_NONBLOCK);
+            let mut file = match open_opts.open(&path).await {
+                Ok(file) => file,
                 Err(err) => {
                     tracing::warn!(
                         source = %name,
                         path = %path.display(),
                         error = %err,
-                        "Quota file snapshot read failed"
+                        "Quota file snapshot open failed"
                     );
                     return None;
                 }
             };
+            let meta = match file.metadata().await {
+                Ok(meta) => meta,
+                Err(err) => {
+                    tracing::warn!(
+                        source = %name,
+                        path = %path.display(),
+                        error = %err,
+                        "Quota file snapshot metadata failed"
+                    );
+                    return None;
+                }
+            };
+            if !meta.is_file() {
+                tracing::warn!(
+                    source = %name,
+                    path = %path.display(),
+                    "Quota file snapshot path is not a regular file; skipping"
+                );
+                return None;
+            }
+            let mut contents = String::new();
+            if let Err(err) = file.read_to_string(&mut contents).await {
+                tracing::warn!(
+                    source = %name,
+                    path = %path.display(),
+                    error = %err,
+                    "Quota file snapshot read failed"
+                );
+                return None;
+            }
             let body: serde_json::Value = match serde_json::from_str(&contents) {
                 Ok(body) => body,
                 Err(err) => {
@@ -330,7 +365,9 @@ impl QuotaPollerSupervisor {
     }
 
     /// Cancel all active polling tasks (including any in-flight `poll_once`)
-    /// and wait for them to exit cleanly.
+    /// and wait for them to exit cleanly. `file_snapshot` sources are
+    /// restricted to regular files so cancelled polls cannot wedge
+    /// blocking-pool threads.
     pub async fn stop(self) {
         self.cancel.cancel();
         self.tasks.close();
@@ -565,6 +602,47 @@ mod tests {
         assert_eq!(snap.weekly_remaining_pct, Some(91.0));
     }
 
+    #[tokio::test]
+    async fn file_snapshot_non_regular_file_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = QuotaSourceConfig {
+            kind: QuotaSourceKind::FileSnapshot,
+            url: None,
+            api_key: None,
+            poll_interval_ms: 5000,
+            stale_after_ms: 60000,
+            request_timeout_ms: 1000,
+            snapshot_file: Some(dir.path().to_str().unwrap().to_string()),
+        };
+        let client = reqwest::Client::new();
+        assert!(poll_once(&client, "dir_source", &src).await.is_none());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo_path = dir.path().join("snapshot.fifo");
+            let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            // Safety: `c_path` is a valid NUL-terminated path inside our owned tempdir.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+            let fifo_src = QuotaSourceConfig {
+                snapshot_file: Some(fifo_path.to_str().unwrap().to_string()),
+                ..src
+            };
+            let res = tokio::time::timeout(
+                Duration::from_secs(1),
+                poll_once(&client, "fifo_source", &fifo_src),
+            )
+            .await
+            .expect("poll_once must not block on a FIFO with no writer");
+            assert!(
+                res.is_none(),
+                "FIFO snapshot must be rejected as non-regular"
+            );
+        }
+    }
+
     #[test]
     fn parse_live_minimax_percent_strings_prefers_general_over_video() {
         let payload = json!({
@@ -629,8 +707,14 @@ mod tests {
             .is_none());
     }
 
-    #[tokio::test]
-    async fn supervisor_stop_cancels_long_poll_interval_and_inflight_poll_promptly() {
+    struct SlowPollerFixture {
+        _dir: tempfile::TempDir,
+        supervisor: QuotaPollerSupervisor,
+        hit_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+        _hang_task: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    async fn spawn_supervisor_with_slow_http_and_file() -> SlowPollerFixture {
         let dir = tempfile::tempdir().unwrap();
         let snapshot_path = dir.path().join("snapshot.json");
         std::fs::write(
@@ -643,9 +727,6 @@ mod tests {
         )
         .unwrap();
 
-        // Also include a hanging HTTP quota source if localhost bind is available,
-        // proving stop() cancels both idle ticker waits AND in-flight poll_once().
-        let hang_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok();
         let mut quota_sources = json!({
             "file_src": {
                 "kind": "file_snapshot",
@@ -655,23 +736,39 @@ mod tests {
                 "requestTimeoutMs": 1000
             }
         });
-        let _hang_task = if let Some(listener) = hang_listener {
-            let addr = listener.local_addr().unwrap();
-            quota_sources["slow_http"] = json!({
-                "kind": "minimax_remains_percent",
-                "url": format!("http://{addr}/slow"),
-                "pollIntervalMs": 60000,
-                "staleAfterMs": 120000,
-                "requestTimeoutMs": 30000
-            });
-            Some(tokio::spawn(async move {
-                let mut held = Vec::new();
-                while let Ok((stream, _)) = listener.accept().await {
-                    held.push(stream);
-                }
-            }))
-        } else {
-            None
+        let (hit_rx, hang_task) = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => {
+                let addr = listener.local_addr().unwrap();
+                quota_sources["slow_http"] = json!({
+                    "kind": "minimax_remains_percent",
+                    "url": format!("http://{addr}/slow"),
+                    "pollIntervalMs": 60000,
+                    "staleAfterMs": 120000,
+                    "requestTimeoutMs": 30000
+                });
+                let (hit_tx, hit_rx) = tokio::sync::oneshot::channel::<()>();
+                let task = tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut held = Vec::new();
+                    let mut hit_tx = Some(hit_tx);
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let mut buf = [0u8; 256];
+                        if stream.read(&mut buf).await.unwrap_or(0) > 0 {
+                            if let Some(tx) = hit_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        held.push(stream);
+                    }
+                });
+                (Some(hit_rx), Some(task))
+            }
+            Err(err) => {
+                eprintln!(
+                    "skipping slow_http in-flight cancellation assertion: failed to bind 127.0.0.1:0: {err}"
+                );
+                (None, None)
+            }
         };
 
         let config_path = dir.path().join("config.json");
@@ -710,8 +807,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
+        SlowPollerFixture {
+            _dir: dir,
+            supervisor,
+            hit_rx,
+            _hang_task: hang_task,
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_stop_cancels_long_poll_interval_and_inflight_poll_promptly() {
+        let fixture = spawn_supervisor_with_slow_http_and_file().await;
+        if let Some(hit_rx) = fixture.hit_rx {
+            tokio::time::timeout(Duration::from_secs(2), hit_rx)
+                .await
+                .expect("slow_http request did not arrive within 2s")
+                .expect("slow_http hit channel closed unexpectedly");
+        }
+
         let start = Instant::now();
-        tokio::time::timeout(Duration::from_secs(1), supervisor.stop())
+        tokio::time::timeout(Duration::from_secs(1), fixture.supervisor.stop())
             .await
             .expect("QuotaPollerSupervisor::stop must finish within 1s");
         assert!(
@@ -723,64 +838,17 @@ mod tests {
 
     #[tokio::test]
     async fn supervisor_drop_cancels_background_tasks_cleanly() {
-        let dir = tempfile::tempdir().unwrap();
-        let snapshot_path = dir.path().join("snapshot.json");
-        std::fs::write(
-            &snapshot_path,
-            serde_json::to_vec(&json!({
-                "interval_remaining_pct": 88.0,
-                "weekly_remaining_pct": 92.0
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let config_path = dir.path().join("config.json");
-        std::fs::write(
-            &config_path,
-            serde_json::to_vec(&json!({
-                "Providers": [{
-                    "name": "p1",
-                    "api_base_url": "http://127.0.0.1:9999/v1",
-                    "api_key": "test-key",
-                    "models": ["m1"]
-                }],
-                "Router": {
-                    "default": "p1,m1",
-                    "quotaSources": {
-                        "file_src": {
-                            "kind": "file_snapshot",
-                            "snapshotFile": snapshot_path.to_str().unwrap(),
-                            "pollIntervalMs": 60000,
-                            "staleAfterMs": 120000,
-                            "requestTimeoutMs": 1000
-                        }
-                    }
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let config = Config::from_file(config_path.to_str().unwrap()).unwrap();
-        let tracker = Arc::new(QuotaTracker::new());
-        let supervisor = QuotaPollerSupervisor::spawn(&config, tracker.clone());
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tracker
-            .snapshot_if_fresh("file_src", Duration::from_secs(60))
-            .is_none()
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "initial file_src poll did not complete in time"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let fixture = spawn_supervisor_with_slow_http_and_file().await;
+        if let Some(hit_rx) = fixture.hit_rx {
+            tokio::time::timeout(Duration::from_secs(2), hit_rx)
+                .await
+                .expect("slow_http request did not arrive within 2s")
+                .expect("slow_http hit channel closed unexpectedly");
         }
 
-        let cancel = supervisor.cancel.clone();
-        let tasks = supervisor.tasks.clone();
-        drop(supervisor);
+        let cancel = fixture.supervisor.cancel.clone();
+        let tasks = fixture.supervisor.tasks.clone();
+        drop(fixture.supervisor);
 
         assert!(cancel.is_cancelled(), "Drop must cancel supervisor token");
         tokio::time::timeout(Duration::from_secs(1), tasks.wait())
