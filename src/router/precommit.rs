@@ -108,35 +108,45 @@ pub(super) fn embedded_stream_error(payload: &str) -> Option<(String, String)> {
 }
 
 fn contains_status_429(msg_norm: &str) -> bool {
+    const STATUS_429_MARKERS: &[&str] = &[
+        "http 429",
+        "http/429",
+        "status 429",
+        "status: 429",
+        "status=429",
+        "code 429",
+        "code: 429",
+        "code=429",
+        "error 429",
+        "error: 429",
+        "429 too many",
+    ];
     let bytes = msg_norm.as_bytes();
-    let mut offset = 0;
-    while let Some(pos) = msg_norm[offset..].find("429") {
-        let start = offset + pos;
-        let end = start + 3;
-        let prev_ok = start == 0 || {
-            let b = bytes[start - 1];
-            !b.is_ascii_alphanumeric()
-                && b != b','
-                && !(b == b'.' && start >= 2 && bytes[start - 2].is_ascii_digit())
-        };
-        let next_ok = end == bytes.len() || {
-            let b = bytes[end];
-            !b.is_ascii_alphanumeric()
-                && b != b','
-                && !(b == b'.' && end + 1 < bytes.len() && bytes[end + 1].is_ascii_digit())
-        };
-        if prev_ok && next_ok {
-            return true;
+    STATUS_429_MARKERS.iter().any(|marker| {
+        let mut offset = 0;
+        while let Some(pos) = msg_norm[offset..].find(marker) {
+            let start = offset + pos;
+            let end = start + marker.len();
+            let prev_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let next_ok =
+                end == bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b',');
+            if prev_ok && next_ok {
+                return true;
+            }
+            offset = start + 1;
         }
-        offset = start + 1;
-    }
-    false
+        false
+    })
 }
 
 /// Classify an embedded 200 error by its provider error code/type and message.
 pub(super) fn classify_embedded_error(code: Option<&str>, msg: &str) -> EmbeddedErrorClass {
     let code_norm = code.unwrap_or_default().trim().to_ascii_lowercase();
     let msg_norm = msg.to_ascii_lowercase();
+
+    if is_context_window_rejection(msg) {
+        return EmbeddedErrorClass::Other;
+    }
 
     let is_rate_limit_code = matches!(
         code_norm.as_str(),
@@ -159,10 +169,6 @@ pub(super) fn classify_embedded_error(code: Option<&str>, msg: &str) -> Embedded
 
     if is_rate_limit_code {
         return EmbeddedErrorClass::RateLimited { retry_after: None };
-    }
-
-    if is_context_window_rejection(msg) {
-        return EmbeddedErrorClass::Other;
     }
 
     let is_rate_limit_msg = [
@@ -576,7 +582,7 @@ fn classify_anthropic_event(json: &Value, sse_event: Option<&str>) -> FrameDecis
         }
         Some("content_block_delta") => {
             let Some(delta) = json.get("delta") else {
-                return FrameDecision::Commit;
+                return FrameDecision::Preamble;
             };
             let delta_type = delta.get("type").and_then(Value::as_str);
             let non_empty_known = match delta_type {
@@ -584,7 +590,7 @@ fn classify_anthropic_event(json: &Value, sse_event: Option<&str>) -> FrameDecis
                 Some("thinking_delta") => has_non_empty_str(delta.get("thinking")),
                 Some("input_json_delta") => has_non_empty_str(delta.get("partial_json")),
                 Some("signature_delta") => has_non_empty_str(delta.get("signature")),
-                _ => true,
+                _ => false,
             };
             if non_empty_known {
                 FrameDecision::Commit
@@ -593,7 +599,7 @@ fn classify_anthropic_event(json: &Value, sse_event: Option<&str>) -> FrameDecis
             }
         }
         Some("content_block_stop" | "message_delta" | "message_stop") => FrameDecision::Commit,
-        _ => FrameDecision::Commit,
+        _ => FrameDecision::Preamble,
     }
 }
 
@@ -782,6 +788,17 @@ mod tests {
             EmbeddedErrorClass::RateLimited { retry_after: None }
         );
         assert_eq!(
+            classify_embedded_error(
+                Some("429"),
+                "context length exceeded: 429 tokens > model limit"
+            ),
+            EmbeddedErrorClass::Other
+        );
+        assert_eq!(
+            classify_embedded_error(None, "429 tokens exceeds maximum"),
+            EmbeddedErrorClass::Other
+        );
+        assert_eq!(
             classify_embedded_error(None, "request 14290 failed"),
             EmbeddedErrorClass::Other
         );
@@ -961,6 +978,25 @@ mod tests {
             )
             .unwrap(),
             FrameDecision::Commit
+        );
+        assert_eq!(
+            classify_frame(
+                ProviderProtocol::Anthropic,
+                &frame(Some("vendor_keepalive"), r#"{"type":"vendor_keepalive"}"#)
+            )
+            .unwrap(),
+            FrameDecision::Preamble
+        );
+        assert_eq!(
+            classify_frame(
+                ProviderProtocol::Anthropic,
+                &frame(
+                    Some("content_block_delta"),
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"unknown_delta","x":1}}"#
+                )
+            )
+            .unwrap(),
+            FrameDecision::Preamble
         );
         assert_eq!(
             classify_frame(
