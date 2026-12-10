@@ -463,7 +463,7 @@ pub enum GpAcquisitionStrategy {
 }
 
 /// Runtime settings for the optional GP-based tier reranker.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpRoutingRuntimeConfig {
     /// Enable GP reranking on top of EWMA ordering.
@@ -545,7 +545,7 @@ pub enum PersistenceMode {
 }
 
 /// Runtime persistence configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistenceConfig {
     /// Persistence backend mode.
     #[serde(default)]
