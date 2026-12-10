@@ -20,30 +20,13 @@ fn build_app_with_trackers(
     Arc<ccr_rust::ratelimit::RateLimitTracker>,
     Arc<ccr_rust::circuit_breaker::CircuitBreaker>,
 ) {
-    let ewma_tracker = Arc::new(ccr_rust::routing::EwmaTracker::new());
-    let transformer_registry = Arc::new(ccr_rust::transformer::TransformerRegistry::new());
-    let active_streams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let ratelimit_tracker = Arc::new(ccr_rust::ratelimit::RateLimitTracker::new());
     let circuit_breaker = Arc::new(ccr_rust::circuit_breaker::CircuitBreaker::new());
-    let state = ccr_rust::router::AppState {
-        config,
-        ewma_tracker,
-        gp_router: None,
-        transformer_registry,
-        active_streams,
-        max_streams: 512,
-        ratelimit_tracker: ratelimit_tracker.clone(),
-        circuit_breaker: circuit_breaker.clone(),
-        admission_tracker: Arc::new(ccr_rust::admission::AdmissionTracker::new()),
-        retry_budget: Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
-        sticky_sessions: Arc::new(ccr_rust::stickiness::StickySessionTracker::new(
-            Duration::from_secs(3600),
-        )),
-        thought_signatures: Arc::new(ccr_rust::router::ThoughtSignatureCache::new()),
-        quota_tracker: Arc::new(ccr_rust::quota::QuotaTracker::new()),
-        shutdown_timeout: 30,
-        debug_capture: None,
-    };
+    let state = ccr_rust::router::AppState::from_config(config)
+        .unwrap()
+        .with_max_streams(512)
+        .with_ratelimit_tracker(ratelimit_tracker.clone())
+        .with_circuit_breaker(circuit_breaker.clone());
     let app = Router::new()
         .route("/v1/messages", post(ccr_rust::router::handle_messages))
         .with_state(state);

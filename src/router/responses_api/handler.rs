@@ -143,7 +143,7 @@ pub async fn handle_responses(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let max_body_bytes = state.config.max_request_body_bytes();
+    let max_body_bytes = state.max_request_body_bytes;
     let body_bytes = match to_bytes(body, max_body_bytes).await {
         Ok(bytes) => bytes,
         Err(err) => {

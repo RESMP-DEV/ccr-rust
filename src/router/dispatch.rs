@@ -268,6 +268,7 @@ pub(super) fn forced_non_streaming(config: &Config, tier: &str) -> bool {
 pub(super) struct AttemptDispatchParams<'a, 'b> {
     pub(super) state: &'a AppState,
     pub(super) config: &'b Config,
+    pub(super) registry: &'b TransformerRegistry,
     pub(super) request: &'b AnthropicRequest,
     pub(super) passthrough: &'b InboundPassthrough,
     pub(super) tier: &'b str,
@@ -302,7 +303,7 @@ pub(super) async fn dispatch_attempt<'a, 'b>(
     let (result, stream_deferred) = try_request_scoped(
         TryRequestArgs {
             config: params.config,
-            registry: &params.state.transformer_registry,
+            registry: params.registry,
             request: params.request,
             passthrough: params.passthrough,
             effective_stream: params.effective_stream,
@@ -351,7 +352,7 @@ pub(super) fn build_stream_completion_hook(
         route: route.to_string(),
         tier_name: tier_name.to_string(),
         started_at: std::time::Instant::now(),
-        max_duration_secs: config.api_timeout_ms() as f64 / 1000.0,
+        max_duration_secs: state.boot_infra.api_timeout_ms as f64 / 1000.0,
         frontend,
         circuit_attempt: None,
     })

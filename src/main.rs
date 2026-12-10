@@ -11,7 +11,6 @@ use clap::{Parser, Subcommand};
 #[cfg(feature = "telemetry")]
 use opentelemetry::trace::TracerProvider;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use tokio::signal::ctrl_c;
 #[cfg(unix)]
@@ -29,15 +28,8 @@ mod dashboard {
 mod frontend {
     // frontend module re-exports are used by downstream consumers
 }
-#[cfg(feature = "gp")]
-mod gp_router {
-    pub use ccr_rust::gp_router::*;
-}
 mod metrics {
     pub use ccr_rust::metrics::*;
-}
-mod ratelimit {
-    pub use ccr_rust::ratelimit::*;
 }
 mod router {
     pub use ccr_rust::router::*;
@@ -51,9 +43,6 @@ mod transformer {
 
 use crate::config::Config;
 use ccr_rust::debug_capture::DebugCapture;
-#[cfg(feature = "gp")]
-use gp_router::GpRequestRouter;
-use ratelimit::RateLimitTracker;
 use router::AppState;
 use routing::EwmaTracker;
 use transformer::TransformerRegistry;
@@ -456,28 +445,6 @@ async fn run_server(
 
     let ewma_tracker = std::sync::Arc::new(EwmaTracker::new());
     metrics::init_persistence(config.persistence(), &ewma_tracker)?;
-    let transformer_registry = {
-        let mut registry = TransformerRegistry::new();
-        let plugins = registry.register_plugins(config.plugins());
-        tracing::info!(
-            "Transformer registry: {} external plugin(s) registered",
-            plugins.len()
-        );
-        std::sync::Arc::new(registry)
-    };
-    let ratelimit_tracker = std::sync::Arc::new(RateLimitTracker::new());
-    #[cfg(feature = "gp")]
-    let gp_router = if config.router().gp_routing.enabled {
-        let tiers = config.backend_tiers();
-        Some(Arc::new(GpRequestRouter::new(
-            config.router().gp_routing.clone(),
-            &tiers,
-        )))
-    } else {
-        None
-    };
-    #[cfg(not(feature = "gp"))]
-    let gp_router: Option<()> = None;
 
     // Initialize debug capture if enabled
     let debug_capture = if config.debug_capture().enabled {
@@ -492,37 +459,22 @@ async fn run_server(
         None
     };
 
-    // Capture the effective request-body limit before `config` moves into
-    // the router state so every endpoint shares one configured bound.
-    let max_request_body_bytes = config.max_request_body_bytes();
     let auth_host = config.auth_host().to_string();
     let auth_port = config.auth_port();
-    // Read the TTL before `config` moves into `AppState`.
-    let sticky_ttl = std::time::Duration::from_millis(config.router().sticky_sessions.ttl_ms);
+    validate_boot_auth_listener(auth_port, config.client_api_key().is_some(), port)?;
 
-    let state = AppState {
-        config,
-        ewma_tracker,
-        gp_router,
-        transformer_registry,
-        active_streams: Arc::new(AtomicUsize::new(0)),
-        max_streams,
-        ratelimit_tracker,
-        circuit_breaker: Arc::new(ccr_rust::circuit_breaker::CircuitBreaker::new()),
-        admission_tracker: Arc::new(ccr_rust::admission::AdmissionTracker::new()),
-        retry_budget: Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
-        sticky_sessions: Arc::new(ccr_rust::stickiness::StickySessionTracker::new(sticky_ttl)),
-        thought_signatures: Arc::new(ccr_rust::router::ThoughtSignatureCache::new()),
-        quota_tracker: Arc::new(ccr_rust::quota::QuotaTracker::new()),
-        shutdown_timeout,
-        debug_capture,
-    };
-    ccr_rust::quota::spawn_quota_pollers(&state.config, state.quota_tracker.clone());
+    let state = AppState::from_config(config)?
+        .with_ewma_tracker(ewma_tracker)
+        .with_max_streams(max_streams)
+        .with_shutdown_timeout(shutdown_timeout)
+        .with_debug_capture(debug_capture);
+    let max_request_body_bytes = state.max_request_body_bytes;
+    ccr_rust::quota::spawn_quota_pollers(
+        &state.policy_snapshot().config,
+        state.quota_tracker.clone(),
+    );
 
     let addr = SocketAddr::from((host.parse::<std::net::IpAddr>()?, port));
-    if auth_port == Some(port) {
-        anyhow::bail!("AUTH_PORT must differ from the local PORT {port}");
-    }
     let auth_addr = auth_port.map(|auth_port| {
         SocketAddr::from((
             auth_host
@@ -563,6 +515,23 @@ async fn run_server(
         local_server.await?;
     }
 
+    Ok(())
+}
+
+fn validate_boot_auth_listener(
+    auth_port: Option<u16>,
+    has_client_api_key: bool,
+    port: u16,
+) -> anyhow::Result<()> {
+    if auth_port.is_some() && !has_client_api_key {
+        anyhow::bail!(
+            "AUTH_PORT is configured without CLIENT_API_KEY; refusing to bind an authenticated \
+             listener that would reject all traffic"
+        );
+    }
+    if auth_port == Some(port) {
+        anyhow::bail!("AUTH_PORT must differ from the local PORT {port}");
+    }
     Ok(())
 }
 
@@ -1058,24 +1027,7 @@ mod client_listener_tests {
         let path = directory.path().join("config.json");
         std::fs::write(&path, serde_json::to_vec(&config_json).unwrap()).unwrap();
         let config = Config::from_file(path.to_str().unwrap()).unwrap();
-        let sticky_ttl = std::time::Duration::from_millis(config.router().sticky_sessions.ttl_ms);
-        let state = AppState {
-            config,
-            ewma_tracker: Arc::new(EwmaTracker::new()),
-            gp_router: None,
-            transformer_registry: Arc::new(TransformerRegistry::new()),
-            active_streams: Arc::new(AtomicUsize::new(0)),
-            max_streams: 0,
-            ratelimit_tracker: Arc::new(RateLimitTracker::new()),
-            circuit_breaker: Arc::new(ccr_rust::circuit_breaker::CircuitBreaker::new()),
-            admission_tracker: Arc::new(ccr_rust::admission::AdmissionTracker::new()),
-            retry_budget: Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
-            sticky_sessions: Arc::new(ccr_rust::stickiness::StickySessionTracker::new(sticky_ttl)),
-            thought_signatures: Arc::new(ccr_rust::router::ThoughtSignatureCache::new()),
-            quota_tracker: Arc::new(ccr_rust::quota::QuotaTracker::new()),
-            shutdown_timeout: 30,
-            debug_capture: None,
-        };
+        let state = AppState::from_config(config).unwrap();
         build_router(state, authenticated, 1024 * 1024, false)
     }
 
@@ -1092,5 +1044,17 @@ mod client_listener_tests {
             .await
             .unwrap();
         assert_eq!(authenticated.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn boot_auth_listener_rejects_auth_port_without_client_api_key() {
+        let err = validate_boot_auth_listener(Some(3459), false, 3456).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("AUTH_PORT is configured without CLIENT_API_KEY"),
+            "{err}"
+        );
+        validate_boot_auth_listener(Some(3459), true, 3456).unwrap();
+        validate_boot_auth_listener(None, false, 3456).unwrap();
     }
 }

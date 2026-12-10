@@ -80,10 +80,12 @@ pub async fn require_client_auth(
         return next.run(request).await;
     }
 
-    let authorized = state
+    let policy = state.policy.load();
+    let authorized = policy
         .config
         .client_api_key()
-        .is_none_or(|key| key.authorizes(request.headers()));
+        .is_some_and(|key| key.authorizes(request.headers()));
+    drop(policy);
     if authorized {
         next.run(request).await
     } else {

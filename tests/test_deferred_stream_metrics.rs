@@ -2,7 +2,7 @@
 //! Integration tests for Phase 2B deferred stream settlement (`StreamCompletionHook`)
 //! wired through `/v1/messages`.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use tower::ServiceExt;
 
 use ccr_rust::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitStateKind};
 use ccr_rust::config::Config;
-use ccr_rust::router::{handle_messages, AppState, ThoughtSignatureCache};
+use ccr_rust::router::{handle_messages, AppState};
 use ccr_rust::stickiness::{ConversationMessageRef, StickySessionTracker};
 
 fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
@@ -33,28 +33,15 @@ fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
 }
 
 fn build_state(config: Config, failure_threshold: u32) -> AppState {
-    AppState {
-        config,
-        ewma_tracker: Arc::new(ccr_rust::routing::EwmaTracker::new()),
-        gp_router: None,
-        transformer_registry: Arc::new(ccr_rust::transformer::TransformerRegistry::new()),
-        active_streams: Arc::new(AtomicUsize::new(0)),
-        max_streams: 0,
-        ratelimit_tracker: Arc::new(ccr_rust::ratelimit::RateLimitTracker::new()),
-        circuit_breaker: Arc::new(CircuitBreaker::with_config(CircuitBreakerConfig {
-            failure_threshold,
-            base_cooldown: Duration::from_secs(15),
-            max_cooldown: Duration::from_secs(60),
-            immediate_open_on_endpoint_auth: true,
-        })),
-        admission_tracker: Arc::new(ccr_rust::admission::AdmissionTracker::new()),
-        retry_budget: Arc::new(ccr_rust::retry_budget::RetryBudget::new()),
-        sticky_sessions: Arc::new(StickySessionTracker::new(Duration::from_secs(3600))),
-        thought_signatures: Arc::new(ThoughtSignatureCache::new()),
-        quota_tracker: Arc::new(ccr_rust::quota::QuotaTracker::new()),
-        shutdown_timeout: 30,
-        debug_capture: None,
-    }
+    let circuit_breaker = Arc::new(CircuitBreaker::with_config(CircuitBreakerConfig {
+        failure_threshold,
+        base_cooldown: Duration::from_secs(15),
+        max_cooldown: Duration::from_secs(60),
+        immediate_open_on_endpoint_auth: true,
+    }));
+    AppState::from_config(config)
+        .unwrap()
+        .with_circuit_breaker(circuit_breaker)
 }
 
 fn load_config(mock_url: &str, idle_timeout_ms: u64) -> Config {
