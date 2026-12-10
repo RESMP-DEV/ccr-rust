@@ -125,7 +125,26 @@ SOURCE_ROOT = ROOT / "src"
 # drain, tracing-core multi-dispatch test stability fix, and ReloadInner
 # post-shutdown guard + 500 JoinError mapping. Measured total 57740; zero
 # hotspot ceilings changed.
-TOTAL_CEILING = 57_740
+# Re-pinned 2026-12-10 for Phase 3.5A dynamic quota & tier-gating engine:
+# QuotaSnapshot rollover countdown capture and decay (quota.rs),
+# TierGateWindowOverride + dynamic TierGateConfig fields (config/types.rs),
+# strict UTC window/percentage/cross-field validation (config/validate.rs,
+# config/tier_gate_tests.rs), and rollover tapering, split promote-vs-fallback,
+# headroom-scaled maxPromptTokens, and UTC window evaluation
+# (router/selection.rs). Measured total 58895; zero hotspot ceilings changed.
+# Re-pinned 2026-12-10 for PR #103 Kilo review fixes: non-zero / epoch-ms
+# plausibility bounds in parse_ms_u64/end_time_remains_ms (quota.rs),
+# fail-closed weekly guard + shared taper endpoint in effective_max_prompt_tokens
+# and gate_allows_promotion (router/selection.rs), strict cross-field taper
+# validation (config/validate.rs, config/tier_gate_tests.rs), and
+# bypassOnDirect/bypassOnStrict overrides on TierGateWindowOverride
+# (config/types.rs, router/selection.rs). Measured total 59253; zero hotspot
+# ceilings changed.
+# Re-pinned 2026-12-10 for PR #103 CodeRabbit review fixes: paired
+# (pct, remains_ms) quota folding in parse_minimax_remains_percent (quota.rs)
+# and single-snapshot fallback/promotion evaluation per tier
+# (router/selection.rs). Measured total 59515; zero hotspot ceilings changed.
+TOTAL_CEILING = 59_515
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

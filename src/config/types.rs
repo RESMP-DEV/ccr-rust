@@ -807,11 +807,119 @@ pub struct QuotaSourceConfig {
     pub snapshot_file: Option<String>,
 }
 
+/// Time-of-day UTC window override for a [`TierGateConfig`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct TierGateWindowOverride {
+    #[serde(rename = "startHourUtc", alias = "start_hour_utc")]
+    pub start_hour_utc: u8,
+
+    #[serde(rename = "endHourUtc", alias = "end_hour_utc")]
+    pub end_hour_utc: u8,
+
+    #[serde(default, rename = "maxPromptTokens", alias = "max_prompt_tokens")]
+    pub max_prompt_tokens: Option<u64>,
+
+    #[serde(
+        default,
+        rename = "maxPromptTokensAtFullQuota",
+        alias = "max_prompt_tokens_at_full_quota"
+    )]
+    pub max_prompt_tokens_at_full_quota: Option<u64>,
+
+    #[serde(
+        default,
+        rename = "minIntervalRemainingPct",
+        alias = "min_interval_remaining_pct"
+    )]
+    pub min_interval_remaining_pct: Option<f64>,
+
+    #[serde(
+        default,
+        rename = "minWeeklyRemainingPct",
+        alias = "min_weekly_remaining_pct"
+    )]
+    pub min_weekly_remaining_pct: Option<f64>,
+
+    #[serde(
+        default,
+        rename = "promoteMinIntervalRemainingPct",
+        alias = "promote_min_interval_remaining_pct"
+    )]
+    pub promote_min_interval_remaining_pct: Option<f64>,
+
+    #[serde(
+        default,
+        rename = "promoteMinWeeklyRemainingPct",
+        alias = "promote_min_weekly_remaining_pct"
+    )]
+    pub promote_min_weekly_remaining_pct: Option<f64>,
+
+    #[serde(
+        default,
+        rename = "intervalResetTaperWindowMs",
+        alias = "interval_reset_taper_window_ms"
+    )]
+    pub interval_reset_taper_window_ms: Option<u64>,
+
+    #[serde(
+        default,
+        rename = "minIntervalRemainingPctAtReset",
+        alias = "min_interval_remaining_pct_at_reset"
+    )]
+    pub min_interval_remaining_pct_at_reset: Option<f64>,
+
+    #[serde(default, rename = "promoteToFront", alias = "promote_to_front")]
+    pub promote_to_front: Option<bool>,
+
+    #[serde(default, rename = "bypassOnDirect", alias = "bypass_on_direct")]
+    pub bypass_on_direct: Option<bool>,
+
+    #[serde(default, rename = "bypassOnStrict", alias = "bypass_on_strict")]
+    pub bypass_on_strict: Option<bool>,
+}
+
+impl TierGateWindowOverride {
+    pub fn matches_utc_hour(&self, utc_hour: u8) -> bool {
+        if self.start_hour_utc == self.end_hour_utc {
+            return false;
+        }
+        if self.start_hour_utc < self.end_hour_utc {
+            utc_hour >= self.start_hour_utc && utc_hour < self.end_hour_utc
+        } else {
+            utc_hour >= self.start_hour_utc || utc_hour < self.end_hour_utc
+        }
+    }
+}
+
+/// Resolved [`TierGateConfig`] parameters for a single UTC hour.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectiveTierGate<'a> {
+    pub max_prompt_tokens: Option<u64>,
+    pub max_prompt_tokens_at_full_quota: Option<u64>,
+    pub quota_source: Option<&'a str>,
+    pub min_interval_remaining_pct: Option<f64>,
+    pub min_weekly_remaining_pct: Option<f64>,
+    pub promote_min_interval_remaining_pct: Option<f64>,
+    pub promote_min_weekly_remaining_pct: Option<f64>,
+    pub interval_reset_taper_window_ms: Option<u64>,
+    pub min_interval_remaining_pct_at_reset: Option<f64>,
+    pub bypass_on_direct: bool,
+    pub bypass_on_strict: bool,
+    pub promote_to_front: bool,
+}
+
 /// Per-tier context and quota-reserve gate evaluated during candidate selection.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TierGateConfig {
     #[serde(default, rename = "maxPromptTokens", alias = "max_prompt_tokens")]
     pub max_prompt_tokens: Option<u64>,
+
+    #[serde(
+        default,
+        rename = "maxPromptTokensAtFullQuota",
+        alias = "max_prompt_tokens_at_full_quota"
+    )]
+    pub max_prompt_tokens_at_full_quota: Option<u64>,
 
     #[serde(default, rename = "quotaSource", alias = "quota_source")]
     pub quota_source: Option<String>,
@@ -831,6 +939,34 @@ pub struct TierGateConfig {
     pub min_weekly_remaining_pct: Option<f64>,
 
     #[serde(
+        default,
+        rename = "promoteMinIntervalRemainingPct",
+        alias = "promote_min_interval_remaining_pct"
+    )]
+    pub promote_min_interval_remaining_pct: Option<f64>,
+
+    #[serde(
+        default,
+        rename = "promoteMinWeeklyRemainingPct",
+        alias = "promote_min_weekly_remaining_pct"
+    )]
+    pub promote_min_weekly_remaining_pct: Option<f64>,
+
+    #[serde(
+        default,
+        rename = "intervalResetTaperWindowMs",
+        alias = "interval_reset_taper_window_ms"
+    )]
+    pub interval_reset_taper_window_ms: Option<u64>,
+
+    #[serde(
+        default,
+        rename = "minIntervalRemainingPctAtReset",
+        alias = "min_interval_remaining_pct_at_reset"
+    )]
+    pub min_interval_remaining_pct_at_reset: Option<f64>,
+
+    #[serde(
         default = "default_true",
         rename = "bypassOnDirect",
         alias = "bypass_on_direct"
@@ -846,18 +982,72 @@ pub struct TierGateConfig {
 
     #[serde(default, rename = "promoteToFront", alias = "promote_to_front")]
     pub promote_to_front: bool,
+
+    #[serde(default, rename = "windowOverrides", alias = "window_overrides")]
+    pub window_overrides: Vec<TierGateWindowOverride>,
+}
+
+impl TierGateConfig {
+    pub fn effective_at_utc_hour(&self, utc_hour: u8) -> EffectiveTierGate<'_> {
+        let ov = self
+            .window_overrides
+            .iter()
+            .find(|ov| ov.matches_utc_hour(utc_hour));
+        EffectiveTierGate {
+            max_prompt_tokens: ov
+                .and_then(|o| o.max_prompt_tokens)
+                .or(self.max_prompt_tokens),
+            max_prompt_tokens_at_full_quota: ov
+                .and_then(|o| o.max_prompt_tokens_at_full_quota)
+                .or(self.max_prompt_tokens_at_full_quota),
+            quota_source: self.quota_source.as_deref(),
+            min_interval_remaining_pct: ov
+                .and_then(|o| o.min_interval_remaining_pct)
+                .or(self.min_interval_remaining_pct),
+            min_weekly_remaining_pct: ov
+                .and_then(|o| o.min_weekly_remaining_pct)
+                .or(self.min_weekly_remaining_pct),
+            promote_min_interval_remaining_pct: ov
+                .and_then(|o| o.promote_min_interval_remaining_pct)
+                .or(self.promote_min_interval_remaining_pct),
+            promote_min_weekly_remaining_pct: ov
+                .and_then(|o| o.promote_min_weekly_remaining_pct)
+                .or(self.promote_min_weekly_remaining_pct),
+            interval_reset_taper_window_ms: ov
+                .and_then(|o| o.interval_reset_taper_window_ms)
+                .or(self.interval_reset_taper_window_ms),
+            min_interval_remaining_pct_at_reset: ov
+                .and_then(|o| o.min_interval_remaining_pct_at_reset)
+                .or(self.min_interval_remaining_pct_at_reset),
+            bypass_on_direct: ov
+                .and_then(|o| o.bypass_on_direct)
+                .unwrap_or(self.bypass_on_direct),
+            bypass_on_strict: ov
+                .and_then(|o| o.bypass_on_strict)
+                .unwrap_or(self.bypass_on_strict),
+            promote_to_front: ov
+                .and_then(|o| o.promote_to_front)
+                .unwrap_or(self.promote_to_front),
+        }
+    }
 }
 
 impl Default for TierGateConfig {
     fn default() -> Self {
         Self {
             max_prompt_tokens: None,
+            max_prompt_tokens_at_full_quota: None,
             quota_source: None,
             min_interval_remaining_pct: None,
             min_weekly_remaining_pct: None,
+            promote_min_interval_remaining_pct: None,
+            promote_min_weekly_remaining_pct: None,
+            interval_reset_taper_window_ms: None,
+            min_interval_remaining_pct_at_reset: None,
             bypass_on_direct: default_true(),
             bypass_on_strict: default_true(),
             promote_to_front: false,
+            window_overrides: Vec::new(),
         }
     }
 }

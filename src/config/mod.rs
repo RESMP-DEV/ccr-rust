@@ -1317,3 +1317,7 @@ mod env_expansion_tests {
 #[cfg(test)]
 #[path = "example_config_tests.rs"]
 mod example_config_tests;
+
+#[cfg(test)]
+#[path = "tier_gate_tests.rs"]
+mod tier_gate_tests;

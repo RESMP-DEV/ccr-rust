@@ -16,12 +16,39 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::{Config, QuotaSourceConfig, QuotaSourceKind};
 
-/// Point-in-time headroom percentages captured from a quota source.
+/// Point-in-time headroom percentages and rollover countdowns captured from a
+/// quota source.
 #[derive(Debug, Clone)]
 pub struct QuotaSnapshot {
     pub interval_remaining_pct: Option<f64>,
     pub weekly_remaining_pct: Option<f64>,
+    pub interval_remains_ms: Option<u64>,
+    pub weekly_remains_ms: Option<u64>,
     pub captured_at: Instant,
+}
+
+impl QuotaSnapshot {
+    pub fn new(interval_remaining_pct: Option<f64>, weekly_remaining_pct: Option<f64>) -> Self {
+        Self {
+            interval_remaining_pct,
+            weekly_remaining_pct,
+            interval_remains_ms: None,
+            weekly_remains_ms: None,
+            captured_at: Instant::now(),
+        }
+    }
+
+    pub fn effective_interval_remains_ms(&self) -> Option<u64> {
+        self.interval_remains_ms.map(|ms| {
+            ms.saturating_sub(self.captured_at.elapsed().as_millis().min(u64::MAX as u128) as u64)
+        })
+    }
+
+    pub fn effective_weekly_remains_ms(&self) -> Option<u64> {
+        self.weekly_remains_ms.map(|ms| {
+            ms.saturating_sub(self.captured_at.elapsed().as_millis().min(u64::MAX as u128) as u64)
+        })
+    }
 }
 
 /// Thread-safe cache of latest quota snapshots per named source.
@@ -74,58 +101,79 @@ impl QuotaTracker {
             .get("model_remains")
             .or_else(|| body.get("data").and_then(|data| data.get("model_remains")));
 
-        let (interval_remaining_pct, weekly_remaining_pct) =
-            if let Some(entries) = model_remains.and_then(serde_json::Value::as_array) {
-                // Live MiniMax `remains_percent` returns separate `general`
-                // (shared LLM token-plan bar) and `video` (3/day video quota)
-                // entries. Prefer `general` when present, otherwise skip
-                // `video` so video exhaustion never falsely gates LLM routing.
-                let general_entries: Vec<&serde_json::Value> = entries
+        let (
+            (interval_remaining_pct, weekly_remaining_pct),
+            (interval_remains_ms, weekly_remains_ms),
+        ) = if let Some(entries) = model_remains.and_then(serde_json::Value::as_array) {
+            // Live MiniMax `remains_percent` returns separate `general`
+            // (shared LLM token-plan bar) and `video` (3/day video quota)
+            // entries. Prefer `general` when present, otherwise skip
+            // `video` so video exhaustion never falsely gates LLM routing.
+            let general_entries: Vec<&serde_json::Value> = entries
+                .iter()
+                .filter(|e| {
+                    e.get("model_name")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|n| n.eq_ignore_ascii_case("general"))
+                })
+                .collect();
+            let selected: Vec<&serde_json::Value> = if !general_entries.is_empty() {
+                general_entries
+            } else {
+                let non_video: Vec<&serde_json::Value> = entries
                     .iter()
                     .filter(|e| {
-                        e.get("model_name")
+                        !e.get("model_name")
                             .and_then(serde_json::Value::as_str)
-                            .is_some_and(|n| n.eq_ignore_ascii_case("general"))
+                            .is_some_and(|n| n.eq_ignore_ascii_case("video"))
                     })
                     .collect();
-                let selected: Vec<&serde_json::Value> = if !general_entries.is_empty() {
-                    general_entries
+                if !non_video.is_empty() {
+                    non_video
                 } else {
-                    let non_video: Vec<&serde_json::Value> = entries
-                        .iter()
-                        .filter(|e| {
-                            !e.get("model_name")
-                                .and_then(serde_json::Value::as_str)
-                                .is_some_and(|n| n.eq_ignore_ascii_case("video"))
-                        })
-                        .collect();
-                    if !non_video.is_empty() {
-                        non_video
-                    } else {
-                        entries.iter().collect()
-                    }
-                };
-                let mut min_interval: Option<f64> = None;
-                let mut min_weekly: Option<f64> = None;
-                for entry in selected {
-                    let (interval, weekly) = extract_entry_percentages(entry);
-                    min_interval = fold_min(min_interval, interval);
-                    min_weekly = fold_min(min_weekly, weekly);
+                    entries.iter().collect()
                 }
-                (min_interval, min_weekly)
-            } else {
-                let target = body
-                    .get("data")
-                    .filter(|data| data.is_object())
-                    .unwrap_or(body);
-                let (mut interval, mut weekly) = extract_entry_percentages(target);
-                if interval.is_none() || weekly.is_none() {
-                    let (top_interval, top_weekly) = extract_entry_percentages(body);
-                    interval = interval.or(top_interval);
-                    weekly = weekly.or(top_weekly);
-                }
-                (interval, weekly)
             };
+            let mut paired_interval: Option<(f64, Option<u64>)> = None;
+            let mut paired_weekly: Option<(f64, Option<u64>)> = None;
+            let mut fallback_interval_ms: Option<u64> = None;
+            let mut fallback_weekly_ms: Option<u64> = None;
+            for entry in selected {
+                let (interval, weekly) = extract_entry_percentages(entry);
+                let (int_ms, wk_ms) = extract_entry_times(entry);
+                paired_interval = fold_paired_min(paired_interval, interval, int_ms);
+                paired_weekly = fold_paired_min(paired_weekly, weekly, wk_ms);
+                fallback_interval_ms = fold_min_u64(fallback_interval_ms, int_ms);
+                fallback_weekly_ms = fold_min_u64(fallback_weekly_ms, wk_ms);
+            }
+            let (min_interval, min_interval_ms) = match paired_interval {
+                Some((pct, ms)) => (Some(pct), ms),
+                None => (None, fallback_interval_ms),
+            };
+            let (min_weekly, min_weekly_ms) = match paired_weekly {
+                Some((pct, ms)) => (Some(pct), ms),
+                None => (None, fallback_weekly_ms),
+            };
+            ((min_interval, min_weekly), (min_interval_ms, min_weekly_ms))
+        } else {
+            let target = body
+                .get("data")
+                .filter(|data| data.is_object())
+                .unwrap_or(body);
+            let (mut interval, mut weekly) = extract_entry_percentages(target);
+            let (mut interval_ms, mut weekly_ms) = extract_entry_times(target);
+            if interval.is_none() || weekly.is_none() {
+                let (top_interval, top_weekly) = extract_entry_percentages(body);
+                interval = interval.or(top_interval);
+                weekly = weekly.or(top_weekly);
+            }
+            if interval_ms.is_none() || weekly_ms.is_none() {
+                let (top_int_ms, top_wk_ms) = extract_entry_times(body);
+                interval_ms = interval_ms.or(top_int_ms);
+                weekly_ms = weekly_ms.or(top_wk_ms);
+            }
+            ((interval, weekly), (interval_ms, weekly_ms))
+        };
 
         if interval_remaining_pct.is_none() && weekly_remaining_pct.is_none() {
             return None;
@@ -134,6 +182,8 @@ impl QuotaTracker {
         Some(QuotaSnapshot {
             interval_remaining_pct,
             weekly_remaining_pct,
+            interval_remains_ms,
+            weekly_remains_ms,
             captured_at: Instant::now(),
         })
     }
@@ -151,13 +201,114 @@ fn finite_f64(value: Option<&serde_json::Value>) -> Option<f64> {
     None
 }
 
-fn fold_min(acc: Option<f64>, next: Option<f64>) -> Option<f64> {
+fn fold_paired_min(
+    acc: Option<(f64, Option<u64>)>,
+    pct: Option<f64>,
+    remains_ms: Option<u64>,
+) -> Option<(f64, Option<u64>)> {
+    let Some(next_pct) = pct else {
+        return acc;
+    };
+    match acc {
+        None => Some((next_pct, remains_ms)),
+        Some((acc_pct, acc_ms)) => {
+            if next_pct < acc_pct {
+                Some((next_pct, remains_ms))
+            } else if next_pct > acc_pct {
+                Some((acc_pct, acc_ms))
+            } else {
+                // On exact percentage tie, keep the larger/more conservative
+                // countdown (or None if either entry lacks one) so taper floors
+                // never fire prematurely.
+                let tied_ms = match (acc_ms, remains_ms) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (None, _) | (_, None) => None,
+                };
+                Some((acc_pct, tied_ms))
+            }
+        }
+    }
+}
+
+fn fold_min_u64(acc: Option<u64>, next: Option<u64>) -> Option<u64> {
     match (acc, next) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
     }
+}
+
+const MIN_PLAUSIBLE_EPOCH_MS: u64 = 1_000_000_000_000;
+
+fn parse_ms_u64(value: Option<&serde_json::Value>) -> Option<u64> {
+    let val = value?;
+    let parsed = if let Some(n) = val.as_u64() {
+        Some(n)
+    } else if let Some(n) = val.as_i64() {
+        (n > 0).then_some(n as u64)
+    } else if let Some(n) = val.as_f64() {
+        if n.is_finite() && n > 0.0 && n <= u64::MAX as f64 {
+            Some(n.round() as u64)
+        } else {
+            None
+        }
+    } else if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<u64>() {
+            Some(n)
+        } else if let Ok(n) = trimmed.parse::<f64>() {
+            if n.is_finite() && n > 0.0 && n <= u64::MAX as f64 {
+                Some(n.round() as u64)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    parsed.filter(|&n| n > 0)
+}
+
+fn current_unix_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+}
+
+fn end_time_remains_ms(value: Option<&serde_json::Value>) -> Option<u64> {
+    let end_ms = parse_ms_u64(value)?;
+    if end_ms < MIN_PLAUSIBLE_EPOCH_MS {
+        tracing::debug!(
+            end_ms,
+            min_epoch_ms = MIN_PLAUSIBLE_EPOCH_MS,
+            "Ignoring implausible end_time below epoch-ms threshold (likely epoch seconds)"
+        );
+        return None;
+    }
+    let now_ms = current_unix_ms()?;
+    if end_ms <= now_ms {
+        tracing::debug!(
+            end_ms,
+            now_ms,
+            "Ignoring stale end_time at or before current unix time"
+        );
+        return None;
+    }
+    Some(end_ms - now_ms)
+}
+
+fn extract_entry_times(entry: &serde_json::Value) -> (Option<u64>, Option<u64>) {
+    let interval_ms = parse_ms_u64(entry.get("remains_time"))
+        .or_else(|| parse_ms_u64(entry.get("interval_remains_ms")))
+        .or_else(|| end_time_remains_ms(entry.get("end_time")));
+    let weekly_ms = parse_ms_u64(entry.get("weekly_remains_time"))
+        .or_else(|| parse_ms_u64(entry.get("weekly_remains_ms")))
+        .or_else(|| end_time_remains_ms(entry.get("weekly_end_time")));
+    (interval_ms, weekly_ms)
 }
 
 fn extract_entry_percentages(entry: &serde_json::Value) -> (Option<f64>, Option<f64>) {
@@ -550,6 +701,8 @@ mod tests {
             QuotaSnapshot {
                 interval_remaining_pct: Some(15.0),
                 weekly_remaining_pct: Some(20.0),
+                interval_remains_ms: None,
+                weekly_remains_ms: None,
                 captured_at: old_instant,
             },
         );
@@ -562,6 +715,8 @@ mod tests {
             QuotaSnapshot {
                 interval_remaining_pct: Some(75.0),
                 weekly_remaining_pct: Some(80.0),
+                interval_remains_ms: None,
+                weekly_remains_ms: None,
                 captured_at: Instant::now(),
             },
         );
@@ -668,6 +823,282 @@ mod tests {
             .expect("live string-percent payload should parse");
         assert!((snap.interval_remaining_pct.unwrap() - 90.0).abs() < 1e-9);
         assert!((snap.weekly_remaining_pct.unwrap() - 79.0).abs() < 1e-9);
+        assert_eq!(snap.interval_remains_ms, None);
+        assert_eq!(snap.weekly_remains_ms, None);
+    }
+
+    #[test]
+    fn parse_live_minimax_captures_remains_time_and_end_time_fallback() {
+        let now_ms = current_unix_ms().expect("unix time");
+        let future_end = now_ms + 3_600_000;
+        let payload = json!({
+            "model_remains": [
+                {
+                    "model_name": "general",
+                    "current_interval_used_percent": 30.0,
+                    "current_weekly_used_percent": 20.0,
+                    "remains_time": 1_800_000,
+                    "end_time": future_end,
+                    "weekly_remains_time": 172_800_000,
+                    "weekly_end_time": now_ms + 200_000_000
+                },
+                {
+                    "model_name": "video",
+                    "current_interval_used_percent": 100.0,
+                    "remains_time": 10
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let snap = QuotaTracker::parse_minimax_remains_percent(&payload).expect("valid payload");
+        assert_eq!(snap.interval_remains_ms, Some(1_800_000));
+        assert_eq!(snap.weekly_remains_ms, Some(172_800_000));
+
+        // When remains_time is absent or invalid, fall back to end_time - now_ms, clamped at 0.
+        let fallback_payload = json!({
+            "model_remains": [
+                {
+                    "model_name": "general",
+                    "current_interval_used_percent": 25.0,
+                    "current_weekly_used_percent": 15.0,
+                    "remains_time": -10,
+                    "end_time": now_ms + 600_000,
+                    "weekly_remains_time": "not-a-number",
+                    "weekly_end_time": now_ms.saturating_sub(5_000)
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let fallback = QuotaTracker::parse_minimax_remains_percent(&fallback_payload)
+            .expect("fallback payload");
+        let int_ms = fallback.interval_remains_ms.expect("end_time fallback");
+        assert!(
+            (590_000..=600_000).contains(&int_ms),
+            "expected ~600_000ms, got {int_ms}"
+        );
+        assert_eq!(fallback.weekly_remains_ms, None);
+
+        // Multiple non-general entries keep the interval countdown paired with
+        // the lowest remaining percentage (60% -> 900_000ms), while dimensions
+        // without percentages still fold countdowns.
+        let multi = json!({
+            "model_remains": [
+                {
+                    "model_name": "MiniMax-M4",
+                    "current_interval_remaining_percent": 60.0,
+                    "remains_time": 900_000,
+                    "weekly_remains_time": 50_000_000
+                },
+                {
+                    "model_name": "MiniMax-M3.1-Flash",
+                    "current_interval_remaining_percent": 80.0,
+                    "remains_time": 300_000,
+                    "weekly_remains_time": 80_000_000
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let folded = QuotaTracker::parse_minimax_remains_percent(&multi).expect("folded payload");
+        assert_eq!(folded.interval_remains_ms, Some(900_000));
+        assert_eq!(folded.weekly_remains_ms, Some(50_000_000));
+    }
+
+    #[test]
+    fn parse_minimax_pairs_lowest_pct_with_its_own_remains_ms() {
+        let three_hours_ms = 3 * 3_600_000;
+        let one_minute_ms = 60_000;
+        let forty_eight_hours_ms = 48 * 3_600_000;
+        let five_minutes_ms = 5 * 60_000;
+
+        let entry_a = json!({
+            "model_name": "MiniMax-M4",
+            "current_interval_remaining_percent": 10.0,
+            "remains_time": three_hours_ms,
+            "current_weekly_remaining_percent": 15.0,
+            "weekly_remains_time": forty_eight_hours_ms
+        });
+        let entry_b = json!({
+            "model_name": "MiniMax-M3.1-Flash",
+            "current_interval_remaining_percent": 90.0,
+            "remains_time": one_minute_ms,
+            "current_weekly_remaining_percent": 85.0,
+            "weekly_remains_time": five_minutes_ms
+        });
+
+        for entries in [[entry_a.clone(), entry_b.clone()], [entry_b, entry_a]] {
+            let payload = json!({
+                "model_remains": entries,
+                "base_resp": {"status_code": 0}
+            });
+            let snap =
+                QuotaTracker::parse_minimax_remains_percent(&payload).expect("paired payload");
+            assert_eq!(snap.interval_remaining_pct, Some(10.0));
+            assert_eq!(snap.interval_remains_ms, Some(three_hours_ms));
+            assert_eq!(snap.weekly_remaining_pct, Some(15.0));
+            assert_eq!(snap.weekly_remains_ms, Some(forty_eight_hours_ms));
+        }
+
+        // Exact percentage tie keeps the larger (more conservative) remains_ms.
+        let tie_larger = json!({
+            "model_remains": [
+                {
+                    "model_name": "MiniMax-M4",
+                    "current_interval_remaining_percent": 10.0,
+                    "remains_time": one_minute_ms,
+                    "current_weekly_remaining_percent": 20.0,
+                    "weekly_remains_time": five_minutes_ms
+                },
+                {
+                    "model_name": "MiniMax-M3.1-Flash",
+                    "current_interval_remaining_percent": 10.0,
+                    "remains_time": three_hours_ms,
+                    "current_weekly_remaining_percent": 20.0,
+                    "weekly_remains_time": forty_eight_hours_ms
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let tied = QuotaTracker::parse_minimax_remains_percent(&tie_larger).expect("tied payload");
+        assert_eq!(tied.interval_remaining_pct, Some(10.0));
+        assert_eq!(tied.interval_remains_ms, Some(three_hours_ms));
+        assert_eq!(tied.weekly_remaining_pct, Some(20.0));
+        assert_eq!(tied.weekly_remains_ms, Some(forty_eight_hours_ms));
+
+        // Exact percentage tie where either lacks remains_ms resolves to None.
+        let tie_missing = json!({
+            "model_remains": [
+                {
+                    "model_name": "MiniMax-M4",
+                    "current_interval_remaining_percent": 10.0,
+                    "current_weekly_remaining_percent": 20.0,
+                    "weekly_remains_time": five_minutes_ms
+                },
+                {
+                    "model_name": "MiniMax-M3.1-Flash",
+                    "current_interval_remaining_percent": 10.0,
+                    "remains_time": one_minute_ms,
+                    "current_weekly_remaining_percent": 20.0
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let tied_none = QuotaTracker::parse_minimax_remains_percent(&tie_missing)
+            .expect("tie missing remains_ms");
+        assert_eq!(tied_none.interval_remaining_pct, Some(10.0));
+        assert_eq!(tied_none.interval_remains_ms, None);
+        assert_eq!(tied_none.weekly_remaining_pct, Some(20.0));
+        assert_eq!(tied_none.weekly_remains_ms, None);
+
+        // Lowest pct lacking remains_ms does not adopt remains_ms from a higher-pct entry.
+        let lowest_missing_ms = json!({
+            "model_remains": [
+                {
+                    "model_name": "MiniMax-M4",
+                    "current_interval_remaining_percent": 10.0,
+                    "current_weekly_remaining_percent": 15.0
+                },
+                {
+                    "model_name": "MiniMax-M3.1-Flash",
+                    "current_interval_remaining_percent": 90.0,
+                    "remains_time": one_minute_ms,
+                    "current_weekly_remaining_percent": 85.0,
+                    "weekly_remains_time": five_minutes_ms
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let no_leak = QuotaTracker::parse_minimax_remains_percent(&lowest_missing_ms)
+            .expect("lowest pct without remains_ms");
+        assert_eq!(no_leak.interval_remaining_pct, Some(10.0));
+        assert_eq!(no_leak.interval_remains_ms, None);
+        assert_eq!(no_leak.weekly_remaining_pct, Some(15.0));
+        assert_eq!(no_leak.weekly_remains_ms, None);
+    }
+
+    #[test]
+    fn parse_live_captured_remains_percent_and_rejects_zero_and_epoch_seconds() {
+        // Verbatim live-captured MiniMax remains_percent timing shape (2026-12-10, HTTP 200).
+        let live_payload = json!({
+            "model_remains": [
+                {
+                    "model_name": "general",
+                    "start_time": 1_796_878_800_000_u64,
+                    "end_time": 1_796_896_800_000_u64,
+                    "remains_time": 1_629_111_u64,
+                    "weekly_start_time": 1_796_601_600_000_u64,
+                    "weekly_end_time": 1_797_206_400_000_u64,
+                    "weekly_remains_time": 311_229_111_u64,
+                    "current_interval_used_percent": 12.0,
+                    "current_weekly_used_percent": 35.0
+                }
+            ],
+            "base_resp": {"status_code": 0, "status_msg": "success"}
+        });
+        let live_snap = QuotaTracker::parse_minimax_remains_percent(&live_payload)
+            .expect("live capture must parse");
+        assert_eq!(live_snap.interval_remains_ms, Some(1_629_111));
+        assert_eq!(live_snap.weekly_remains_ms, Some(311_229_111));
+        assert!((live_snap.interval_remaining_pct.unwrap() - 88.0).abs() < 1e-9);
+        assert!((live_snap.weekly_remaining_pct.unwrap() - 65.0).abs() < 1e-9);
+
+        // Zero sentinel in remains_time / weekly_remains_time must resolve to None.
+        assert_eq!(parse_ms_u64(Some(&json!(0))), None);
+        assert_eq!(parse_ms_u64(Some(&json!("0"))), None);
+        assert_eq!(parse_ms_u64(Some(&json!(0.4))), None);
+        let zero_sentinel = json!({
+            "model_remains": [
+                {
+                    "model_name": "general",
+                    "current_interval_remaining_percent": 50.0,
+                    "remains_time": 0,
+                    "weekly_remains_time": 0
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let zero_snap = QuotaTracker::parse_minimax_remains_percent(&zero_sentinel)
+            .expect("zero sentinel payload still parses percentages");
+        assert_eq!(zero_snap.interval_remains_ms, None);
+        assert_eq!(zero_snap.weekly_remains_ms, None);
+
+        // Epoch-seconds end_time (< 1e12) must return None instead of Some(0).
+        assert_eq!(end_time_remains_ms(Some(&json!(1_796_896_800_u64))), None);
+        let epoch_secs_payload = json!({
+            "model_remains": [
+                {
+                    "model_name": "general",
+                    "current_interval_remaining_percent": 50.0,
+                    "end_time": 1_796_896_800_u64,
+                    "weekly_end_time": 1_797_206_400_u64
+                }
+            ],
+            "base_resp": {"status_code": 0}
+        });
+        let epoch_secs_snap = QuotaTracker::parse_minimax_remains_percent(&epoch_secs_payload)
+            .expect("epoch-seconds payload parses percentages");
+        assert_eq!(epoch_secs_snap.interval_remains_ms, None);
+        assert_eq!(epoch_secs_snap.weekly_remains_ms, None);
+    }
+
+    #[test]
+    fn effective_remains_ms_decays_smoothly_and_saturates_at_zero() {
+        let snap = QuotaSnapshot {
+            interval_remaining_pct: Some(50.0),
+            weekly_remaining_pct: Some(80.0),
+            interval_remains_ms: Some(120_000),
+            weekly_remains_ms: Some(10_000),
+            captured_at: Instant::now() - Duration::from_secs(30),
+        };
+        let eff_int = snap.effective_interval_remains_ms().expect("interval ms");
+        assert!(
+            (85_000..=90_000).contains(&eff_int),
+            "expected ~90_000ms after 30s elapsed, got {eff_int}"
+        );
+        assert_eq!(snap.effective_weekly_remains_ms(), Some(0));
+
+        let without_times = QuotaSnapshot::new(Some(50.0), Some(80.0));
+        assert_eq!(without_times.effective_interval_remains_ms(), None);
+        assert_eq!(without_times.effective_weekly_remains_ms(), None);
     }
 
     #[test]
@@ -680,6 +1111,8 @@ mod tests {
                 QuotaSnapshot {
                     interval_remaining_pct: Some(50.0),
                     weekly_remaining_pct: Some(60.0),
+                    interval_remains_ms: None,
+                    weekly_remains_ms: None,
                     captured_at: now,
                 },
             );

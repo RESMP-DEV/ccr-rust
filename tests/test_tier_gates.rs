@@ -183,6 +183,27 @@ async fn spawn_remains_percent_server(
 }
 
 fn load_config(zai_url: &str, minimax_url: &str, quota_url: &str) -> ccr_rust::config::Config {
+    load_config_with_gate(
+        zai_url,
+        minimax_url,
+        quota_url,
+        json!({
+            "maxPromptTokens": 200,
+            "quotaSource": "minimax_plan",
+            "minIntervalRemainingPct": 50.0,
+            "bypassOnDirect": true,
+            "bypassOnStrict": true,
+            "promoteToFront": true
+        }),
+    )
+}
+
+fn load_config_with_gate(
+    zai_url: &str,
+    minimax_url: &str,
+    quota_url: &str,
+    m4_gate: Value,
+) -> ccr_rust::config::Config {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     let config_json = json!({
@@ -219,14 +240,7 @@ fn load_config(zai_url: &str, minimax_url: &str, quota_url: &str) -> ccr_rust::c
                 }
             },
             "tierGates": {
-                "minimax,MiniMax-M4": {
-                    "maxPromptTokens": 200,
-                    "quotaSource": "minimax_plan",
-                    "minIntervalRemainingPct": 50.0,
-                    "bypassOnDirect": true,
-                    "bypassOnStrict": true,
-                    "promoteToFront": true
-                }
+                "minimax,MiniMax-M4": m4_gate
             }
         },
         "API_TIMEOUT_MS": 5000
@@ -507,4 +521,350 @@ async fn promote_to_front_moves_m4_ahead_of_healthy_zai() {
     );
     assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
     assert_eq!(m31_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn rollover_taper_e2e_gates_far_from_reset_and_admits_near_reset() {
+    if skip_if_localhost_bind_unavailable(
+        "rollover_taper_e2e_gates_far_from_reset_and_admits_near_reset",
+    ) {
+        return;
+    }
+    let gate = json!({
+        "quotaSource": "minimax_plan",
+        "minIntervalRemainingPct": 50.0,
+        "intervalResetTaperWindowMs": 5_400_000,
+        "minIntervalRemainingPctAtReset": 10.0,
+        "promoteToFront": false
+    });
+
+    // 3h before reset: 35% < 50% -> M4 gated out, M3.1-Flash serves.
+    let (zai_url, _) = spawn_zai_429_upstream().await;
+    let (minimax_url, m4_hits_far, m31_hits_far) = spawn_minimax_upstream().await;
+    let (quota_url_far, _, _) = spawn_remains_percent_server(
+        StatusCode::OK,
+        json!({
+            "base_resp": {"status_code": 0},
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_used_percent": 65.0,
+                "current_weekly_used_percent": 20.0,
+                "remains_time": 10_800_000
+            }]
+        }),
+    )
+    .await;
+    let (app_far, tracker_far) = build_app_with_pollers(load_config_with_gate(
+        &zai_url,
+        &minimax_url,
+        &quota_url_far,
+        gate.clone(),
+    ));
+    wait_for_snapshot(&tracker_far, "minimax_plan").await;
+
+    let (status, body) = send_message(&app_far, "claude-sonnet-4-6", "short prompt").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "M31_SERVED");
+    assert_eq!(m4_hits_far.load(Ordering::SeqCst), 0);
+    assert_eq!(m31_hits_far.load(Ordering::SeqCst), 1);
+
+    // 20m before reset (inside 90m taper window): floor ≈ 18.89% -> 35% allowed, M4 serves.
+    let (zai_url_near, _) = spawn_zai_429_upstream().await;
+    let (minimax_url_near, m4_hits_near, m31_hits_near) = spawn_minimax_upstream().await;
+    let (quota_url_near, _, _) = spawn_remains_percent_server(
+        StatusCode::OK,
+        json!({
+            "base_resp": {"status_code": 0},
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_used_percent": 65.0,
+                "current_weekly_used_percent": 20.0,
+                "remains_time": 1_200_000
+            }]
+        }),
+    )
+    .await;
+    let (app_near, tracker_near) = build_app_with_pollers(load_config_with_gate(
+        &zai_url_near,
+        &minimax_url_near,
+        &quota_url_near,
+        gate,
+    ));
+    wait_for_snapshot(&tracker_near, "minimax_plan").await;
+
+    let (status, body) = send_message(&app_near, "claude-sonnet-4-6", "short prompt").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "M4_SERVED");
+    assert_eq!(m4_hits_near.load(Ordering::SeqCst), 1);
+    assert_eq!(m31_hits_near.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn split_promote_vs_fallback_e2e_routes_across_all_three_bands() {
+    if skip_if_localhost_bind_unavailable(
+        "split_promote_vs_fallback_e2e_routes_across_all_three_bands",
+    ) {
+        return;
+    }
+    let gate = json!({
+        "quotaSource": "minimax_plan",
+        "minIntervalRemainingPct": 20.0,
+        "promoteMinIntervalRemainingPct": 60.0,
+        "promoteToFront": true
+    });
+
+    // Band 1 (65%): promotes M4 ahead of healthy Z.AI.
+    let (zai_url, zai_hits) = spawn_zai_ok_upstream().await;
+    let (minimax_url, m4_hits, _) = spawn_minimax_upstream().await;
+    let (quota_url, _, _) = spawn_remains_percent_server(
+        StatusCode::OK,
+        json!({
+            "base_resp": {"status_code": 0},
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_remaining_percent": 65.0,
+                "current_weekly_remaining_percent": 90.0
+            }]
+        }),
+    )
+    .await;
+    let (app, tracker) = build_app_with_pollers(load_config_with_gate(
+        &zai_url,
+        &minimax_url,
+        &quota_url,
+        gate.clone(),
+    ));
+    wait_for_snapshot(&tracker, "minimax_plan").await;
+    let (status, body) = send_message(&app, "claude-sonnet-4-6", "short prompt").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "M4_SERVED");
+    assert_eq!(zai_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
+
+    // Band 2a (35% + healthy Z.AI): does NOT promote ahead of Z.AI.
+    let (zai_url2, zai_hits2) = spawn_zai_ok_upstream().await;
+    let (minimax_url2, m4_hits2, _) = spawn_minimax_upstream().await;
+    let (quota_url2, _, _) = spawn_remains_percent_server(
+        StatusCode::OK,
+        json!({
+            "base_resp": {"status_code": 0},
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_remaining_percent": 35.0,
+                "current_weekly_remaining_percent": 90.0
+            }]
+        }),
+    )
+    .await;
+    let (app2, tracker2) = build_app_with_pollers(load_config_with_gate(
+        &zai_url2,
+        &minimax_url2,
+        &quota_url2,
+        gate.clone(),
+    ));
+    wait_for_snapshot(&tracker2, "minimax_plan").await;
+    let (status, body) = send_message(&app2, "claude-sonnet-4-6", "short prompt").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "ZAI_SERVED");
+    assert_eq!(zai_hits2.load(Ordering::SeqCst), 1);
+    assert_eq!(m4_hits2.load(Ordering::SeqCst), 0);
+
+    // Band 2b (35% + Z.AI 429): M4 remains eligible as fallback behind Z.AI and serves!
+    let (zai_429_url, zai_429_hits) = spawn_zai_429_upstream().await;
+    let (minimax_url3, m4_hits3, m31_hits3) = spawn_minimax_upstream().await;
+    let (app3, tracker3) = build_app_with_pollers(load_config_with_gate(
+        &zai_429_url,
+        &minimax_url3,
+        &quota_url2,
+        gate.clone(),
+    ));
+    wait_for_snapshot(&tracker3, "minimax_plan").await;
+    let (status, body) = send_message(&app3, "claude-sonnet-4-6", "short prompt").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "M4_SERVED");
+    assert_eq!(zai_429_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(m4_hits3.load(Ordering::SeqCst), 1);
+    assert_eq!(m31_hits3.load(Ordering::SeqCst), 0);
+
+    // Band 3 (10% + Z.AI 429): M4 is gated out completely -> M3.1-Flash serves.
+    let (zai_429_url4, _) = spawn_zai_429_upstream().await;
+    let (minimax_url4, m4_hits4, m31_hits4) = spawn_minimax_upstream().await;
+    let (quota_url4, _, _) = spawn_remains_percent_server(
+        StatusCode::OK,
+        json!({
+            "base_resp": {"status_code": 0},
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_remaining_percent": 10.0,
+                "current_weekly_remaining_percent": 90.0
+            }]
+        }),
+    )
+    .await;
+    let (app4, tracker4) = build_app_with_pollers(load_config_with_gate(
+        &zai_429_url4,
+        &minimax_url4,
+        &quota_url4,
+        gate,
+    ));
+    wait_for_snapshot(&tracker4, "minimax_plan").await;
+    let (status, body) = send_message(&app4, "claude-sonnet-4-6", "short prompt").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "M31_SERVED");
+    assert_eq!(m4_hits4.load(Ordering::SeqCst), 0);
+    assert_eq!(m31_hits4.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn headroom_scaled_max_prompt_tokens_e2e_expands_only_at_high_headroom() {
+    if skip_if_localhost_bind_unavailable(
+        "headroom_scaled_max_prompt_tokens_e2e_expands_only_at_high_headroom",
+    ) {
+        return;
+    }
+    let gate = json!({
+        "maxPromptTokens": 200,
+        "maxPromptTokensAtFullQuota": 1200,
+        "quotaSource": "minimax_plan",
+        "minIntervalRemainingPct": 50.0,
+        "promoteToFront": false
+    });
+    let medium_prompt = "token ".repeat(600);
+
+    // 55% interval -> ceiling = 200 + 1000*(5/50) = 300 -> medium_prompt gated out -> M3.1-Flash.
+    let (zai_url, _) = spawn_zai_429_upstream().await;
+    let (minimax_url, m4_hits, m31_hits) = spawn_minimax_upstream().await;
+    let (quota_url, _, _) = spawn_remains_percent_server(
+        StatusCode::OK,
+        json!({
+            "base_resp": {"status_code": 0},
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_remaining_percent": 55.0,
+                "current_weekly_remaining_percent": 90.0
+            }]
+        }),
+    )
+    .await;
+    let (app, tracker) = build_app_with_pollers(load_config_with_gate(
+        &zai_url,
+        &minimax_url,
+        &quota_url,
+        gate.clone(),
+    ));
+    wait_for_snapshot(&tracker, "minimax_plan").await;
+    let (status, body) = send_message(&app, "claude-sonnet-4-6", &medium_prompt).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "M31_SERVED");
+    assert_eq!(m4_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(m31_hits.load(Ordering::SeqCst), 1);
+
+    // 95% interval + 80% weekly -> ceiling = 200 + 1000*(45/50) = 1100 -> medium_prompt admitted -> M4.
+    let (zai_url2, _) = spawn_zai_429_upstream().await;
+    let (minimax_url2, m4_hits2, m31_hits2) = spawn_minimax_upstream().await;
+    let (quota_url2, _, _) = spawn_remains_percent_server(
+        StatusCode::OK,
+        json!({
+            "base_resp": {"status_code": 0},
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_remaining_percent": 95.0,
+                "current_weekly_remaining_percent": 80.0
+            }]
+        }),
+    )
+    .await;
+    let (app2, tracker2) = build_app_with_pollers(load_config_with_gate(
+        &zai_url2,
+        &minimax_url2,
+        &quota_url2,
+        gate,
+    ));
+    wait_for_snapshot(&tracker2, "minimax_plan").await;
+    let (status, body) = send_message(&app2, "claude-sonnet-4-6", &medium_prompt).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "M4_SERVED");
+    assert_eq!(m4_hits2.load(Ordering::SeqCst), 1);
+    assert_eq!(m31_hits2.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn utc_window_override_e2e_enforces_peak_vs_offpeak_even_on_direct_pin() {
+    if skip_if_localhost_bind_unavailable(
+        "utc_window_override_e2e_enforces_peak_vs_offpeak_even_on_direct_pin",
+    ) {
+        return;
+    }
+    let now_hour = ((std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 3600)
+        % 24) as u8;
+
+    let (quota_url, _, _) = spawn_remains_percent_server(
+        StatusCode::OK,
+        json!({
+            "base_resp": {"status_code": 0},
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_remaining_percent": 25.0,
+                "current_weekly_remaining_percent": 80.0
+            }]
+        }),
+    )
+    .await;
+
+    // Case 1: Active 2-hour window covering now_hour relaxes floor to 10% -> direct pin hits M4.
+    let (zai_url_offpeak, zai_hits_offpeak) = spawn_zai_ok_upstream().await;
+    let (minimax_url_offpeak, m4_hits_offpeak, _) = spawn_minimax_upstream().await;
+    let offpeak_gate = json!({
+        "quotaSource": "minimax_plan",
+        "minIntervalRemainingPct": 35.0,
+        "bypassOnDirect": false,
+        "windowOverrides": [{
+            "startHourUtc": now_hour,
+            "endHourUtc": (now_hour + 2) % 24,
+            "minIntervalRemainingPct": 10.0
+        }]
+    });
+    let (app_offpeak, tracker_offpeak) = build_app_with_pollers(load_config_with_gate(
+        &zai_url_offpeak,
+        &minimax_url_offpeak,
+        &quota_url,
+        offpeak_gate,
+    ));
+    wait_for_snapshot(&tracker_offpeak, "minimax_plan").await;
+    let (status, body) = send_message(&app_offpeak, "minimax,MiniMax-M4", "short prompt").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "M4_SERVED");
+    assert_eq!(m4_hits_offpeak.load(Ordering::SeqCst), 1);
+    assert_eq!(zai_hits_offpeak.load(Ordering::SeqCst), 0);
+
+    // Case 2: Override covers future hours only -> base peak floor 35% + bypassOnDirect=false
+    // gates out direct pin minimax,MiniMax-M4 at 25% -> falls back to Z.AI.
+    let (zai_url_peak, zai_hits_peak) = spawn_zai_ok_upstream().await;
+    let (minimax_url_peak, m4_hits_peak, _) = spawn_minimax_upstream().await;
+    let peak_gate = json!({
+        "quotaSource": "minimax_plan",
+        "minIntervalRemainingPct": 35.0,
+        "bypassOnDirect": false,
+        "windowOverrides": [{
+            "startHourUtc": (now_hour + 3) % 24,
+            "endHourUtc": (now_hour + 5) % 24,
+            "minIntervalRemainingPct": 10.0
+        }]
+    });
+    let (app_peak, tracker_peak) = build_app_with_pollers(load_config_with_gate(
+        &zai_url_peak,
+        &minimax_url_peak,
+        &quota_url,
+        peak_gate,
+    ));
+    wait_for_snapshot(&tracker_peak, "minimax_plan").await;
+    let (status, body) = send_message(&app_peak, "minimax,MiniMax-M4", "short prompt").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "ZAI_SERVED");
+    assert_eq!(m4_hits_peak.load(Ordering::SeqCst), 0);
+    assert_eq!(zai_hits_peak.load(Ordering::SeqCst), 1);
 }
