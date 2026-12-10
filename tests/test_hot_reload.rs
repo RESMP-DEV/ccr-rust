@@ -5,7 +5,7 @@
 //! atomic fail-closed validation/auth-invariant rejection, boot-only diff
 //! warnings, `QuotaPollerSupervisor` stop/prune/respawn, and Unix `SIGHUP`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,14 +23,15 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 use tokio_stream::wrappers::ReceiverStream;
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tower_http::cors::CorsLayer;
 
 use ccr_rust::config::Config;
-use ccr_rust::reload::{
-    handle_admin_reload, spawn_sighup_handler, ReloadCoordinator, ReloadReport,
-};
+#[cfg(unix)]
+use ccr_rust::reload::spawn_sighup_handler;
+use ccr_rust::reload::{handle_admin_reload, ReloadCoordinator, ReloadReport};
 use ccr_rust::router::{handle_messages, list_models, require_client_auth, AppState};
 
 fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
@@ -461,6 +462,47 @@ async fn failed_reload_preserves_prior_policy_and_auth_invariant_fails_closed() 
 }
 
 #[tokio::test]
+async fn missing_config_file_returns_500_io_error_and_preserves_prior_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let cfg = json!({
+        "Providers": [{
+            "name": "mock",
+            "api_base_url": "http://127.0.0.1:9",
+            "api_key": "upstream-key",
+            "models": ["model-v1"]
+        }],
+        "Router": {"default": "mock,model-v1"}
+    });
+    write_json_atomic(&config_path, &cfg);
+
+    let config = Config::from_file(config_path.to_str().unwrap()).unwrap();
+    let state = AppState::from_config(config).unwrap();
+    let coordinator = Arc::new(ReloadCoordinator::new(config_path.clone(), state.clone()));
+    let local_app = build_local_router(state.clone(), coordinator.clone());
+
+    std::fs::remove_file(&config_path).unwrap();
+
+    let resp = local_app
+        .oneshot(Request::post("/admin/reload").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["error"]["type"], "reload_error");
+    assert_eq!(body["error"]["kind"], "io_error");
+    assert_eq!(coordinator.generation(), 0);
+    assert_eq!(state.policy().config.backend_tiers(), vec!["mock,model-v1"]);
+
+    coordinator.shutdown().await;
+}
+
+#[tokio::test]
 async fn boot_only_diff_returns_200_with_warnings_and_clears_on_revert() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
@@ -775,10 +817,6 @@ async fn sighup_handler_registers_cancels_cleanly_and_live_binary_reloads_on_sig
     }
 
     // Also exercise a real OS SIGHUP + SIGTERM cycle against an isolated ccr-rust child process.
-    let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe_listener.local_addr().unwrap().port();
-    drop(probe_listener);
-
     struct ChildGuard(Option<std::process::Child>);
     impl Drop for ChildGuard {
         fn drop(&mut self) {
@@ -789,39 +827,77 @@ async fn sighup_handler_registers_cancels_cleanly_and_live_binary_reloads_on_sig
         }
     }
 
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_ccr-rust"))
-        .arg("--config")
-        .arg(config_path.to_str().unwrap())
-        .arg("start")
-        .arg("--host")
-        .arg("127.0.0.1")
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--shutdown-timeout")
-        .arg("5")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn ccr-rust child process");
-    let pid = child.id() as libc::pid_t;
-    let mut guard = ChildGuard(Some(child));
-
     let client = reqwest::Client::new();
-    let base_url = format!("http://127.0.0.1:{port}");
-    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Ok(resp) = client.get(format!("{base_url}/health")).send().await {
-            if resp.status() == StatusCode::OK {
+    let stderr_path = dir.path().join("child.stderr.log");
+    let read_stderr = || {
+        std::fs::read_to_string(&stderr_path)
+            .unwrap_or_else(|e| format!("<failed to read {}: {e}>", stderr_path.display()))
+    };
+
+    let (mut guard, port, pid) = {
+        let mut started = None;
+        for attempt in 1..=3 {
+            let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = probe_listener.local_addr().unwrap().port();
+            drop(probe_listener);
+
+            let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+            let child = std::process::Command::new(env!("CARGO_BIN_EXE_ccr-rust"))
+                .arg("--config")
+                .arg(config_path.to_str().unwrap())
+                .arg("start")
+                .arg("--host")
+                .arg("127.0.0.1")
+                .arg("--port")
+                .arg(port.to_string())
+                .arg("--shutdown-timeout")
+                .arg("5")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::from(stderr_file))
+                .spawn()
+                .expect("spawn ccr-rust child process");
+            let pid = child.id() as libc::pid_t;
+            let mut guard = ChildGuard(Some(child));
+
+            let base_url = format!("http://127.0.0.1:{port}");
+            let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut healthy = false;
+            let mut exited_early = None;
+            loop {
+                if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
+                    exited_early = Some(status);
+                    break;
+                }
+                if let Ok(resp) = client.get(format!("{base_url}/health")).send().await {
+                    if resp.status() == StatusCode::OK {
+                        healthy = true;
+                        break;
+                    }
+                }
+                if tokio::time::Instant::now() >= ready_deadline {
+                    break;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+            if healthy {
+                started = Some((guard, port, pid));
                 break;
             }
+            let stderr_tail = read_stderr();
+            if exited_early.is_some() && attempt < 3 {
+                eprintln!(
+                    "attempt {attempt} exited early ({exited_early:?}) on port {port}; retrying. stderr:\n{stderr_tail}"
+                );
+                continue;
+            }
+            panic!(
+                "ccr-rust child failed to become healthy on {base_url} (attempt {attempt}, exited_early={exited_early:?}). stderr:\n{stderr_tail}"
+            );
         }
-        assert!(
-            tokio::time::Instant::now() < ready_deadline,
-            "ccr-rust child failed to become healthy on {base_url}"
-        );
-        sleep(Duration::from_millis(25)).await;
-    }
+        started.expect("child should become healthy within 3 attempts")
+    };
 
+    let base_url = format!("http://127.0.0.1:{port}");
     let models_v1 = client
         .get(format!("{base_url}/v1/models"))
         .send()
@@ -861,7 +937,8 @@ async fn sighup_handler_registers_cancels_cleanly_and_live_binary_reloads_on_sig
         }
         assert!(
             tokio::time::Instant::now() < reload_deadline,
-            "child did not serve reloaded model-v2 after SIGHUP; last body: {body}"
+            "child did not serve reloaded model-v2 after SIGHUP; last body: {body}\nstderr:\n{}",
+            read_stderr()
         );
         sleep(Duration::from_millis(25)).await;
     }
@@ -875,7 +952,7 @@ async fn sighup_handler_registers_cancels_cleanly_and_live_binary_reloads_on_sig
         .unwrap();
     assert!(
         status.success(),
-        "expected clean SIGTERM exit, got {status}"
+        "expected clean SIGTERM exit, got {status}; stderr:\n{}",
+        read_stderr()
     );
-    let _: PathBuf = config_path;
 }

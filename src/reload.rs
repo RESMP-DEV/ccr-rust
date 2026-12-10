@@ -56,6 +56,10 @@ pub struct ReloadReport {
 /// Serialized hot-reload coordinator shared between `SIGHUP`, `POST /admin/reload`,
 /// and graceful server shutdown.
 pub struct ReloadCoordinator {
+    inner: Arc<ReloadInner>,
+}
+
+struct ReloadInner {
     config_path: PathBuf,
     state: AppState,
     reload_lock: Mutex<()>,
@@ -72,22 +76,24 @@ impl ReloadCoordinator {
             QuotaPollerSupervisor::spawn(&policy.config, state.quota_tracker.clone())
         };
         Self {
-            config_path,
-            state,
-            reload_lock: Mutex::new(()),
-            generation: AtomicU64::new(0),
-            quota_supervisor: Mutex::new(Some(initial_supervisor)),
+            inner: Arc::new(ReloadInner {
+                config_path,
+                state,
+                reload_lock: Mutex::new(()),
+                generation: AtomicU64::new(0),
+                quota_supervisor: Mutex::new(Some(initial_supervisor)),
+            }),
         }
     }
 
     /// Return the resolved config path watched by this coordinator.
     pub fn config_path(&self) -> &Path {
-        &self.config_path
+        &self.inner.config_path
     }
 
     /// Return the current successful reload generation counter (0 at boot).
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.inner.generation.load(Ordering::Acquire)
     }
 
     /// Reload configuration from disk, atomically swap `AppState.policy`,
@@ -96,7 +102,28 @@ impl ReloadCoordinator {
     /// Any disk, parse, validation, build-support, or auth-invariant error fails
     /// closed before mutating `ArcSwap<RuntimePolicy>`, `QuotaPollerSupervisor`,
     /// or `QuotaTracker`.
+    ///
+    /// Runs inside an independent Tokio task so dropping the returned future
+    /// mid-flight (for example on client disconnect or `SIGHUP` shutdown race)
+    /// never abandons the post-publish poller swap.
     pub async fn reload(&self) -> Result<ReloadReport, ReloadError> {
+        let inner = self.inner.clone();
+        match tokio::spawn(async move { inner.reload_serialized().await }).await {
+            Ok(result) => result,
+            Err(join_err) => Err(ReloadError::ConfigLoad(anyhow::anyhow!(
+                "reload coordinator task failed: {join_err}"
+            ))),
+        }
+    }
+
+    /// Stop and drain the active [`QuotaPollerSupervisor`] during server shutdown.
+    pub async fn shutdown(&self) {
+        self.inner.shutdown().await;
+    }
+}
+
+impl ReloadInner {
+    async fn reload_serialized(&self) -> Result<ReloadReport, ReloadError> {
         let _guard = self.reload_lock.lock().await;
         let started = Instant::now();
 
@@ -191,8 +218,7 @@ impl ReloadCoordinator {
         })
     }
 
-    /// Stop and drain the active [`QuotaPollerSupervisor`] during server shutdown.
-    pub async fn shutdown(&self) {
+    async fn shutdown(&self) {
         let _guard = self.reload_lock.lock().await;
         let old_sup = self.quota_supervisor.lock().await.take();
         if let Some(sup) = old_sup {
@@ -268,13 +294,18 @@ pub async fn handle_admin_reload(
     match coordinator.reload().await {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(err) => {
-            let kind = match &err {
-                ReloadError::ConfigLoad(_) => "config_load",
-                ReloadError::BuildSupport(_) => "build_support",
-                ReloadError::AuthInvariant(_) => "auth_invariant",
+            let (status, kind) = match &err {
+                ReloadError::ConfigLoad(inner)
+                    if inner.chain().any(|cause| cause.is::<std::io::Error>()) =>
+                {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "io_error")
+                }
+                ReloadError::ConfigLoad(_) => (StatusCode::BAD_REQUEST, "config_load"),
+                ReloadError::BuildSupport(_) => (StatusCode::BAD_REQUEST, "build_support"),
+                ReloadError::AuthInvariant(_) => (StatusCode::BAD_REQUEST, "auth_invariant"),
             };
             (
-                StatusCode::BAD_REQUEST,
+                status,
                 Json(json!({
                     "error": {
                         "type": "reload_error",
@@ -288,23 +319,42 @@ pub async fn handle_admin_reload(
     }
 }
 
-/// Spawn a Unix `SIGHUP` handler task that triggers serialized reloads until
-/// `shutdown` is cancelled.
 #[cfg(unix)]
-pub fn spawn_sighup_handler(
+trait SighupSource {
+    fn poll_recv(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<()>>;
+}
+
+#[cfg(unix)]
+impl SighupSource for tokio::signal::unix::Signal {
+    fn poll_recv(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<()>> {
+        tokio::signal::unix::Signal::poll_recv(self, cx)
+    }
+}
+
+#[cfg(all(unix, test))]
+impl SighupSource for tokio::sync::mpsc::Receiver<()> {
+    fn poll_recv(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<()>> {
+        tokio::sync::mpsc::Receiver::poll_recv(self, cx)
+    }
+}
+
+#[cfg(unix)]
+async fn run_sighup_loop<S: SighupSource>(
     coordinator: Arc<ReloadCoordinator>,
     shutdown: CancellationToken,
-) -> Option<tokio::task::JoinHandle<()>> {
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-        Ok(mut sighup) => Some(tokio::spawn(async move {
-            loop {
+    mut source: S,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            res = std::future::poll_fn(|cx| source.poll_recv(cx)) => {
+                if res.is_none() {
+                    break;
+                }
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    res = sighup.recv() => {
-                        if res.is_none() {
-                            break;
-                        }
-                        match coordinator.reload().await {
+                    reload_res = coordinator.reload() => {
+                        match reload_res {
                             Ok(report) => {
                                 tracing::info!(
                                     generation = report.generation,
@@ -323,6 +373,20 @@ pub fn spawn_sighup_handler(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Spawn a Unix `SIGHUP` handler task that triggers serialized reloads until
+/// `shutdown` is cancelled.
+#[cfg(unix)]
+pub fn spawn_sighup_handler(
+    coordinator: Arc<ReloadCoordinator>,
+    shutdown: CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(sighup) => Some(tokio::spawn(async move {
+            run_sighup_loop(coordinator, shutdown, sighup).await;
         })),
         Err(err) => {
             tracing::error!(error = %err, "Failed to install SIGHUP signal handler");
@@ -397,5 +461,241 @@ mod tests {
         let mut non_utf8 = HeaderMap::new();
         non_utf8.insert(ORIGIN, HeaderValue::from_bytes(b"http://\xff").unwrap());
         assert!(!is_allowed_reload_origin(&non_utf8));
+    }
+
+    #[tokio::test]
+    async fn reload_completes_atomically_when_caller_future_is_dropped_mid_flight() {
+        use std::future::Future;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let snap_a_path = dir.path().join("snap_a.json");
+        let snap_b_path = dir.path().join("snap_b.json");
+        std::fs::write(
+            &snap_a_path,
+            serde_json::to_vec(&json!({
+                "interval_remaining_pct": 70.0,
+                "weekly_remaining_pct": 85.0
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &snap_b_path,
+            serde_json::to_vec(&json!({
+                "interval_remaining_pct": 33.0,
+                "weekly_remaining_pct": 50.0
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut slow_quota_sources = json!({
+            "src_a": {
+                "kind": "file_snapshot",
+                "snapshotFile": snap_a_path.to_str().unwrap(),
+                "pollIntervalMs": 60000,
+                "staleAfterMs": 120000,
+                "requestTimeoutMs": 1000
+            }
+        });
+        let _slow_http_task = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => {
+                let addr = listener.local_addr().unwrap();
+                slow_quota_sources["slow_http"] = json!({
+                    "kind": "minimax_remains_percent",
+                    "url": format!("http://{addr}/slow"),
+                    "pollIntervalMs": 60000,
+                    "staleAfterMs": 120000,
+                    "requestTimeoutMs": 30000
+                });
+                Some(tokio::spawn(async move {
+                    let mut held = Vec::new();
+                    while let Ok((stream, _)) = listener.accept().await {
+                        held.push(stream);
+                    }
+                }))
+            }
+            Err(_) => None,
+        };
+
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({
+                "Providers": [{
+                    "name": "p1",
+                    "api_base_url": "http://127.0.0.1:9",
+                    "api_key": "k1",
+                    "models": ["m1"]
+                }],
+                "Router": {
+                    "default": "p1,m1",
+                    "quotaSources": slow_quota_sources
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let config = crate::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
+        let state = AppState::from_config(config).unwrap();
+        let coordinator = Arc::new(ReloadCoordinator::new(config_path.clone(), state.clone()));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state
+            .quota_tracker
+            .snapshot_if_fresh("src_a", Duration::from_secs(60))
+            .is_none()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "src_a initial poll did not complete"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({
+                "Providers": [{
+                    "name": "p1",
+                    "api_base_url": "http://127.0.0.1:9",
+                    "api_key": "k1",
+                    "models": ["m2"]
+                }],
+                "Router": {
+                    "default": "p1,m2",
+                    "quotaSources": {
+                        "src_b": {
+                            "kind": "file_snapshot",
+                            "snapshotFile": snap_b_path.to_str().unwrap(),
+                            "pollIntervalMs": 60000,
+                            "staleAfterMs": 120000,
+                            "requestTimeoutMs": 1000
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Poll reload() once so the spawned coordinator transaction begins, then drop
+        // the caller future mid-flight.
+        let mut reload_fut = Box::pin(coordinator.reload());
+        let was_pending = std::future::poll_fn(|cx| {
+            let poll = reload_fut.as_mut().poll(cx);
+            std::task::Poll::Ready(poll.is_pending())
+        })
+        .await;
+        assert!(was_pending, "reload future should be pending on first poll");
+        drop(reload_fut);
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while coordinator.generation() == 0 {
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "spawned reload did not finish after caller future drop"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(coordinator.generation(), 1);
+        assert_eq!(state.policy().config.backend_tiers(), vec!["p1,m2"]);
+        assert!(
+            coordinator.inner.quota_supervisor.lock().await.is_some(),
+            "quota_supervisor must remain populated after mid-flight caller cancellation"
+        );
+        assert!(
+            state
+                .quota_tracker
+                .snapshot_if_fresh("src_a", Duration::from_secs(60))
+                .is_none(),
+            "removed src_a must be pruned by detached reload"
+        );
+
+        let b_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state
+            .quota_tracker
+            .snapshot_if_fresh("src_b", Duration::from_secs(60))
+            .is_none()
+        {
+            assert!(
+                tokio::time::Instant::now() < b_deadline,
+                "replacement src_b poller did not populate"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        coordinator.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sighup_handler_exits_promptly_on_shutdown_cancel() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&json!({
+                "Providers": [{
+                    "name": "mock",
+                    "api_base_url": "http://127.0.0.1:9",
+                    "api_key": "k1",
+                    "models": ["m1"]
+                }],
+                "Router": {"default": "mock,m1"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let config = crate::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
+        let state = AppState::from_config(config).unwrap();
+        let coordinator = Arc::new(ReloadCoordinator::new(config_path, state));
+
+        let shutdown = CancellationToken::new();
+        let handle = spawn_sighup_handler(coordinator.clone(), shutdown.clone())
+            .expect("SIGHUP handler must register on Unix");
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("spawn_sighup_handler must exit promptly on shutdown")
+            .expect("spawn_sighup_handler must not panic");
+
+        // Also prove an in-flight SIGHUP reload does not block shutdown cancellation.
+        let shutdown_inflight = CancellationToken::new();
+        let (tx, rx) = tokio::sync::mpsc::channel::<()>(1);
+        let lock_guard = coordinator.inner.reload_lock.lock().await;
+        let loop_handle = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let shutdown = shutdown_inflight.clone();
+            async move {
+                run_sighup_loop(coordinator, shutdown, rx).await;
+            }
+        });
+
+        tx.send(()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shutdown_inflight.cancel();
+        tokio::time::timeout(Duration::from_secs(1), loop_handle)
+            .await
+            .expect("in-flight SIGHUP loop must exit promptly when shutdown cancels")
+            .expect("SIGHUP loop task must not panic");
+
+        drop(lock_guard);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while coordinator.generation() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detached SIGHUP reload did not complete after lock release"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(coordinator.inner.quota_supervisor.lock().await.is_some());
+        coordinator.shutdown().await;
     }
 }

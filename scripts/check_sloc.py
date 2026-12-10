@@ -110,7 +110,13 @@ SOURCE_ROOT = ROOT / "src"
 # Origin guard, handle_admin_reload, spawn_sighup_handler), src/lib.rs export,
 # and src/main.rs SIGHUP + local-only POST /admin/reload + shutdown drain
 # wiring. Measured total 55387; zero hotspot ceilings changed.
-TOTAL_CEILING = 55_387
+# Re-pinned 2026-12-10 for PR #102 review fixes: cancellation-safe
+# ReloadCoordinator::reload via detached ReloadInner task + regression test,
+# 500 io_error mapping for ConfigLoad std::io::Error causes, loopback-only
+# local_reload_coordinator gating + test in src/main.rs, and bounded SIGHUP /
+# shutdown drain with in-flight SIGHUP shutdown test in src/reload.rs.
+# Measured total 55731; zero hotspot ceilings changed.
+TOTAL_CEILING = 55_731
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
