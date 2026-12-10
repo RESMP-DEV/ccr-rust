@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,6 +18,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex;
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
 use crate::config::policy::ReloadError;
@@ -64,6 +65,7 @@ struct ReloadInner {
     state: AppState,
     reload_lock: Mutex<()>,
     generation: AtomicU64,
+    closed: AtomicBool,
     quota_supervisor: Mutex<Option<QuotaPollerSupervisor>>,
 }
 
@@ -81,6 +83,7 @@ impl ReloadCoordinator {
                 state,
                 reload_lock: Mutex::new(()),
                 generation: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
                 quota_supervisor: Mutex::new(Some(initial_supervisor)),
             }),
         }
@@ -110,9 +113,9 @@ impl ReloadCoordinator {
         let inner = self.inner.clone();
         match tokio::spawn(async move { inner.reload_serialized().await }).await {
             Ok(result) => result,
-            Err(join_err) => Err(ReloadError::ConfigLoad(anyhow::anyhow!(
-                "reload coordinator task failed: {join_err}"
-            ))),
+            Err(join_err) => Err(ReloadError::ConfigLoad(
+                std::io::Error::other(format!("reload coordinator task failed: {join_err}")).into(),
+            )),
         }
     }
 
@@ -125,6 +128,11 @@ impl ReloadCoordinator {
 impl ReloadInner {
     async fn reload_serialized(&self) -> Result<ReloadReport, ReloadError> {
         let _guard = self.reload_lock.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ReloadError::ConfigLoad(
+                std::io::Error::other("reload coordinator has shut down").into(),
+            ));
+        }
         let started = Instant::now();
 
         let current = self.state.policy.load_full();
@@ -142,9 +150,10 @@ impl ReloadInner {
             Ok(Ok(result)) => result,
             Ok(Err(err)) => return Err(err),
             Err(join_err) => {
-                return Err(ReloadError::ConfigLoad(anyhow::anyhow!(
-                    "reload blocking task failed: {join_err}"
-                )));
+                return Err(ReloadError::ConfigLoad(
+                    std::io::Error::other(format!("reload blocking task failed: {join_err}"))
+                        .into(),
+                ));
             }
         };
 
@@ -220,6 +229,7 @@ impl ReloadInner {
 
     async fn shutdown(&self) {
         let _guard = self.reload_lock.lock().await;
+        self.closed.store(true, Ordering::Release);
         let old_sup = self.quota_supervisor.lock().await.take();
         if let Some(sup) = old_sup {
             sup.stop().await;

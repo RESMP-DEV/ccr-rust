@@ -122,9 +122,10 @@ SOURCE_ROOT = ROOT / "src"
 # merged with main (4bf9a26, Phase 2 + Phase 3B): cancellation-safe
 # ReloadCoordinator::reload via detached ReloadInner task, 500 io_error mapping,
 # loopback-only local_reload_coordinator gating, and bounded SIGHUP/shutdown
-# drain, plus tracing-core multi-dispatch test stability fix. Measured total
-# 57730; zero hotspot ceilings changed.
-TOTAL_CEILING = 57_730
+# drain, tracing-core multi-dispatch test stability fix, and ReloadInner
+# post-shutdown guard + 500 JoinError mapping. Measured total 57740; zero
+# hotspot ceilings changed.
+TOTAL_CEILING = 57_740
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
