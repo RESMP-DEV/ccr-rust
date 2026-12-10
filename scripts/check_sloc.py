@@ -125,7 +125,14 @@ SOURCE_ROOT = ROOT / "src"
 # drain, tracing-core multi-dispatch test stability fix, and ReloadInner
 # post-shutdown guard + 500 JoinError mapping. Measured total 57740; zero
 # hotspot ceilings changed.
-TOTAL_CEILING = 57_740
+# Re-pinned 2026-12-10 for Phase 3.5A dynamic quota & tier-gating engine:
+# QuotaSnapshot rollover countdown capture and decay (quota.rs),
+# TierGateWindowOverride + dynamic TierGateConfig fields (config/types.rs),
+# strict UTC window/percentage/cross-field validation (config/validate.rs,
+# config/tier_gate_tests.rs), and rollover tapering, split promote-vs-fallback,
+# headroom-scaled maxPromptTokens, and UTC window evaluation
+# (router/selection.rs). Measured total 58895; zero hotspot ceilings changed.
+TOTAL_CEILING = 58_895
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

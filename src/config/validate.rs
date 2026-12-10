@@ -12,7 +12,8 @@ use anyhow::Result;
 use super::model_map;
 use super::plugins::{PluginOnError, PluginStages, PluginsConfig};
 use super::types::{
-    ModelAliasTarget, Provider, ProviderProtocol, QuotaSourceKind, RouterConfig, TierRetryConfig,
+    EffectiveTierGate, ModelAliasTarget, Provider, ProviderProtocol, QuotaSourceKind, RouterConfig,
+    TierRetryConfig,
 };
 use super::ConfigFile;
 
@@ -259,22 +260,222 @@ fn validate_quota_and_tier_gates_with_override(
                 "Router.tierGates '{tier_key}' maxPromptTokens must be > 0"
             );
         }
+        if let Some(full_tokens) = gate.max_prompt_tokens_at_full_quota {
+            anyhow::ensure!(
+                full_tokens > 0,
+                "Router.tierGates '{tier_key}' maxPromptTokensAtFullQuota must be > 0"
+            );
+        }
+        if let Some(taper_ms) = gate.interval_reset_taper_window_ms {
+            anyhow::ensure!(
+                taper_ms > 0,
+                "Router.tierGates '{tier_key}' intervalResetTaperWindowMs must be > 0"
+            );
+        }
         if let Some(src_name) = gate.quota_source.as_deref() {
             anyhow::ensure!(
                 router.quota_sources.contains_key(src_name),
                 "Router.tierGates '{tier_key}' references unknown quotaSource '{src_name}'"
             );
         }
-        for (field, value) in [
-            ("minIntervalRemainingPct", gate.min_interval_remaining_pct),
-            ("minWeeklyRemainingPct", gate.min_weekly_remaining_pct),
-        ] {
-            if let Some(pct) = value {
+        validate_pct_fields(
+            tier_key,
+            "base config",
+            [
+                ("minIntervalRemainingPct", gate.min_interval_remaining_pct),
+                ("minWeeklyRemainingPct", gate.min_weekly_remaining_pct),
+                (
+                    "promoteMinIntervalRemainingPct",
+                    gate.promote_min_interval_remaining_pct,
+                ),
+                (
+                    "promoteMinWeeklyRemainingPct",
+                    gate.promote_min_weekly_remaining_pct,
+                ),
+                (
+                    "minIntervalRemainingPctAtReset",
+                    gate.min_interval_remaining_pct_at_reset,
+                ),
+            ],
+        )?;
+        if gate.promote_min_interval_remaining_pct.is_some()
+            || gate.promote_min_weekly_remaining_pct.is_some()
+        {
+            anyhow::ensure!(
+                gate.quota_source.is_some(),
+                "Router.tierGates '{tier_key}' promoteMin*RemainingPct requires quotaSource"
+            );
+        }
+        if gate.interval_reset_taper_window_ms.is_some() {
+            anyhow::ensure!(
+                gate.quota_source.is_some(),
+                "Router.tierGates '{tier_key}' intervalResetTaperWindowMs requires quotaSource"
+            );
+        }
+        let base_eff = EffectiveTierGate {
+            max_prompt_tokens: gate.max_prompt_tokens,
+            max_prompt_tokens_at_full_quota: gate.max_prompt_tokens_at_full_quota,
+            quota_source: gate.quota_source.as_deref(),
+            min_interval_remaining_pct: gate.min_interval_remaining_pct,
+            min_weekly_remaining_pct: gate.min_weekly_remaining_pct,
+            promote_min_interval_remaining_pct: gate.promote_min_interval_remaining_pct,
+            promote_min_weekly_remaining_pct: gate.promote_min_weekly_remaining_pct,
+            interval_reset_taper_window_ms: gate.interval_reset_taper_window_ms,
+            min_interval_remaining_pct_at_reset: gate.min_interval_remaining_pct_at_reset,
+            bypass_on_direct: gate.bypass_on_direct,
+            bypass_on_strict: gate.bypass_on_strict,
+            promote_to_front: gate.promote_to_front,
+        };
+        validate_effective_tier_gate(tier_key, "base config", &base_eff)?;
+
+        for (idx, ov) in gate.window_overrides.iter().enumerate() {
+            let scope = format!("windowOverrides[{idx}]");
+            anyhow::ensure!(
+                ov.start_hour_utc < 24 && ov.end_hour_utc < 24,
+                "Router.tierGates '{tier_key}' {scope} startHourUtc ({}) and endHourUtc ({}) must be < 24",
+                ov.start_hour_utc,
+                ov.end_hour_utc
+            );
+            anyhow::ensure!(
+                ov.start_hour_utc != ov.end_hour_utc,
+                "Router.tierGates '{tier_key}' {scope} startHourUtc and endHourUtc must differ (got {})",
+                ov.start_hour_utc
+            );
+            if let Some(max_tokens) = ov.max_prompt_tokens {
                 anyhow::ensure!(
-                    pct.is_finite() && (0.0..=100.0).contains(&pct),
-                    "Router.tierGates '{tier_key}' {field} must be finite and within 0.0..=100.0, got {pct}"
+                    max_tokens > 0,
+                    "Router.tierGates '{tier_key}' {scope} maxPromptTokens must be > 0"
                 );
             }
+            if let Some(full_tokens) = ov.max_prompt_tokens_at_full_quota {
+                anyhow::ensure!(
+                    full_tokens > 0,
+                    "Router.tierGates '{tier_key}' {scope} maxPromptTokensAtFullQuota must be > 0"
+                );
+                anyhow::ensure!(
+                    gate.quota_source.is_some(),
+                    "Router.tierGates '{tier_key}' {scope} maxPromptTokensAtFullQuota requires quotaSource"
+                );
+            }
+            if let Some(taper_ms) = ov.interval_reset_taper_window_ms {
+                anyhow::ensure!(
+                    taper_ms > 0,
+                    "Router.tierGates '{tier_key}' {scope} intervalResetTaperWindowMs must be > 0"
+                );
+                anyhow::ensure!(
+                    gate.quota_source.is_some(),
+                    "Router.tierGates '{tier_key}' {scope} intervalResetTaperWindowMs requires quotaSource"
+                );
+            }
+            if ov.promote_min_interval_remaining_pct.is_some()
+                || ov.promote_min_weekly_remaining_pct.is_some()
+            {
+                anyhow::ensure!(
+                    gate.quota_source.is_some(),
+                    "Router.tierGates '{tier_key}' {scope} promoteMin*RemainingPct requires quotaSource"
+                );
+            }
+            validate_pct_fields(
+                tier_key,
+                &scope,
+                [
+                    ("minIntervalRemainingPct", ov.min_interval_remaining_pct),
+                    ("minWeeklyRemainingPct", ov.min_weekly_remaining_pct),
+                    (
+                        "promoteMinIntervalRemainingPct",
+                        ov.promote_min_interval_remaining_pct,
+                    ),
+                    (
+                        "promoteMinWeeklyRemainingPct",
+                        ov.promote_min_weekly_remaining_pct,
+                    ),
+                    (
+                        "minIntervalRemainingPctAtReset",
+                        ov.min_interval_remaining_pct_at_reset,
+                    ),
+                ],
+            )?;
+        }
+
+        for hour in 0_u8..24 {
+            let matching: Vec<usize> = gate
+                .window_overrides
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, ov)| ov.matches_utc_hour(hour).then_some(idx))
+                .collect();
+            anyhow::ensure!(
+                matching.len() <= 1,
+                "Router.tierGates '{tier_key}' windowOverrides {:?} overlap at UTC hour {hour}",
+                matching
+            );
+            if !matching.is_empty() {
+                let eff = gate.effective_at_utc_hour(hour);
+                validate_effective_tier_gate(
+                    tier_key,
+                    &format!("windowOverrides[{}] at UTC hour {hour}", matching[0]),
+                    &eff,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_pct_fields<'a>(
+    tier_key: &str,
+    scope: &str,
+    fields: impl IntoIterator<Item = (&'a str, Option<f64>)>,
+) -> Result<()> {
+    for (field, value) in fields {
+        if let Some(pct) = value {
+            anyhow::ensure!(
+                pct.is_finite() && (0.0..=100.0).contains(&pct),
+                "Router.tierGates '{tier_key}' ({scope}) {field} must be finite and within 0.0..=100.0, got {pct}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_effective_tier_gate(
+    tier_key: &str,
+    scope: &str,
+    eff: &EffectiveTierGate<'_>,
+) -> Result<()> {
+    if let Some(full) = eff.max_prompt_tokens_at_full_quota {
+        anyhow::ensure!(
+            full > 0,
+            "Router.tierGates '{tier_key}' ({scope}) maxPromptTokensAtFullQuota must be > 0"
+        );
+        anyhow::ensure!(
+            eff.quota_source.is_some(),
+            "Router.tierGates '{tier_key}' ({scope}) maxPromptTokensAtFullQuota requires quotaSource"
+        );
+        let Some(base_max) = eff.max_prompt_tokens else {
+            anyhow::bail!(
+                "Router.tierGates '{tier_key}' ({scope}) maxPromptTokensAtFullQuota requires maxPromptTokens"
+            );
+        };
+        anyhow::ensure!(
+            full >= base_max,
+            "Router.tierGates '{tier_key}' ({scope}) maxPromptTokensAtFullQuota ({full}) must be >= maxPromptTokens ({base_max})"
+        );
+    }
+    if let Some(at_reset) = eff.min_interval_remaining_pct_at_reset {
+        anyhow::ensure!(
+            eff.quota_source.is_some(),
+            "Router.tierGates '{tier_key}' ({scope}) minIntervalRemainingPctAtReset requires quotaSource"
+        );
+        anyhow::ensure!(
+            eff.interval_reset_taper_window_ms.is_some(),
+            "Router.tierGates '{tier_key}' ({scope}) minIntervalRemainingPctAtReset requires intervalResetTaperWindowMs"
+        );
+        if let Some(base_min) = eff.min_interval_remaining_pct {
+            anyhow::ensure!(
+                at_reset <= base_min,
+                "Router.tierGates '{tier_key}' ({scope}) minIntervalRemainingPctAtReset ({at_reset}) must be <= minIntervalRemainingPct ({base_min})"
+            );
         }
     }
     Ok(())

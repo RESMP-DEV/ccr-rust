@@ -9,12 +9,12 @@
 //! filters ineligible candidates (prompt size or quota reserve floors) while
 //! always failing open on missing/stale quota snapshots or all-gated-out sets.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, info, warn};
 
-use crate::config::{Config, TierGateConfig};
-use crate::quota::QuotaTracker;
+use crate::config::{Config, EffectiveTierGate, TierGateConfig};
+use crate::quota::{QuotaSnapshot, QuotaTracker};
 use crate::routing::EwmaTracker;
 
 use super::strict_model::ResolvedModel;
@@ -62,14 +62,70 @@ pub(super) fn sticky_conversation_key(request: &AnthropicRequest) -> Option<Stri
     )
 }
 
+fn effective_gate(gate: &TierGateConfig, utc_hour: u8) -> EffectiveTierGate<'_> {
+    gate.effective_at_utc_hour(utc_hour)
+}
+
+fn tapered_interval_floor(
+    base_floor: f64,
+    reset_floor: f64,
+    remains_ms: Option<u64>,
+    taper_window_ms: Option<u64>,
+) -> f64 {
+    match (taper_window_ms, remains_ms) {
+        (Some(win), Some(rem)) if win > 0 && rem < win => {
+            let frac = (rem as f64) / (win as f64);
+            let lo = reset_floor.min(base_floor);
+            lo + (base_floor - lo) * frac
+        }
+        _ => base_floor,
+    }
+}
+
+fn effective_max_prompt_tokens(
+    eff: &EffectiveTierGate<'_>,
+    snapshot: Option<&QuotaSnapshot>,
+) -> Option<u64> {
+    let base = eff.max_prompt_tokens?;
+    let Some(full) = eff.max_prompt_tokens_at_full_quota.filter(|&f| f > base) else {
+        return Some(base);
+    };
+    let Some(snap) = snapshot else {
+        return Some(base);
+    };
+    let Some(rem) = snap.interval_remaining_pct else {
+        return Some(base);
+    };
+    if snap.weekly_remaining_pct.is_some_and(|w| w < 50.0) {
+        return Some(base);
+    }
+    let floor = eff.min_interval_remaining_pct.unwrap_or(0.0).min(99.9);
+    let frac = ((rem - floor) / (100.0 - floor)).clamp(0.0, 1.0);
+    let scaled = base as f64 + ((full - base) as f64) * frac;
+    Some((scaled.round() as u64).clamp(base, full))
+}
+
+fn fresh_snapshot(
+    config: &Config,
+    quota_tracker: &QuotaTracker,
+    quota_source: Option<&str>,
+) -> Option<QuotaSnapshot> {
+    let src_name = quota_source?;
+    let src_cfg = config.router().quota_sources.get(src_name)?;
+    let stale_after = Duration::from_millis(src_cfg.stale_after_ms);
+    quota_tracker.snapshot_if_fresh(src_name, stale_after)
+}
+
 fn gate_allows_candidate(
     config: &Config,
     quota_tracker: &QuotaTracker,
     tier: &str,
-    gate: &TierGateConfig,
+    eff: &EffectiveTierGate<'_>,
     prompt_tokens: u64,
 ) -> bool {
-    if let Some(max_tokens) = gate.max_prompt_tokens {
+    let snapshot = fresh_snapshot(config, quota_tracker, eff.quota_source);
+
+    if let Some(max_tokens) = effective_max_prompt_tokens(eff, snapshot.as_ref()) {
         if prompt_tokens > max_tokens {
             info!(
                 tier = %tier,
@@ -81,17 +137,15 @@ fn gate_allows_candidate(
         }
     }
 
-    if let Some(src_name) = gate.quota_source.as_deref() {
-        let Some(src_cfg) = config.router().quota_sources.get(src_name) else {
-            // Unconfigured source fails open so routing never stalls.
-            return true;
-        };
-        let stale_after = Duration::from_millis(src_cfg.stale_after_ms);
-        let Some(snapshot) = quota_tracker.snapshot_if_fresh(src_name, stale_after) else {
-            // Missing or expired snapshot fails open.
-            return true;
-        };
-        if let Some(floor) = gate.min_interval_remaining_pct {
+    if let Some(snapshot) = snapshot.as_ref() {
+        let src_name = eff.quota_source.unwrap_or_default();
+        if let Some(base_floor) = eff.min_interval_remaining_pct {
+            let floor = tapered_interval_floor(
+                base_floor,
+                eff.min_interval_remaining_pct_at_reset.unwrap_or(0.0),
+                snapshot.effective_interval_remains_ms(),
+                eff.interval_reset_taper_window_ms,
+            );
             if let Some(remaining) = snapshot.interval_remaining_pct {
                 if remaining < floor {
                     info!(
@@ -105,7 +159,7 @@ fn gate_allows_candidate(
                 }
             }
         }
-        if let Some(floor) = gate.min_weekly_remaining_pct {
+        if let Some(floor) = eff.min_weekly_remaining_pct {
             if let Some(remaining) = snapshot.weekly_remaining_pct {
                 if remaining < floor {
                     info!(
@@ -124,6 +178,63 @@ fn gate_allows_candidate(
     true
 }
 
+/// Evaluate whether a surviving tier should be promoted ahead of `Router.default`.
+///
+/// When `promoteMinIntervalRemainingPct` or `promoteMinWeeklyRemainingPct` is
+/// configured, promotion fails closed on missing or stale quota snapshots so
+/// stale telemetry never promotes a metered tier ahead of a flat-rate default.
+fn gate_allows_promotion(
+    config: &Config,
+    quota_tracker: &QuotaTracker,
+    eff: &EffectiveTierGate<'_>,
+) -> bool {
+    if !eff.promote_to_front {
+        return false;
+    }
+    if eff.promote_min_interval_remaining_pct.is_none()
+        && eff.promote_min_weekly_remaining_pct.is_none()
+    {
+        return true;
+    }
+    let Some(snapshot) = fresh_snapshot(config, quota_tracker, eff.quota_source) else {
+        return false;
+    };
+    if let Some(promote_floor) = eff.promote_min_interval_remaining_pct {
+        let reset_floor = eff
+            .min_interval_remaining_pct_at_reset
+            .or(eff.min_interval_remaining_pct)
+            .unwrap_or(0.0);
+        let floor = tapered_interval_floor(
+            promote_floor,
+            reset_floor,
+            snapshot.effective_interval_remains_ms(),
+            eff.interval_reset_taper_window_ms,
+        );
+        if !snapshot
+            .interval_remaining_pct
+            .is_some_and(|rem| rem >= floor)
+        {
+            return false;
+        }
+    }
+    if let Some(promote_weekly) = eff.promote_min_weekly_remaining_pct {
+        if !snapshot
+            .weekly_remaining_pct
+            .is_some_and(|rem| rem >= promote_weekly)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn current_utc_hour() -> u8 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    ((secs / 3600) % 24) as u8
+}
+
 /// Build the ordered candidate list and the pinned-prefix length.
 pub(super) fn candidate_order(
     config: &Config,
@@ -132,6 +243,26 @@ pub(super) fn candidate_order(
     tiers: &[String],
     resolved_model: &ResolvedModel,
     prompt_tokens: u64,
+) -> (Vec<(String, String)>, usize) {
+    candidate_order_at_utc_hour(
+        config,
+        ewma_tracker,
+        quota_tracker,
+        tiers,
+        resolved_model,
+        prompt_tokens,
+        current_utc_hour(),
+    )
+}
+
+pub(super) fn candidate_order_at_utc_hour(
+    config: &Config,
+    ewma_tracker: &EwmaTracker,
+    quota_tracker: &QuotaTracker,
+    tiers: &[String],
+    resolved_model: &ResolvedModel,
+    prompt_tokens: u64,
+    utc_hour: u8,
 ) -> (Vec<(String, String)>, usize) {
     let strict_model = resolved_model.strict.is_some();
 
@@ -212,9 +343,10 @@ pub(super) fn candidate_order(
         let keep = match tier_gates.get(&tier) {
             None => true,
             Some(gate) => {
-                let bypassed = (strict_model && gate.bypass_on_strict)
-                    || (!strict_model && idx < pinned_prefix_len && gate.bypass_on_direct);
-                bypassed || gate_allows_candidate(config, quota_tracker, &tier, gate, prompt_tokens)
+                let eff = effective_gate(gate, utc_hour);
+                let bypassed = (strict_model && eff.bypass_on_strict)
+                    || (!strict_model && idx < pinned_prefix_len && eff.bypass_on_direct);
+                bypassed || gate_allows_candidate(config, quota_tracker, &tier, &eff, prompt_tokens)
             }
         };
         if keep {
@@ -243,9 +375,10 @@ pub(super) fn candidate_order(
             .is_some_and(|(tier, _)| tier == &config.router().default);
     if !strict_model && (surviving_pinned_prefix_len == 0 || aliased_to_default) {
         let (promoted, rest): (Vec<_>, Vec<_>) = surviving.into_iter().partition(|(tier, _)| {
-            tier_gates
-                .get(tier)
-                .is_some_and(|gate| gate.promote_to_front)
+            tier_gates.get(tier).is_some_and(|gate| {
+                let eff = effective_gate(gate, utc_hour);
+                gate_allows_promotion(config, quota_tracker, &eff)
+            })
         });
         if !promoted.is_empty() && aliased_to_default {
             surviving_pinned_prefix_len = promoted.len();
@@ -368,26 +501,12 @@ mod tests {
         let quota = QuotaTracker::new();
 
         // Healthy headroom on both interval and weekly -> kept.
-        quota.update(
-            "minimax_plan",
-            QuotaSnapshot {
-                interval_remaining_pct: Some(50.0),
-                weekly_remaining_pct: Some(20.0),
-                captured_at: Instant::now(),
-            },
-        );
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(50.0), Some(20.0)));
         let (ok_order, _) = candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 100);
         assert_eq!(ok_order.len(), 3);
 
         // Interval below floor -> gated out.
-        quota.update(
-            "minimax_plan",
-            QuotaSnapshot {
-                interval_remaining_pct: Some(49.9),
-                weekly_remaining_pct: Some(80.0),
-                captured_at: Instant::now(),
-            },
-        );
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(49.9), Some(80.0)));
         let (low_interval, _) =
             candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 100);
         assert_eq!(
@@ -399,14 +518,7 @@ mod tests {
         );
 
         // Weekly below floor -> gated out.
-        quota.update(
-            "minimax_plan",
-            QuotaSnapshot {
-                interval_remaining_pct: Some(90.0),
-                weekly_remaining_pct: Some(19.9),
-                captured_at: Instant::now(),
-            },
-        );
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(90.0), Some(19.9)));
         let (low_weekly, _) =
             candidate_order(&config, &ewma, &quota, &tiers, &unpinned_model(), 100);
         assert_eq!(
@@ -441,6 +553,8 @@ mod tests {
             QuotaSnapshot {
                 interval_remaining_pct: Some(10.0),
                 weekly_remaining_pct: Some(10.0),
+                interval_remains_ms: None,
+                weekly_remains_ms: None,
                 captured_at: Instant::now() - Duration::from_secs(120),
             },
         );
@@ -452,14 +566,7 @@ mod tests {
     #[test]
     fn direct_and_strict_bypass_controls_work() {
         let quota = QuotaTracker::new();
-        quota.update(
-            "minimax_plan",
-            QuotaSnapshot {
-                interval_remaining_pct: Some(10.0),
-                weekly_remaining_pct: Some(10.0),
-                captured_at: Instant::now(),
-            },
-        );
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(10.0), Some(10.0)));
         let ewma = EwmaTracker::new();
 
         // Default bypass_on_direct = true, bypass_on_strict = true.
@@ -534,14 +641,7 @@ mod tests {
         let tiers = config.backend_tiers();
         let ewma = EwmaTracker::new();
         let quota = QuotaTracker::new();
-        quota.update(
-            "minimax_plan",
-            QuotaSnapshot {
-                interval_remaining_pct: Some(80.0),
-                weekly_remaining_pct: Some(80.0),
-                captured_at: Instant::now(),
-            },
-        );
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(80.0), Some(80.0)));
 
         // Unpinned and surviving -> promoted to front, preserving relative order of rest.
         let (promoted_order, promoted_pin) =
@@ -689,5 +789,303 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["minimax,MiniMax-M4"]
         );
+    }
+
+    #[test]
+    fn rollover_taper_relaxes_interval_floor_near_reset() {
+        let config = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "quotaSource": "minimax_plan",
+                "minIntervalRemainingPct": 50.0,
+                "intervalResetTaperWindowMs": 5_400_000, // 90m
+                "minIntervalRemainingPctAtReset": 10.0
+            }
+        })));
+        let tiers = config.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+
+        // 3h before rollover (outside 90m window): 35% < 50% -> gated out.
+        quota.update(
+            "minimax_plan",
+            QuotaSnapshot {
+                interval_remaining_pct: Some(35.0),
+                weekly_remaining_pct: Some(80.0),
+                interval_remains_ms: Some(10_800_000),
+                weekly_remains_ms: None,
+                captured_at: Instant::now(),
+            },
+        );
+        let (far_order, _) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        assert_eq!(
+            far_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+
+        // 20m before rollover (inside 90m window): floor tapers to 10 + 40*(20/90) ≈ 18.89% -> 35% allowed.
+        quota.update(
+            "minimax_plan",
+            QuotaSnapshot {
+                interval_remaining_pct: Some(35.0),
+                weekly_remaining_pct: Some(80.0),
+                interval_remains_ms: Some(1_200_000),
+                weekly_remains_ms: None,
+                captured_at: Instant::now(),
+            },
+        );
+        let (near_order, _) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        assert_eq!(
+            near_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+
+        // Even at 5m before rollover (floor ≈ 12.22%), 11% is still below tapered floor -> gated out.
+        quota.update(
+            "minimax_plan",
+            QuotaSnapshot {
+                interval_remaining_pct: Some(11.0),
+                weekly_remaining_pct: Some(80.0),
+                interval_remains_ms: Some(300_000),
+                weekly_remains_ms: None,
+                captured_at: Instant::now(),
+            },
+        );
+        let (below_reset_order, _) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        assert_eq!(
+            below_reset_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+    }
+
+    #[test]
+    fn split_promote_vs_fallback_floor_partitions_correctly() {
+        let config = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "quotaSource": "minimax_plan",
+                "minIntervalRemainingPct": 20.0,
+                "promoteMinIntervalRemainingPct": 60.0,
+                "promoteMinWeeklyRemainingPct": 30.0,
+                "promoteToFront": true
+            }
+        })));
+        let tiers = config.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+
+        // Missing snapshot -> fails closed for promotion (Z.AI stays first), fails open for fallback.
+        let (missing_order, _) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        assert_eq!(
+            missing_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+
+        // 65% interval + 50% weekly -> M4 promotes ahead of Z.AI.
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(65.0), Some(50.0)));
+        let (high_order, _) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        assert_eq!(
+            high_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "minimax,MiniMax-M4",
+                "zai,glm-5.4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+
+        // 35% interval + 50% weekly -> does NOT promote ahead of Z.AI, stays eligible as fallback.
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(35.0), Some(50.0)));
+        let (mid_order, _) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        assert_eq!(
+            mid_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+
+        // 65% interval + 20% weekly -> weekly below promoteMinWeeklyRemainingPct, stays behind Z.AI.
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(65.0), Some(20.0)));
+        let (low_weekly_promote, _) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        assert_eq!(
+            low_weekly_promote
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+
+        // 10% interval -> gated out completely.
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(10.0), Some(50.0)));
+        let (low_order, _) =
+            candidate_order_at_utc_hour(&config, &ewma, &quota, &tiers, &unpinned_model(), 100, 12);
+        assert_eq!(
+            low_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+    }
+
+    #[test]
+    fn headroom_scaled_max_prompt_tokens_expands_only_with_healthy_interval_and_weekly() {
+        let config = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "maxPromptTokens": 100_000,
+                "maxPromptTokensAtFullQuota": 160_000,
+                "quotaSource": "minimax_plan",
+                "minIntervalRemainingPct": 50.0
+            }
+        })));
+        let tiers = config.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+
+        // At 55% interval (scale = 100k + 60k*(5/50) = 106k) -> 140k prompt rejected.
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(55.0), Some(80.0)));
+        let (mid_int, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            140_000,
+            12,
+        );
+        assert_eq!(
+            mid_int.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+
+        // At 95% interval but 40% weekly (< 50%) -> stays at base 100k -> 140k rejected.
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(95.0), Some(40.0)));
+        let (low_wk, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            140_000,
+            12,
+        );
+        assert_eq!(
+            low_wk.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+            vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+        );
+
+        // At 95% interval (scale = 100k + 60k*(45/50) = 154k) and 80% weekly -> 140k admitted!
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(95.0), Some(80.0)));
+        let (high_both, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            140_000,
+            12,
+        );
+        assert_eq!(
+            high_both
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+    }
+
+    #[test]
+    fn utc_window_overrides_wrap_midnight_and_enforce_bypass_on_direct() {
+        let config = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {
+                "quotaSource": "minimax_plan",
+                "minIntervalRemainingPct": 35.0,
+                "bypassOnDirect": false,
+                "windowOverrides": [
+                    {
+                        "startHourUtc": 15,
+                        "endHourUtc": 1,
+                        "minIntervalRemainingPct": 10.0
+                    }
+                ]
+            }
+        })));
+        let tiers = config.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+        quota.update("minimax_plan", QuotaSnapshot::new(Some(25.0), Some(80.0)));
+
+        let direct_m4 = ResolvedModel {
+            client_model: "minimax,MiniMax-M4".to_string(),
+            requested_model: "minimax,MiniMax-M4".to_string(),
+            strict: None,
+        };
+
+        // Peak UTC hours [1..15) -> base minInterval 35%, bypassOnDirect=false -> 25% gated out!
+        for peak_hour in [1_u8, 8, 14] {
+            let (order, pin) = candidate_order_at_utc_hour(
+                &config, &ewma, &quota, &tiers, &direct_m4, 100, peak_hour,
+            );
+            assert_eq!(pin, 0, "peak hour {peak_hour} must drop direct pin");
+            assert_eq!(
+                order.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+                vec!["zai,glm-5.4", "minimax,MiniMax-M3.1-Flash"]
+            );
+        }
+
+        // Off-peak UTC hours [15..24) and [0..1) -> override minInterval 10% -> 25% allowed!
+        for offpeak_hour in [15_u8, 20, 23, 0] {
+            let (order, pin) = candidate_order_at_utc_hour(
+                &config,
+                &ewma,
+                &quota,
+                &tiers,
+                &direct_m4,
+                100,
+                offpeak_hour,
+            );
+            assert_eq!(pin, 1, "off-peak hour {offpeak_hour} must keep direct pin");
+            assert_eq!(order[0].0, "minimax,MiniMax-M4");
+        }
     }
 }
