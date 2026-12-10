@@ -399,15 +399,17 @@ _STRATA_QWEN4_35B_GATES: dict[str, dict[str, Any]] = {
     route: dict(_STRATA_QWEN4_35B_TIER_GATE)
     for route in (_STRATA_QWEN4_35B_ROUTE, _STRATA_QWEN4_35B_ROUTE_B)
 }
-# 2026-12-10 live wire probes and :3456 logs: on https://api.z.ai/api/v1/responses,
-# glm-5.4 achieved 99.8% prompt cache hit rate while spending 30-41% of output
-# tokens on unmodulated "max" reasoning because Z.AI had no reasoningPolicy.
-# Setting reasoning.effort to "low" cut reasoning tokens 30-33% (118 -> 82).
+# 2026-12-10 live :3456 logs proved Z.AI Responses API includes reasoning.effort
+# in its KV-cache prefix key: flipping effort mid-session between "low" (tool
+# continuation) and "medium" (user turn) caused full 349K-621K cache misses
+# (cached_input=0), while consecutive turns at the same effort hit 99.92%
+# (348,544/348,819). Keep each Z.AI tier on a single constant maxEffort for all
+# normal turns (preserving 99.8%+ cache hit rate while cutting reasoning ~30%
+# vs "max" per the 2026-12-10 wire probe: medium/low = 82 rtok vs high/max = 118)
+# and step down only on retry/hedge paths.
 _ZAI_GLM54_MAIN_TIER_GATE: dict[str, Any] = {
     "reasoningPolicy": {
-        "toolContinuationMaxEffort": "low",
-        "largePromptTokens": 150000,
-        "largePromptMaxEffort": "medium",
+        "maxEffort": "medium",
         "retryStepDown": 1,
         "hedgeMaxEffort": "low",
         "bypassOnStrict": True,
@@ -415,25 +417,18 @@ _ZAI_GLM54_MAIN_TIER_GATE: dict[str, Any] = {
 }
 _ZAI_GLM54_WORKER_TIER_GATE: dict[str, Any] = {
     "reasoningPolicy": {
-        "maxEffort": "medium",
-        "toolContinuationMaxEffort": "low",
-        "largePromptTokens": 100000,
-        "largePromptMaxEffort": "low",
+        "maxEffort": "low",
         "retryStepDown": 1,
         "hedgeMaxEffort": "low",
-        "highConcurrencyThreshold": 4,
-        "highConcurrencyMaxEffort": "low",
         "bypassOnStrict": True,
     },
 }
 # 2026-12-10 live wire probe: glm-5.3-flash returned HTTP 200 on all effort
 # levels and cut reasoning tokens 32.5% (120 -> 81) at "low" vs "high"/"max".
+# Keep a constant per-tier maxEffort for cache-prefix stability on Z.AI.
 _ZAI_GLM53_FLASH_MAIN_TIER_GATE: dict[str, Any] = {
     "reasoningPolicy": {
-        "maxEffort": "high",
-        "toolContinuationMaxEffort": "low",
-        "largePromptTokens": 120000,
-        "largePromptMaxEffort": "low",
+        "maxEffort": "low",
         "retryStepDown": 1,
         "hedgeMaxEffort": "low",
         "bypassOnStrict": True,
@@ -441,14 +436,9 @@ _ZAI_GLM53_FLASH_MAIN_TIER_GATE: dict[str, Any] = {
 }
 _ZAI_GLM53_FLASH_WORKER_TIER_GATE: dict[str, Any] = {
     "reasoningPolicy": {
-        "maxEffort": "medium",
-        "toolContinuationMaxEffort": "low",
-        "largePromptTokens": 80000,
-        "largePromptMaxEffort": "low",
+        "maxEffort": "low",
         "retryStepDown": 1,
         "hedgeMaxEffort": "low",
-        "highConcurrencyThreshold": 4,
-        "highConcurrencyMaxEffort": "low",
         "bypassOnStrict": True,
     },
 }
@@ -888,7 +878,7 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # zai,glm-5.4, zai,glm-5.3-flash, and gemini-api,gemini-4-hydrogen across
     # all four consumers while preserving all existing tiers and MiniMax/Strata
     # gates verbatim.
-    "71c29537e099627439c020306a410e1c3c530f46e65cd040468d9dc09f0ed59d"
+    "da5463d31a86b86121255e8260054908e5dfa176bfa793005630741cb7d575c8"
 )
 
 

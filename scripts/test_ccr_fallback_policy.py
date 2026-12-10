@@ -1143,9 +1143,7 @@ class PolicyTests(unittest.TestCase):
         }
         expected_glm54_main = {
             "reasoningPolicy": {
-                "toolContinuationMaxEffort": "low",
-                "largePromptTokens": 150000,
-                "largePromptMaxEffort": "medium",
+                "maxEffort": "medium",
                 "retryStepDown": 1,
                 "hedgeMaxEffort": "low",
                 "bypassOnStrict": True,
@@ -1153,23 +1151,15 @@ class PolicyTests(unittest.TestCase):
         }
         expected_glm54_worker = {
             "reasoningPolicy": {
-                "maxEffort": "medium",
-                "toolContinuationMaxEffort": "low",
-                "largePromptTokens": 100000,
-                "largePromptMaxEffort": "low",
+                "maxEffort": "low",
                 "retryStepDown": 1,
                 "hedgeMaxEffort": "low",
-                "highConcurrencyThreshold": 4,
-                "highConcurrencyMaxEffort": "low",
                 "bypassOnStrict": True,
             },
         }
         expected_glm53_flash_main = {
             "reasoningPolicy": {
-                "maxEffort": "high",
-                "toolContinuationMaxEffort": "low",
-                "largePromptTokens": 120000,
-                "largePromptMaxEffort": "low",
+                "maxEffort": "low",
                 "retryStepDown": 1,
                 "hedgeMaxEffort": "low",
                 "bypassOnStrict": True,
@@ -1177,14 +1167,9 @@ class PolicyTests(unittest.TestCase):
         }
         expected_glm53_flash_worker = {
             "reasoningPolicy": {
-                "maxEffort": "medium",
-                "toolContinuationMaxEffort": "low",
-                "largePromptTokens": 80000,
-                "largePromptMaxEffort": "low",
+                "maxEffort": "low",
                 "retryStepDown": 1,
                 "hedgeMaxEffort": "low",
-                "highConcurrencyThreshold": 4,
-                "highConcurrencyMaxEffort": "low",
                 "bypassOnStrict": True,
             },
         }
