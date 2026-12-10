@@ -860,6 +860,8 @@ class PolicyTests(unittest.TestCase):
                     "maxPromptTokensAtFullQuota": 200000,
                     "reasoningPolicy": {
                         "toolContinuationMaxEffort": "medium",
+                        "largePromptTokens": 120000,
+                        "largePromptMaxEffort": "medium",
                         "quotaLowIntervalPct": 25.0,
                         "quotaLowMaxEffort": "low",
                         "retryStepDown": 1,
@@ -868,6 +870,22 @@ class PolicyTests(unittest.TestCase):
                     },
                 }
             ],
+        }
+        expected_worker_m4_gate = {
+            "maxPromptTokens": 100000,
+            "quotaSource": "minimax",
+            "minIntervalRemainingPct": 50.0,
+            "minWeeklyRemainingPct": 20.0,
+            "bypassOnDirect": False,
+            "bypassOnStrict": True,
+            "reasoningPolicy": {
+                "maxEffort": "medium",
+                "toolContinuationMaxEffort": "low",
+                "largePromptTokens": 80000,
+                "largePromptMaxEffort": "low",
+                "retryStepDown": 1,
+                "bypassOnStrict": True,
+            },
         }
         expected_source = {
             "kind": "minimax_remains_percent",
@@ -905,7 +923,15 @@ class PolicyTests(unittest.TestCase):
                     "minimax": copy.deepcopy(expected_source)
                 }
                 derived = policy.derive(stale_config, machine_policy, consumer)
-                self.assertNotIn("minimax,MiniMax-M4", derived["Router"]["tierGates"])
+                if consumer == "glm-workers.json":
+                    worker_m4 = derived["Router"]["tierGates"]["minimax,MiniMax-M4"]
+                    self.assertEqual(worker_m4, expected_worker_m4_gate)
+                    self.assertNotIn("promoteToFront", worker_m4)
+                    self.assertFalse(worker_m4["bypassOnDirect"])
+                else:
+                    self.assertNotIn(
+                        "minimax,MiniMax-M4", derived["Router"]["tierGates"]
+                    )
                 self.assertIn(
                     "minimax,MiniMax-M3.1-Flash",
                     derived["Router"]["tierGates"],
@@ -928,65 +954,182 @@ class PolicyTests(unittest.TestCase):
                 "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
             },
         }
+        expected_m4_main = {
+            "maxPromptTokens": 100000,
+            "maxPromptTokensAtFullQuota": 160000,
+            "quotaSource": "minimax",
+            "minIntervalRemainingPct": 15.0,
+            "minWeeklyRemainingPct": 10.0,
+            "promoteMinIntervalRemainingPct": 50.0,
+            "promoteMinWeeklyRemainingPct": 20.0,
+            "intervalResetTaperWindowMs": 3600000,
+            "minIntervalRemainingPctAtReset": 5.0,
+            "bypassOnDirect": True,
+            "bypassOnStrict": True,
+            "promoteToFront": True,
+            "reasoningPolicy": {
+                "toolContinuationMaxEffort": "low",
+                "largePromptTokens": 100000,
+                "largePromptMaxEffort": "medium",
+                "quotaLowIntervalPct": 35.0,
+                "quotaLowMaxEffort": "low",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "low",
+                "bypassOnStrict": True,
+            },
+            "windowOverrides": [
+                {
+                    "startHourUtc": 15,
+                    "endHourUtc": 1,
+                    "promoteMinIntervalRemainingPct": 25.0,
+                    "maxPromptTokensAtFullQuota": 200000,
+                    "reasoningPolicy": {
+                        "toolContinuationMaxEffort": "medium",
+                        "largePromptTokens": 120000,
+                        "largePromptMaxEffort": "medium",
+                        "quotaLowIntervalPct": 25.0,
+                        "quotaLowMaxEffort": "low",
+                        "retryStepDown": 1,
+                        "hedgeMaxEffort": "low",
+                        "bypassOnStrict": True,
+                    },
+                }
+            ],
+        }
+        expected_m31_main = {
+            "quotaSource": "minimax",
+            "minIntervalRemainingPct": 5.0,
+            "minWeeklyRemainingPct": 5.0,
+            "bypassOnDirect": True,
+            "bypassOnStrict": True,
+            "reasoningPolicy": {
+                "toolContinuationMaxEffort": "low",
+                "largePromptTokens": 120000,
+                "largePromptMaxEffort": "low",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "minimal",
+                "bypassOnStrict": True,
+            },
+        }
+        expected_m31_worker = {
+            "quotaSource": "minimax",
+            "minIntervalRemainingPct": 35.0,
+            "minWeeklyRemainingPct": 15.0,
+            "intervalResetTaperWindowMs": 1800000,
+            "minIntervalRemainingPctAtReset": 10.0,
+            "bypassOnDirect": False,
+            "bypassOnStrict": True,
+            "reasoningPolicy": {
+                "maxEffort": "medium",
+                "toolContinuationMaxEffort": "low",
+                "largePromptTokens": 80000,
+                "largePromptMaxEffort": "low",
+                "quotaLowIntervalPct": 50.0,
+                "quotaLowMaxEffort": "low",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "minimal",
+                "highConcurrencyThreshold": 4,
+                "highConcurrencyMaxEffort": "low",
+                "bypassOnStrict": True,
+            },
+            "windowOverrides": [
+                {
+                    "startHourUtc": 15,
+                    "endHourUtc": 1,
+                    "minIntervalRemainingPct": 10.0,
+                    "minWeeklyRemainingPct": 10.0,
+                    "intervalResetTaperWindowMs": 1800000,
+                    "minIntervalRemainingPctAtReset": 5.0,
+                    "reasoningPolicy": {
+                        "maxEffort": "high",
+                        "toolContinuationMaxEffort": "low",
+                        "largePromptTokens": 100000,
+                        "largePromptMaxEffort": "low",
+                        "quotaLowIntervalPct": 25.0,
+                        "quotaLowMaxEffort": "low",
+                        "retryStepDown": 1,
+                        "hedgeMaxEffort": "minimal",
+                        "highConcurrencyThreshold": 6,
+                        "highConcurrencyMaxEffort": "low",
+                        "bypassOnStrict": True,
+                    },
+                }
+            ],
+        }
+        expected_m4_worker_direct = {
+            "maxPromptTokens": 100000,
+            "quotaSource": "minimax",
+            "minIntervalRemainingPct": 50.0,
+            "minWeeklyRemainingPct": 20.0,
+            "bypassOnDirect": False,
+            "bypassOnStrict": True,
+            "reasoningPolicy": {
+                "maxEffort": "medium",
+                "toolContinuationMaxEffort": "low",
+                "largePromptTokens": 80000,
+                "largePromptMaxEffort": "low",
+                "retryStepDown": 1,
+                "bypassOnStrict": True,
+            },
+        }
+        expected_m31_ocr = {
+            "quotaSource": "minimax",
+            "minIntervalRemainingPct": 35.0,
+            "minWeeklyRemainingPct": 15.0,
+            "intervalResetTaperWindowMs": 1800000,
+            "minIntervalRemainingPctAtReset": 10.0,
+            "bypassOnDirect": False,
+            "bypassOnStrict": True,
+            "reasoningPolicy": {
+                "maxEffort": "medium",
+                "toolContinuationMaxEffort": "low",
+                "retryStepDown": 1,
+                "bypassOnStrict": True,
+            },
+            "windowOverrides": [
+                {
+                    "startHourUtc": 15,
+                    "endHourUtc": 1,
+                    "minIntervalRemainingPct": 10.0,
+                    "minWeeklyRemainingPct": 10.0,
+                    "intervalResetTaperWindowMs": 1800000,
+                    "minIntervalRemainingPctAtReset": 5.0,
+                    "reasoningPolicy": {
+                        "maxEffort": "high",
+                        "toolContinuationMaxEffort": "low",
+                        "retryStepDown": 1,
+                        "bypassOnStrict": True,
+                    },
+                }
+            ],
+        }
+
         for consumer in ("config.json", "config-auth.json"):
-            derived = policy.derive(
-                copy.deepcopy(base_config), machine_policy, consumer
-            )
-            gates = derived["Router"]["tierGates"]
-            m4 = gates["minimax,MiniMax-M4"]
-            self.assertEqual(m4["windowOverrides"][0]["startHourUtc"], 15)
-            self.assertEqual(m4["windowOverrides"][0]["endHourUtc"], 1)
-            self.assertEqual(m4["windowOverrides"][0]["promoteMinIntervalRemainingPct"], 25.0)
-            self.assertEqual(m4["windowOverrides"][0]["maxPromptTokensAtFullQuota"], 200000)
-            self.assertEqual(
-                m4["reasoningPolicy"]["toolContinuationMaxEffort"], "low"
-            )
-            self.assertEqual(
-                m4["windowOverrides"][0]["reasoningPolicy"][
-                    "toolContinuationMaxEffort"
-                ],
-                "medium",
-            )
-            m31 = gates["minimax,MiniMax-M3.1-Flash"]
-            self.assertEqual(m31["minIntervalRemainingPct"], 5.0)
-            self.assertEqual(m31["minWeeklyRemainingPct"], 5.0)
-            self.assertTrue(m31["bypassOnDirect"])
-            self.assertEqual(m31["reasoningPolicy"]["largePromptTokens"], 120000)
-            self.assertIn("minimax", derived["Router"]["quotaSources"])
+            with self.subTest(consumer=consumer):
+                derived = policy.derive(
+                    copy.deepcopy(base_config), machine_policy, consumer
+                )
+                gates = derived["Router"]["tierGates"]
+                self.assertEqual(gates["minimax,MiniMax-M4"], expected_m4_main)
+                self.assertEqual(
+                    gates["minimax,MiniMax-M3.1-Flash"], expected_m31_main
+                )
+                self.assertIn("minimax", derived["Router"]["quotaSources"])
 
         workers = policy.derive(
             copy.deepcopy(base_config), machine_policy, "glm-workers.json"
         )
-        w_m31 = workers["Router"]["tierGates"]["minimax,MiniMax-M3.1-Flash"]
-        self.assertFalse(w_m31["bypassOnDirect"])
-        self.assertTrue(w_m31["bypassOnStrict"])
-        self.assertEqual(w_m31["minIntervalRemainingPct"], 35.0)
-        self.assertEqual(w_m31["minWeeklyRemainingPct"], 15.0)
-        self.assertEqual(w_m31["minIntervalRemainingPctAtReset"], 10.0)
-        self.assertEqual(w_m31["reasoningPolicy"]["maxEffort"], "medium")
-        self.assertEqual(w_m31["reasoningPolicy"]["highConcurrencyThreshold"], 4)
-        w_ov = w_m31["windowOverrides"][0]
-        self.assertEqual((w_ov["startHourUtc"], w_ov["endHourUtc"]), (15, 1))
-        self.assertEqual(w_ov["minIntervalRemainingPct"], 10.0)
-        self.assertEqual(w_ov["minWeeklyRemainingPct"], 10.0)
-        self.assertEqual(w_ov["minIntervalRemainingPctAtReset"], 5.0)
-        self.assertEqual(w_ov["reasoningPolicy"]["maxEffort"], "high")
-        self.assertEqual(w_ov["reasoningPolicy"]["highConcurrencyThreshold"], 6)
+        w_gates = workers["Router"]["tierGates"]
+        self.assertEqual(w_gates["minimax,MiniMax-M3.1-Flash"], expected_m31_worker)
+        self.assertEqual(w_gates["minimax,MiniMax-M4"], expected_m4_worker_direct)
         self.assertIn("minimax", workers["Router"]["quotaSources"])
 
         ocr = policy.derive(
             copy.deepcopy(base_config), machine_policy, "ocr-reviewers.json"
         )
-        o_m31 = ocr["Router"]["tierGates"]["minimax,MiniMax-M3.1-Flash"]
-        self.assertFalse(o_m31["bypassOnDirect"])
-        self.assertTrue(o_m31["bypassOnStrict"])
-        self.assertEqual(o_m31["minIntervalRemainingPct"], 35.0)
-        self.assertEqual(o_m31["minWeeklyRemainingPct"], 15.0)
-        self.assertEqual(o_m31["reasoningPolicy"]["maxEffort"], "medium")
-        o_ov = o_m31["windowOverrides"][0]
-        self.assertEqual((o_ov["startHourUtc"], o_ov["endHourUtc"]), (15, 1))
-        self.assertEqual(o_ov["minIntervalRemainingPct"], 10.0)
-        self.assertEqual(o_ov["reasoningPolicy"]["maxEffort"], "high")
+        o_gates = ocr["Router"]["tierGates"]
+        self.assertEqual(o_gates["minimax,MiniMax-M3.1-Flash"], expected_m31_ocr)
+        self.assertNotIn("minimax,MiniMax-M4", o_gates)
         self.assertIn("minimax", ocr["Router"]["quotaSources"])
 
     def test_strata_context_gate_remains_pinned_after_chain_removal(self) -> None:

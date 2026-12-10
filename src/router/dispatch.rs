@@ -445,6 +445,8 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
         config,
         provider,
         tier,
+        request,
+        passthrough,
         &mut encoded.body,
         workload,
         &quota_tracker,

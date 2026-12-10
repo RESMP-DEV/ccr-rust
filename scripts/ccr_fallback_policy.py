@@ -192,8 +192,12 @@ MACHINE_QUOTA_SOURCES: dict[str, dict[str, Any]] = {
 # let foreground M4 run down to a 15% interval / 10% weekly floor (tapering
 # to 5% in the final hour before reset), promote to front above 50% peak /
 # 25% off-peak, expand prompt ceilings at full quota (160K peak, 200K
-# off-peak), and apply dynamic reasoningPolicy modulation. Explicit/strict
-# pins still bypass the gate.
+# off-peak), and apply dynamic reasoningPolicy modulation. Note that
+# promoteMinWeeklyRemainingPct: 20.0 remains pinned year-round across both
+# peak and off-peak windows (off-peak lowers only
+# promoteMinIntervalRemainingPct from 50.0 to 25.0, so M4 promotes off-peak
+# only while weekly headroom is also >= 20%). Explicit/strict pins still
+# bypass the gate.
 _M4_MAIN_TIER_GATE: dict[str, Any] = {
     "maxPromptTokens": 100000,
     "maxPromptTokensAtFullQuota": 160000,
@@ -225,6 +229,8 @@ _M4_MAIN_TIER_GATE: dict[str, Any] = {
             "maxPromptTokensAtFullQuota": 200000,
             "reasoningPolicy": {
                 "toolContinuationMaxEffort": "medium",
+                "largePromptTokens": 120000,
+                "largePromptMaxEffort": "medium",
                 "quotaLowIntervalPct": 25.0,
                 "quotaLowMaxEffort": "low",
                 "retryStepDown": 1,
@@ -260,7 +266,11 @@ _M31_MAIN_TIER_GATE: dict[str, Any] = {
 # interval / 15% weekly peak floor (tapering to 10% in the final 30 minutes
 # before reset) and drops to 10% interval / 10% weekly (5% at reset) during
 # the 15:00-01:00 UTC off-peak window, with concurrency/quota/prompt reasoning
-# modulation. Strict pins still bypass.
+# modulation. Strict pins still bypass. Note: ccr-rust tier gates fail open
+# when the minimax quota snapshot is missing or older than staleAfterMs
+# (300000 ms) so a transient poller blip does not strand requests;
+# stale-telemetry detection is monitored via ccr-anomaly / poller health
+# alerts.
 _M31_WORKER_TIER_GATE: dict[str, Any] = {
     "quotaSource": "minimax",
     "minIntervalRemainingPct": 35.0,
@@ -293,6 +303,10 @@ _M31_WORKER_TIER_GATE: dict[str, Any] = {
             "reasoningPolicy": {
                 "maxEffort": "high",
                 "toolContinuationMaxEffort": "low",
+                "largePromptTokens": 100000,
+                "largePromptMaxEffort": "low",
+                "quotaLowIntervalPct": 25.0,
+                "quotaLowMaxEffort": "low",
                 "retryStepDown": 1,
                 "hedgeMaxEffort": "minimal",
                 "highConcurrencyThreshold": 6,
@@ -306,6 +320,12 @@ _M31_WORKER_TIER_GATE: dict[str, Any] = {
 # no MiniMax quota gate. Mirror the background 35% peak / 10% off-peak
 # interval floors (with bypassOnDirect=False) and cap peak reasoning effort
 # at medium (high off-peak) so background reviews cannot starve foreground M4.
+# Note: ccr-rust tier gates fail open when the minimax quota snapshot is
+# missing or older than staleAfterMs (300000 ms) so a transient poller blip
+# does not strand requests; stale-telemetry detection is monitored via
+# ccr-anomaly / poller health alerts. TierGateWindowOverride.reasoningPolicy
+# merges field-by-field over base reasoningPolicy in ccr-rust, while explicit
+# overrides are repeated below for auditability.
 _M31_OCR_TIER_GATE: dict[str, Any] = {
     "quotaSource": "minimax",
     "minIntervalRemainingPct": 35.0,
@@ -336,6 +356,26 @@ _M31_OCR_TIER_GATE: dict[str, Any] = {
             },
         }
     ],
+}
+# 2026-12-10: direct-route M4 pins on glm-workers.json remain capped at 100K
+# prompt tokens and 50% interval / 20% weekly (bypassOnDirect=False,
+# bypassOnStrict=True, no promoteToFront) so background workers cannot bypass
+# foreground M4 reserves unless an operator passes X-CCR-Strict.
+_M4_WORKER_DIRECT_TIER_GATE: dict[str, Any] = {
+    "maxPromptTokens": 100000,
+    "quotaSource": "minimax",
+    "minIntervalRemainingPct": 50.0,
+    "minWeeklyRemainingPct": 20.0,
+    "bypassOnDirect": False,
+    "bypassOnStrict": True,
+    "reasoningPolicy": {
+        "maxEffort": "medium",
+        "toolContinuationMaxEffort": "low",
+        "largePromptTokens": 80000,
+        "largePromptMaxEffort": "low",
+        "retryStepDown": 1,
+        "bypassOnStrict": True,
+    },
 }
 # The Strata Qwen4-35B server on B550 is raised to its native 1,048,576-token
 # context (model max_position_embeddings, rope_scaling null, so 1M is native
@@ -369,9 +409,11 @@ MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
 }
 # The Strata context gates are retained so an explicit direct pin still
 # carries its context gate even though no consumer reaches a Strata tier
-# through the automatic chains any more. The MiniMax M4 quota gate stays
-# main/auth only, while workers and OCR carry priority-stratified M3.1-Flash
-# gates with bypassOnDirect=False.
+# through the automatic chains any more. Main/auth carry the full M4 +
+# M3.1-Flash gates, glm-workers.json carries its priority-stratified
+# M3.1-Flash gate plus _M4_WORKER_DIRECT_TIER_GATE (bypassOnDirect=False) for
+# its direct-only M4 seat, and ocr-reviewers.json carries M3.1-Flash only (no
+# M4 gate).
 MACHINE_CONSUMER_TIER_GATES.update(
     {
         "glm-workers.json": {
@@ -380,6 +422,7 @@ MACHINE_CONSUMER_TIER_GATES.update(
                 for route, gate in _STRATA_QWEN4_35B_GATES.items()
             },
             "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_WORKER_TIER_GATE),
+            "minimax,MiniMax-M4": copy.deepcopy(_M4_WORKER_DIRECT_TIER_GATE),
         },
         "ocr-reviewers.json": {
             **{
@@ -397,6 +440,10 @@ MACHINE_CONSUMER_DIRECT_ROUTES: dict[str, tuple[str, ...]] = {
     # 2026-12-04 user direction: on glm-workers.json, MiniMax M4 stays a
     # direct-only first judgment seat (never in worker Router.tiers) so
     # parallelizable workers cannot drain the ~$3.20/5h Token Plan M4 budget.
+    # 2026-12-10: direct worker M4 pins are gated by _M4_WORKER_DIRECT_TIER_GATE
+    # (100K prompt cap, 50% interval / 20% weekly, bypassOnDirect=False,
+    # bypassOnStrict=True) so background workers cannot bypass foreground M4
+    # reserves unless an operator passes X-CCR-Strict.
     # On config.json and config-auth.json, M4 sits in additional_routes behind
     # both Z.AI tiers so it triggers automatically only when GLM-5.4 and
     # GLM-5.3-Flash are both out (and explicit/strict M4 pins still work).
@@ -751,14 +798,15 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # are byte-identical to the previous body. Recomputed with the same
     # hashing load_policy applies to the machine policy body,
     # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    # 2026-12-10 (Phase 3.5D): deploy priority-stratified MiniMax quota gates,
-    # 15:00-01:00 UTC (23:00-09:00 UTC+8 / 07:00-17:00 PST) off-peak
-    # windowOverrides, reset-taper floors, and reasoningPolicy across all
-    # four consumers (main/auth M4 + M3.1-Flash, worker M3.1-Flash with
+    # 2026-12-10 (Phase 3.5D + PR #106 Kilo review): deploy priority-stratified
+    # MiniMax quota gates, 15:00-01:00 UTC (23:00-09:00 UTC+8 / 07:00-17:00 PST)
+    # off-peak windowOverrides with explicit reasoningPolicy thresholds,
+    # reset-taper floors, and reasoningPolicy across all four consumers
+    # (main/auth M4 + M3.1-Flash, worker M3.1-Flash + direct M4 with
     # bypassOnDirect=False, and OCR M3.1-Flash with bypassOnDirect=False).
     # Recomputed with the same hashing load_policy applies to the machine
     # policy body, sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "4f69632eaa6f64c00c7128fc53dc737415dd538ca157c852509c535f301b1998"
+    "318b92249b20567e8b03f09775a8158c5fcf30a192eaab154906d12bce387000"
 )
 
 

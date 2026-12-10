@@ -834,7 +834,7 @@ impl ReasoningEffort {
         }
     }
 
-    /// Canonical lowercase effort label used across Anthropic and Responses APIs.
+    /// Canonical lowercase effort label used across Responses API and internal logs.
     pub fn as_canonical_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -843,6 +843,17 @@ impl ReasoningEffort {
             Self::Medium => "medium",
             Self::High => "high",
             Self::Max => "max",
+        }
+    }
+
+    /// Wire effort label for Anthropic `output_config.effort` (`Minimal` clamps to `"low"`).
+    pub fn as_anthropic_str(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Minimal | Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::Max => Some("max"),
         }
     }
 
@@ -927,6 +938,86 @@ impl Default for ReasoningPolicyConfig {
     }
 }
 
+/// Partial field-by-field override for [`ReasoningPolicyConfig`] inside a UTC window override.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningPolicyOverride {
+    #[serde(default)]
+    pub default_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub tool_continuation_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub large_prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub large_prompt_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub quota_low_interval_pct: Option<f64>,
+    #[serde(default)]
+    pub quota_low_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub retry_step_down: Option<u8>,
+    #[serde(default)]
+    pub hedge_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub high_concurrency_threshold: Option<usize>,
+    #[serde(default)]
+    pub high_concurrency_max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub max_thinking_budget_tokens: Option<u64>,
+    #[serde(default)]
+    pub bypass_on_strict: Option<bool>,
+}
+
+impl ReasoningPolicyOverride {
+    /// Merge configured fields over `base` (or [`ReasoningPolicyConfig::default()`]),
+    /// preserving any base fields omitted from the override.
+    pub fn apply_over(&self, base: Option<&ReasoningPolicyConfig>) -> ReasoningPolicyConfig {
+        let mut merged = base.cloned().unwrap_or_default();
+        if let Some(v) = self.default_effort {
+            merged.default_effort = Some(v);
+        }
+        if let Some(v) = self.max_effort {
+            merged.max_effort = Some(v);
+        }
+        if let Some(v) = self.tool_continuation_max_effort {
+            merged.tool_continuation_max_effort = Some(v);
+        }
+        if let Some(v) = self.large_prompt_tokens {
+            merged.large_prompt_tokens = Some(v);
+        }
+        if let Some(v) = self.large_prompt_max_effort {
+            merged.large_prompt_max_effort = Some(v);
+        }
+        if let Some(v) = self.quota_low_interval_pct {
+            merged.quota_low_interval_pct = Some(v);
+        }
+        if let Some(v) = self.quota_low_max_effort {
+            merged.quota_low_max_effort = Some(v);
+        }
+        if let Some(v) = self.retry_step_down {
+            merged.retry_step_down = v;
+        }
+        if let Some(v) = self.hedge_max_effort {
+            merged.hedge_max_effort = Some(v);
+        }
+        if let Some(v) = self.high_concurrency_threshold {
+            merged.high_concurrency_threshold = Some(v);
+        }
+        if let Some(v) = self.high_concurrency_max_effort {
+            merged.high_concurrency_max_effort = Some(v);
+        }
+        if let Some(v) = self.max_thinking_budget_tokens {
+            merged.max_thinking_budget_tokens = Some(v);
+        }
+        if let Some(v) = self.bypass_on_strict {
+            merged.bypass_on_strict = v;
+        }
+        merged
+    }
+}
+
 /// Time-of-day UTC window override for a [`TierGateConfig`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TierGateWindowOverride {
@@ -991,6 +1082,12 @@ pub struct TierGateWindowOverride {
     #[serde(default, rename = "promoteToFront", alias = "promote_to_front")]
     pub promote_to_front: Option<bool>,
 
+    #[serde(default, rename = "bypassOnDirect", alias = "bypass_on_direct")]
+    pub bypass_on_direct: Option<bool>,
+
+    #[serde(default, rename = "bypassOnStrict", alias = "bypass_on_strict")]
+    pub bypass_on_strict: Option<bool>,
+
     #[serde(default, rename = "minPromptTokens", alias = "min_prompt_tokens")]
     pub min_prompt_tokens: Option<u64>,
 
@@ -1011,7 +1108,7 @@ pub struct TierGateWindowOverride {
     pub exclude_images: Option<bool>,
 
     #[serde(default, rename = "reasoningPolicy", alias = "reasoning_policy")]
-    pub reasoning_policy: Option<ReasoningPolicyConfig>,
+    pub reasoning_policy: Option<ReasoningPolicyOverride>,
 }
 
 impl TierGateWindowOverride {
@@ -1047,7 +1144,7 @@ pub struct EffectiveTierGate<'a> {
     pub exclude_tool_continuations: bool,
     pub require_thinking: bool,
     pub exclude_images: bool,
-    pub reasoning_policy: Option<&'a ReasoningPolicyConfig>,
+    pub reasoning_policy: Option<ReasoningPolicyConfig>,
 }
 
 /// Per-tier context and quota-reserve gate evaluated during candidate selection.
@@ -1157,7 +1254,7 @@ impl TierGateConfig {
             .window_overrides
             .iter()
             .find(|ov| ov.matches_utc_hour(utc_hour));
-        EffectiveTierGate {
+        let mut eff = EffectiveTierGate {
             max_prompt_tokens: ov
                 .and_then(|o| o.max_prompt_tokens)
                 .or(self.max_prompt_tokens),
@@ -1183,8 +1280,12 @@ impl TierGateConfig {
             min_interval_remaining_pct_at_reset: ov
                 .and_then(|o| o.min_interval_remaining_pct_at_reset)
                 .or(self.min_interval_remaining_pct_at_reset),
-            bypass_on_direct: self.bypass_on_direct,
-            bypass_on_strict: self.bypass_on_strict,
+            bypass_on_direct: ov
+                .and_then(|o| o.bypass_on_direct)
+                .unwrap_or(self.bypass_on_direct),
+            bypass_on_strict: ov
+                .and_then(|o| o.bypass_on_strict)
+                .unwrap_or(self.bypass_on_strict),
             promote_to_front: ov
                 .and_then(|o| o.promote_to_front)
                 .unwrap_or(self.promote_to_front),
@@ -1203,10 +1304,12 @@ impl TierGateConfig {
             exclude_images: ov
                 .and_then(|o| o.exclude_images)
                 .unwrap_or(self.exclude_images),
-            reasoning_policy: ov
-                .and_then(|o| o.reasoning_policy.as_ref())
-                .or(self.reasoning_policy.as_ref()),
+            reasoning_policy: self.reasoning_policy.clone(),
+        };
+        if let Some(ov_rp) = ov.and_then(|o| o.reasoning_policy.as_ref()) {
+            eff.reasoning_policy = Some(ov_rp.apply_over(eff.reasoning_policy.as_ref()));
         }
+        eff
     }
 }
 

@@ -1103,6 +1103,70 @@ async fn workload_gate_e2e_enforces_exclude_images_require_thinking_and_max_mess
     assert_eq!(zai_hits.load(Ordering::SeqCst), 3);
 }
 
+#[tokio::test]
+async fn workload_gate_e2e_enforces_min_prompt_tokens() {
+    if skip_if_localhost_bind_unavailable("workload_gate_e2e_enforces_min_prompt_tokens") {
+        return;
+    }
+
+    let (zai_url, zai_hits) = spawn_zai_ok_upstream().await;
+    let (minimax_url, m4_hits, _) = spawn_minimax_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let config_json = json!({
+        "Providers": [
+            {
+                "name": "zai",
+                "api_base_url": zai_url,
+                "api_key": "zai-key",
+                "models": ["glm-5.4"]
+            },
+            {
+                "name": "minimax",
+                "api_base_url": minimax_url,
+                "api_key": "mm-key",
+                "models": ["MiniMax-M4"]
+            }
+        ],
+        "Router": {
+            "default": "zai,glm-5.4",
+            "strictTierOrder": true,
+            "tiers": [
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4"
+            ],
+            "tierGates": {
+                "minimax,MiniMax-M4": {
+                    "promoteToFront": true,
+                    "minPromptTokens": 200
+                }
+            }
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    std::fs::write(&path, serde_json::to_vec(&config_json).unwrap()).unwrap();
+    let config = ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap();
+    let state = ccr_rust::router::AppState::from_config(config).unwrap();
+    let app = Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .with_state(state);
+
+    // 1. Short prompt (< 200 estimated tokens) skips MiniMax-M4 -> routes to Z.AI.
+    let (status, body) = send_message(&app, "claude-sonnet-4-6", "short prompt").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "ZAI_SERVED");
+    assert_eq!(zai_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(m4_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Large prompt (>= 200 estimated tokens) satisfies minPromptTokens -> promotes to MiniMax-M4.
+    let large_prompt = "token ".repeat(600);
+    let (status, body) = send_message(&app, "claude-sonnet-4-6", &large_prompt).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(response_text(&body), "M4_SERVED");
+    assert_eq!(zai_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(m4_hits.load(Ordering::SeqCst), 1);
+}
+
 async fn spawn_capturing_openai_upstream() -> (String, Arc<Mutex<Vec<Value>>>) {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let store = captured.clone();
