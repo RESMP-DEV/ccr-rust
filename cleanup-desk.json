@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "tool": "cleanup-desk",
+  "measured_at": "2026-12-12T03:48:31+00:00",
+  "source_revision": "e48a39c9e7bd0c2f26031f3f5d30d33179e90df0",
+  "settings": {
+    "loc_threshold": 1000
+  },
+  "file_ceilings": {
+    "scripts/ccr_fallback_policy.py": 1809,
+    "scripts/ccr_recovery.py": 1549,
+    "scripts/test_ccr_fallback_policy.py": 2110,
+    "src/circuit_breaker.rs": 1228,
+    "src/config/mod.rs": 1323,
+    "src/config/types.rs": 1935,
+    "src/config/validate.rs": 1153,
+    "src/debug_capture.rs": 1101,
+    "src/frontend/codex.rs": 1322,
+    "src/main.rs": 1181,
+    "src/metrics/mod.rs": 1317,
+    "src/metrics/persistence.rs": 1101,
+    "src/quota.rs": 1291,
+    "src/router/dispatch.rs": 1581,
+    "src/router/mod.rs": 1478,
+    "src/router/openai_compat.rs": 1343,
+    "src/router/precommit.rs": 1346,
+    "src/router/reasoning_tests.rs": 1079,
+    "src/router/responses_api.rs": 2571,
+    "src/router/responses_api/incremental_stream.rs": 1242,
+    "src/router/selection.rs": 2283,
+    "src/router/translate_response.rs": 1288,
+    "src/transform/minimax.rs": 1023,
+    "src/transform/openai_to_anthropic/mod.rs": 1033,
+    "src/transformer/mod.rs": 1056,
+    "tests/integration_claude_code.rs": 1021,
+    "tests/integration_codex.rs": 1702,
+    "tests/integration_meta_responses.rs": 1089,
+    "tests/integration_reasoning_controls.rs": 1085,
+    "tests/integration_responses.rs": 1361,
+    "tests/test_gemini_thought_signatures.rs": 1452,
+    "tests/test_routing.rs": 2640,
+    "tests/test_tier_gates.rs": 1897
+  },
+  "ceilings": {
+    "hygiene.commented-code": 1,
+    "hygiene.duplicate-block": 37,
+    "hygiene.orphan-script": 1,
+    "hygiene.stale-reference": 29,
+    "pep.format": 2
+  }
+}
