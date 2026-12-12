@@ -787,10 +787,13 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
     # the deleted model. Nothing serves that port and no route names it.
     # Elliot's Tetra vLLM service, kept registered but unrouted on 2026-11-23
     # until live host authorization, the SSH tunnel, its credential reference,
-    # and endpoint health are restored together. The prepared endpoint is
-    # Tetra loopback :8317 forwarded to this machine's :18317. Forcing
-    # reasoning off prevents the server's high-effort default from spending a
-    # rescue request's output budget.
+    # and endpoint health are restored together. 2026-12-11: the user
+    # authorized tapping the loopback path and the tunnel was activated, but
+    # the provider stays unrouted because Tetra's vLLM now serves
+    # Qwen/Qwen4-35B-A3B on loopback :30001, not the DeepSeek model this entry
+    # still names. The forward is Tetra :30001 to this machine's :18317.
+    # Forcing reasoning off prevents the server's high-effort default from
+    # spending a rescue request's output budget.
     "tetra-vllm": {
         "name": "tetra-vllm",
         "api_base_url": "http://127.0.0.1:18317/v1",

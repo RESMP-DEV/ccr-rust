@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Activated the Tetra vLLM loopback tunnel on 2026-12-11 with user
+  authorization and repointed `scripts/tetra_vllm_tunnel.sh` from Tetra
+  `127.0.0.1:8317` to `127.0.0.1:30001`, where the live server now serves
+  `Qwen/Qwen4-35B-A3B` (the local half stays `127.0.0.1:18317`). The
+  `tetra-vllm` provider remains registered but unrouted because its model list
+  still names the retired `deepseek-ai/DeepSeek-V4.1-Flash` service.
+
 - Enabled per-route circuit breaking (`CircuitBreaker`) by default in server
   startup (`src/main.rs`) and hardened stream/request accounting:
   - Routes start `Closed`, open immediately on endpoint auth/missing statuses
