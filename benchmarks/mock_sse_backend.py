@@ -5,7 +5,8 @@ Emits configurable SSE chunks with tunable latency to stress-test ccr-rust's
 streaming proxy without requiring real API keys or burning tokens.
 
 Usage:
-    uv run python benchmarks/mock_sse_backend.py [--port 9999] [--chunks 20] [--delay-ms 50]
+    uv run python benchmarks/mock_sse_backend.py
+        [--port 9999] [--chunks 20] [--delay-ms 50]
 """
 
 from __future__ import annotations
