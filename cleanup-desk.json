@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "tool": "cleanup-desk",
-  "measured_at": "2026-12-12T04:58:43+00:00",
-  "source_revision": "c51b0ced31700027b9bf07df57bb38a1e64040d9",
+  "measured_at": "2026-12-12T05:38:05+00:00",
+  "source_revision": "9c35a223e65ec3df663e8c9d9305637b607670f9",
   "settings": {
     "loc_threshold": 1000
   },
@@ -46,7 +46,7 @@
     "hygiene.orphan-script": 1,
     "hygiene.stale-reference": 1,
     "pep.format": 2,
-    "pep8.E501": 17,
+    "pep8.E501": 15,
     "pep8.N802": 2,
     "pep8.N818": 1
   }
