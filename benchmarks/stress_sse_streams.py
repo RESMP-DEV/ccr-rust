@@ -88,7 +88,9 @@ def build_request_body(model: str, max_tokens: int, stream_id: int) -> dict:
         "messages": [
             {
                 "role": "user",
-                "content": f"Stress test stream {stream_id}. Respond with a long passage.",
+                "content": (
+                    f"Stress test stream {stream_id}. Respond with a long passage."
+                ),
             }
         ],
         "max_tokens": max_tokens,
@@ -346,7 +348,8 @@ def print_report(report: StressReport) -> None:
         print("  RESULT: PASS - all streams completed successfully")
     elif report.failed <= report.total_streams * 0.05:
         print(
-            f"  RESULT: WARN - {report.failed}/{report.total_streams} streams failed (<5%)"
+            f"  RESULT: WARN - {report.failed}/{report.total_streams} streams failed"
+            " (<5%)"
         )
     else:
         print(f"  RESULT: FAIL - {report.failed}/{report.total_streams} streams failed")
