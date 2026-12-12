@@ -1384,7 +1384,11 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(agent["KeepAlive"])
         script = (root / "scripts" / "tetra_vllm_tunnel.sh").read_text()
         self.assertIn("hosts=(tetra)", script)
-        self.assertIn("127.0.0.1:18317:127.0.0.1:8317", script)
+        # Tetra's vLLM now serves Qwen4-35B-A3B on loopback :30001; the
+        # DeepSeek-V4.1-Flash service on :8317 is gone. The local half stays
+        # :18317 because the registered provider's base URL names it.
+        self.assertIn("127.0.0.1:18317:127.0.0.1:30001", script)
+        self.assertNotIn("127.0.0.1:8317", script)
         for option in (
             "ExitOnForwardFailure=yes",
             "ServerAliveInterval=10",

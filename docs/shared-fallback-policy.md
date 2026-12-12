@@ -225,10 +225,13 @@ requests keep the `MiniMax-M4` ID. On the governed `minimax` provider the
 provider-level `modelMap` rewrites an explicit `MiniMax-M3.1-Flash` request
 onto `MiniMax-M4`, and the guard resolves every other M3-family name to that
 same first configured model, so the removed model is not served on the wire.
-Tetra stays registered but unrouted as of 2026-11-23 until live host
-authorization, `com.kearm.tetra-vllm-tunnel`, its credential reference, and
-endpoint health are restored together. Its prepared endpoint is loopback-only
-on Tetra and would forward `127.0.0.1:18317` to Tetra `127.0.0.1:8317`. Its
+Tetra stays registered but unrouted as of 2026-11-23, now pending a dated
+re-approval of its model list. On 2026-12-11 the user authorized tapping the
+loopback path, so `com.kearm.tetra-vllm-tunnel` is installed and forwards
+`127.0.0.1:18317` to Tetra `127.0.0.1:30001`, where the live vLLM serves
+`Qwen/Qwen4-35B-A3B`. The provider entry still names
+`deepseek-ai/DeepSeek-V4.1-Flash`, the model served on the retired `:8317`
+service, so routing it would request a model the server no longer serves. Its
 provider remains single-flight, forces `reasoning_effort: none`, and injects a
 missing 32768-token output limit. The harmless bearer credential exists because
 shared providers require an environment-backed reference; the remote service

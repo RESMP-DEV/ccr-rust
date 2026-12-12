@@ -69,7 +69,7 @@ installed launcher module, and busy listeners must wait for an idle restart.
 | `~/.claude-code-router/serve*.py` | Load allowed credentials and execute governed CCR listeners |
 | `~/Library/LaunchAgents/com.kearm.ccr-rust.plist` | Start at login and restart after exit |
 | `~/Library/LaunchAgents/com.kearm.strata-b550-tunnel.plist` | Forward `127.0.0.1:18081` to the keyed B550 Strata service through the ZeroTier-first `strata_b550_tunnel.sh` fallback sequence |
-| `~/Library/LaunchAgents/com.kearm.tetra-vllm-tunnel.plist` | Prepared forward for the currently unrouted Tetra vLLM provider; activation requires explicit host authorization and a health check |
+| `~/Library/LaunchAgents/com.kearm.tetra-vllm-tunnel.plist` | Forward `127.0.0.1:18317` to Tetra's loopback vLLM on `127.0.0.1:30001` through the named `tetra` SSH alias; installed 2026-12-11 with user authorization, while the `tetra-vllm` provider itself stays registered but unrouted |
 | `~/.claude-code-router/logs/` | Service logs; inspect locally, redact before sharing |
 | `~/.local/bin/{ccr-local,claude-ccr,codex-ccr}` | Service and opt-in client launchers; `claude-ccr` is a retired stub on the maintainer's Mac |
 | `~/.codex/ccr.config.toml` | CCR provider profile for the installed Codex fork |
