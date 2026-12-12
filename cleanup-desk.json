@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "tool": "cleanup-desk",
-  "measured_at": "2026-12-12T05:38:05+00:00",
-  "source_revision": "9c35a223e65ec3df663e8c9d9305637b607670f9",
+  "measured_at": "2026-12-12T06:16:41+00:00",
+  "source_revision": "da1b1d3404b76af573e2c23d57e2f75541675217",
   "settings": {
     "loc_threshold": 1000
   },
@@ -44,9 +44,7 @@
   "ceilings": {
     "hygiene.duplicate-block": 37,
     "hygiene.orphan-script": 1,
-    "hygiene.stale-reference": 1,
     "pep.format": 2,
-    "pep8.E501": 15,
     "pep8.N802": 2,
     "pep8.N818": 1
   }
