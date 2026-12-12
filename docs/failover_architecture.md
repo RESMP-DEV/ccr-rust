@@ -115,17 +115,17 @@ Verified against the tree at the revision above.
 
 ### Rate-limit tracker (`src/ratelimit.rs`)
 
-- `should_skip_tier` (ratelimit.rs:45-85): skips while `backoff_until` is
+- `should_skip_tier` (ratelimit.rs:60): skips while `backoff_until` is
   active; skips on `remaining == 0` before `reset_at` only when
   `honor_ratelimit_headers` (default true; zai sets false).
-- `record_429` (ratelimit.rs:116-141, post-2026-10-07): server
+- `record_429` (ratelimit.rs:131, post-2026-10-07): server
   `Retry-After` honored verbatim capped at 60s; no-guidance 429 paces 1s
   flat (no escalation). Keyed by full `provider,model` route.
 - Generation guard: dispatch snapshots `generation` before an attempt;
-  `record_success_if_current` clears backoff only if no newer 429 landed
-  (ratelimit.rs:151-178). **Called only from streaming completion**
-  (src/router/streaming.rs:362, 646); non-streaming successes never clear
-  a backoff.
+  `record_success_if_current` (ratelimit.rs:185) clears backoff only if no
+  newer 429 landed. Called from the streaming completion paths
+  (src/router/streaming/anthropic.rs:332, src/router/streaming/openai_translated.rs:451)
+  and from dispatch (src/router/dispatch.rs:1054, 1416).
 
 ### Streaming
 
