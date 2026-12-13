@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Summarize CCR worker usage, listener counters, and Codex parent sessions."""
+"""Summarize CCR worker usage, listener counters, and Codex parent sessions.
+
+Worker launch attribution counts every supported launcher that appears at a
+command position in a recorded shell call: ``codex-ccr-worker``,
+``ccr-worker``, ``ccr-worker-lease``, ``pi-worker``, ``summon``, and ``agy``.
+A launcher name inside a quoted string, or in any other non-command position,
+is not counted as a launch.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +19,7 @@ import sys
 import urllib.parse
 import urllib.request
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -23,6 +31,17 @@ PARENT_SESSION_ORIGINATOR = "codex-tui"
 LEDGER_MARKERS = ("Workers:", "Parent-only:", "Terminal budget:")
 SHELL_TOOL_NAMES = frozenset({"shell", "exec_command", "container.exec", "local_shell"})
 WORKER_COMMAND = "codex-ccr-worker"
+LAUNCHER_COMMANDS = (
+    "codex-ccr-worker",
+    "ccr-worker-lease",
+    "ccr-worker",
+    "pi-worker",
+    "summon",
+    "agy",
+)
+COMMAND_SEPARATORS = frozenset({";", "&", "|", "(", "{", "\n"})
+NON_COMMAND_OPERATORS = frozenset({")", ">", "<"})
+ASSIGNMENT_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 CREATE_THREAD_TOOL = "create_thread"
 PROMETHEUS_NUMBER = r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
 REQUEST_METRIC = re.compile(
@@ -62,6 +81,8 @@ class ParentSessionRecord:
     tool_calls: int
     shell_calls: int
     codex_ccr_worker_launches: int
+    worker_launches: int
+    launcher_launches: dict[str, int]
     create_thread_launches: int
     ledger_messages: int
     native_child: bool
@@ -80,6 +101,8 @@ class ParentSessionUsage:
     shell_calls: int
     native_child_tool_calls: int
     codex_ccr_worker_launches: int
+    worker_launches: int
+    launcher_launches: dict[str, int]
     create_thread_launches: int
     ledger_messages: int
     malformed_lines: int
@@ -253,6 +276,78 @@ def _command_text(payload: dict[str, object]) -> str:
     return " ".join(fragments)
 
 
+def _shell_words(command: str) -> list[tuple[str, bool, bool]]:
+    """Return (word, quoted, command_position) triples for a shell command."""
+    words: list[tuple[str, bool, bool]] = []
+    index = 0
+    length = len(command)
+    command_position = True
+    while index < length:
+        char = command[index]
+        if char.isspace():
+            if char == "\n":
+                command_position = True
+            index += 1
+            continue
+        if char in COMMAND_SEPARATORS or char in NON_COMMAND_OPERATORS:
+            command_position = char in COMMAND_SEPARATORS
+            index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            start = index
+            while index < length and command[index] != quote:
+                index += 1
+            value = command[start:index]
+            if index < length:
+                index += 1
+            words.append((value, True, command_position))
+            command_position = False
+            continue
+        start = index
+        quoted = False
+        while index < length:
+            char = command[index]
+            if char.isspace() or char in COMMAND_SEPARATORS:
+                break
+            if char in NON_COMMAND_OPERATORS:
+                break
+            if char in "'\"":
+                quote = char
+                quoted = True
+                index += 1
+                while index < length and command[index] != quote:
+                    index += 1
+                if index < length:
+                    index += 1
+                continue
+            if char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            index += 1
+        value = command[start:index]
+        words.append((value, quoted, command_position))
+        if command_position and ASSIGNMENT_PREFIX.match(value):
+            continue
+        command_position = False
+    return words
+
+
+def count_launcher_launches(command: str) -> dict[str, int]:
+    """Count worker launcher invocations at shell command positions."""
+    counts: dict[str, int] = {}
+    for word, quoted, command_position in _shell_words(command):
+        if command_position and ASSIGNMENT_PREFIX.match(word):
+            continue
+        if quoted or not command_position:
+            continue
+        name = word.rsplit("/", 1)[-1]
+        if name in LAUNCHER_COMMANDS:
+            counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
 def _is_ledger_message(payload: dict[str, object]) -> bool:
     content = payload.get("content")
     fragments: list[str] = []
@@ -278,7 +373,7 @@ def _summarize_session_file(
     turns = 0
     tool_calls = 0
     shell_calls = 0
-    worker_launches = 0
+    launcher_counts: dict[str, int] = {}
     create_thread_launches = 0
     ledger_messages = 0
     malformed = 0
@@ -352,20 +447,29 @@ def _summarize_session_file(
                     name = name if isinstance(name, str) else ""
                     if name in SHELL_TOOL_NAMES:
                         shell_calls += 1
-                        if WORKER_COMMAND in _command_text(payload):
-                            worker_launches += 1
+                        for launcher, launches in count_launcher_launches(
+                            _command_text(payload)
+                        ).items():
+                            launcher_counts[launcher] = (
+                                launcher_counts.get(launcher, 0) + launches
+                            )
                     if name == CREATE_THREAD_TOOL:
                         create_thread_launches += 1
                     continue
                 if item_type == "local_shell_call":
                     tool_calls += 1
                     shell_calls += 1
-                    if WORKER_COMMAND in _command_text(payload):
-                        worker_launches += 1
+                    for launcher, launches in count_launcher_launches(
+                        _command_text(payload)
+                    ).items():
+                        launcher_counts[launcher] = (
+                            launcher_counts.get(launcher, 0) + launches
+                        )
     except OSError:
         return None, 0, False
     if originator != PARENT_SESSION_ORIGINATOR:
         return None, 0, False
+    total_launches = sum(launcher_counts.values())
     try:
         session = str(path.relative_to(root))
     except ValueError:
@@ -377,7 +481,9 @@ def _summarize_session_file(
             turns=turns,
             tool_calls=tool_calls,
             shell_calls=shell_calls,
-            codex_ccr_worker_launches=worker_launches,
+            codex_ccr_worker_launches=launcher_counts.get(WORKER_COMMAND, 0),
+            worker_launches=total_launches,
+            launcher_launches=dict(sorted(launcher_counts.items())),
             create_thread_launches=create_thread_launches,
             ledger_messages=ledger_messages,
             native_child=turn_trigger is None,
@@ -385,6 +491,16 @@ def _summarize_session_file(
         malformed,
         turn_trigger == "user",
     )
+
+
+def _merge_launcher_counts(
+    per_record: Iterable[dict[str, int]],
+) -> dict[str, int]:
+    totals: dict[str, int] = {}
+    for counts in per_record:
+        for launcher, launches in counts.items():
+            totals[launcher] = totals.get(launcher, 0) + launches
+    return dict(sorted(totals.items()))
 
 
 def summarize_parent_sessions(sessions_root: Path, days: int) -> ParentSessionUsage:
@@ -408,7 +524,7 @@ def summarize_parent_sessions(sessions_root: Path, days: int) -> ParentSessionUs
         records.append(record)
         if root_parent:
             root_parents += 1
-            if record.codex_ccr_worker_launches == 0:
+            if record.worker_launches == 0:
                 root_parents_without_worker_launch += 1
         if record.native_child:
             native_child_tool_calls += record.tool_calls
@@ -427,6 +543,10 @@ def summarize_parent_sessions(sessions_root: Path, days: int) -> ParentSessionUs
         native_child_tool_calls=native_child_tool_calls,
         codex_ccr_worker_launches=sum(
             record.codex_ccr_worker_launches for record in records
+        ),
+        worker_launches=sum(record.worker_launches for record in records),
+        launcher_launches=_merge_launcher_counts(
+            record.launcher_launches for record in records
         ),
         create_thread_launches=sum(record.create_thread_launches for record in records),
         ledger_messages=sum(record.ledger_messages for record in records),
@@ -490,6 +610,9 @@ def print_usage(
             f"{parent_sessions.native_child_tool_calls}, "
             "codex_ccr_worker_launches="
             f"{parent_sessions.codex_ccr_worker_launches}, "
+            f"worker_launches={parent_sessions.worker_launches}, "
+            "launcher_launches="
+            f"{json.dumps(parent_sessions.launcher_launches, sort_keys=True)}, "
             f"create_thread_launches={parent_sessions.create_thread_launches}, "
             f"ledger_messages={parent_sessions.ledger_messages}, "
             f"malformed_lines={parent_sessions.malformed_lines}"
@@ -501,6 +624,9 @@ def print_usage(
                 f"shell_calls={item.shell_calls} "
                 "codex_ccr_worker_launches="
                 f"{item.codex_ccr_worker_launches} "
+                f"worker_launches={item.worker_launches} "
+                "launcher_launches="
+                f"{json.dumps(item.launcher_launches, sort_keys=True)} "
                 f"create_thread_launches={item.create_thread_launches} "
                 f"ledger_messages={item.ledger_messages} "
                 f"native_child={item.native_child}"
