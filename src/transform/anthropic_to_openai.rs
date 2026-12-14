@@ -17,7 +17,7 @@ use tracing::debug;
 /// Anthropic to OpenAI response transformer.
 ///
 /// Converts Anthropic API format responses to OpenAI /v1/chat/completions format.
-/// This handles the response transformation (reverse of OpenaiToAnthropicTransformer).
+/// This handles the response transformation (reverse of OpenAiToAnthropicTransformer).
 ///
 /// Transformations:
 /// - `message` fields → `choices[0].message` structure
