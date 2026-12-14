@@ -6,62 +6,20 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use support::{load_config, skip_if_localhost_bind_unavailable, spawn_fixed_upstream};
 use tower::ServiceExt;
 
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets in this environment");
-    true
+async fn send(app: &Router, body: Value) -> (StatusCode, Value) {
+    support::send_json(app, "/v1/messages", body).await
 }
+mod support;
 
 /// Upstream that always answers with `status` and `body`.
-async fn spawn_fixed_upstream(status: u16, body: Value) -> (String, Arc<AtomicUsize>) {
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = hits.clone();
-    let status = StatusCode::from_u16(status).expect("valid status code");
-    let app = Router::new().route(
-        "/chat/completions",
-        post(move || {
-            let hits = counter.clone();
-            let body = body.clone();
-            async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                if status.is_success() {
-                    axum::Json(json!({
-                        "id": "resp_ok",
-                        "object": "chat.completion",
-                        "created": 1,
-                        "model": "test-model",
-                        "choices": [{
-                            "index": 0,
-                            "message": {"role": "assistant", "content": "ok"},
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {"prompt_tokens": 1, "completion_tokens": 1}
-                    }))
-                    .into_response()
-                } else {
-                    (status, axum::Json(body)).into_response()
-                }
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), hits)
-}
-
 fn build_app(config: ccr_rust::config::Config) -> Router {
     build_app_with_retry_budget(config, Arc::new(ccr_rust::retry_budget::RetryBudget::new()))
 }
@@ -78,33 +36,6 @@ fn build_app_with_retry_budget(
         .route("/v1/messages", post(ccr_rust::router::handle_messages))
         .route("/metrics", get(ccr_rust::metrics::metrics_handler))
         .with_state(state)
-}
-
-fn load_config(config_json: &Value) -> ccr_rust::config::Config {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.json");
-    std::fs::write(&path, serde_json::to_vec(config_json).unwrap()).unwrap();
-    ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap()
-}
-
-async fn send(app: &Router, body: Value) -> (StatusCode, Value) {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap())
 }
 
 fn user_message() -> Value {

@@ -11,9 +11,11 @@ use axum::routing::post;
 use axum::Router;
 use serde_json::json;
 use std::time::{Duration, Instant};
+use support::{skip_if_localhost_bind_unavailable, spawn_upstream};
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+mod support;
 
 fn build_app(config: ccr_rust::config::Config) -> Router {
     let state = ccr_rust::router::AppState::from_config(config)
@@ -22,23 +24,6 @@ fn build_app(config: ccr_rust::config::Config) -> Router {
     Router::new()
         .route("/v1/messages", post(ccr_rust::router::handle_messages))
         .with_state(state)
-}
-
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets");
-    true
-}
-
-async fn spawn_upstream(app: Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
 }
 
 async fn slow_first_event_response() -> axum::response::Response {

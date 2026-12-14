@@ -16,8 +16,10 @@ use axum::Router;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use support::skip_if_localhost_bind_unavailable;
 use tokio::sync::Notify;
 use tower::ServiceExt;
+mod support;
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -25,15 +27,6 @@ use tower::ServiceExt;
 
 /// Skip integration tests that require opening localhost sockets when the
 /// execution environment forbids binding ports.
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets in this environment");
-    true
-}
-
 /// Stateful upstream: returns `failure_status` for the first `failures`
 /// hits, then a valid OpenAI chat completion. `failures = usize::MAX` never
 /// recovers.
