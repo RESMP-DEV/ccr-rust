@@ -14,9 +14,11 @@ use axum::routing::post;
 use axum::Router;
 use serde_json::json;
 use std::io::Write;
+use support::skip_if_localhost_bind_unavailable;
 use tower::ServiceExt;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+mod support;
 
 // ---------------------------------------------------------------------------
 // Test Helpers
@@ -71,14 +73,6 @@ fn kimi_request_body(model: &str) -> serde_json::Value {
 }
 
 /// Skip integration tests that require opening localhost sockets.
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets");
-    true
-}
-
 // ---------------------------------------------------------------------------
 // Kimi Routing Tests
 // ---------------------------------------------------------------------------

@@ -1,8 +1,9 @@
 use serde_json::{json, Value};
-use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::TempDir;
+mod support;
+use support::worker_report::{command_event, event_offsets, write};
 
 fn isolated_command(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ccr-rust"));
@@ -66,49 +67,11 @@ fn worker_error(root: &Path, arguments: &[&str], expected: &str, expected_code: 
     );
 }
 
-fn write(path: &Path, contents: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, contents).unwrap();
-}
-
 fn receipt(path: &Path, outcome: &str) {
     write(
         &path.join("status.json"),
         &json!({"outcome": outcome}).to_string(),
     );
-}
-
-fn event_offsets(trace: &Path, events: &[Value]) -> (Vec<u64>, Vec<u64>) {
-    let mut offset = 0;
-    let mut starts = Vec::new();
-    let mut cursors = Vec::new();
-    let mut contents = String::new();
-    for event in events {
-        let line = serde_json::to_string(event).unwrap();
-        starts.push(offset);
-        contents.push_str(&line);
-        contents.push('\n');
-        offset += line.len() as u64 + 1;
-        cursors.push(offset);
-    }
-    write(trace, &contents);
-    (starts, cursors)
-}
-
-fn command_event(id: &str, exit_code: i64, status: &str) -> Value {
-    json!({
-        "type": "item.completed",
-        "item": {
-            "type": "command_execution",
-            "id": id,
-            "status": status,
-            "command": "checked saved evidence",
-            "exit_code": exit_code,
-            "aggregated_output": format!("output from {id}")
-        }
-    })
 }
 
 fn run_entry<'a>(runs: &'a [Value], run_id: &str) -> &'a Value {
@@ -267,7 +230,7 @@ fn validated_flags_use_meaningful_exit_codes_and_stderr() {
     let run = root.join("present");
     receipt(&run, "completed");
     write(&run.join("events.jsonl"), "{\"type\":\"thread.started\"}\n");
-    let bytes = fs::metadata(run.join("events.jsonl")).unwrap().len();
+    let bytes = std::fs::metadata(run.join("events.jsonl")).unwrap().len();
 
     worker_error(root, &["show", "missing"], "worker run not found", 1);
     worker_error(

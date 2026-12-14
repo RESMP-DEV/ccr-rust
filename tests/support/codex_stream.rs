@@ -6,26 +6,20 @@ use axum::Router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-pub(crate) fn skip_if_localhost_bind_unavailable() -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-
-    eprintln!("Skipping test: cannot bind localhost sockets in this environment");
-    true
-}
-
+/// A one-provider config pointing at `base_url`; `protocol` is written only when
+/// it is not the default, so the file reads like a hand-written one.
 pub(crate) fn make_test_config(protocol: &str, base_url: &str) -> String {
+    let mut provider = json!({
+        "name": "mock",
+        "api_base_url": base_url,
+        "api_key": "test-key",
+        "models": ["test-model"]
+    });
+    if protocol != "openai" {
+        provider["protocol"] = json!(protocol);
+    }
     let config = json!({
-        "Providers": [
-            {
-                "name": "mock",
-                "api_base_url": base_url,
-                "api_key": "test-key",
-                "models": ["test-model"],
-                "protocol": protocol
-            }
-        ],
+        "Providers": [provider],
         "Router": {
             "default": "mock,test-model"
         },
@@ -35,9 +29,9 @@ pub(crate) fn make_test_config(protocol: &str, base_url: &str) -> String {
     serde_json::to_string_pretty(&config).unwrap()
 }
 
-pub(crate) fn build_app(config: ccr_rust::config::Config) -> Router {
-    let state = ccr_rust::router::AppState::from_config(config).unwrap();
-
+/// The routes every OpenAI-compatible surface of the router exposes, before
+/// state is attached, so a test can add its own route and then attach state.
+pub(crate) fn base_routes() -> Router<ccr_rust::router::AppState> {
     Router::new()
         .route("/v1/messages", post(ccr_rust::router::handle_messages))
         .route(
@@ -45,7 +39,11 @@ pub(crate) fn build_app(config: ccr_rust::config::Config) -> Router {
             post(ccr_rust::router::handle_chat_completions),
         )
         .route("/v1/models", get(ccr_rust::router::list_models))
-        .with_state(state)
+}
+
+pub(crate) fn build_app(config: ccr_rust::config::Config) -> Router {
+    let state = ccr_rust::router::AppState::from_config(config).unwrap();
+    base_routes().with_state(state)
 }
 
 pub(crate) fn codex_stream_request_body() -> Value {

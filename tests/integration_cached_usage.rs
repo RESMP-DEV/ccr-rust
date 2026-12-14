@@ -16,9 +16,11 @@ use axum::routing::post;
 use axum::Router;
 use serde_json::json;
 use std::io::Write;
+use support::skip_if_localhost_bind_unavailable;
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+mod support;
 
 /// Write test config to temp file and return the handle.
 fn write_config_file(config_json: &serde_json::Value) -> tempfile::NamedTempFile {
@@ -37,14 +39,6 @@ fn build_app(config: ccr_rust::config::Config) -> Router {
 }
 
 /// Skip integration tests that require opening localhost sockets.
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets");
-    true
-}
-
 /// Fetch the /v1/usage summary through the real handler.
 async fn fetch_usage_summary() -> serde_json::Value {
     let resp =

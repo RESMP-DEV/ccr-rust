@@ -9,12 +9,14 @@ use axum::Router;
 use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::json;
+use support::skip_if_localhost_bind_unavailable;
 use tokio::net::TcpListener;
 use tokio::time::{timeout, Duration};
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+mod support;
 
 #[derive(Debug)]
 struct SseEvent {
@@ -180,28 +182,13 @@ fn make_test_config_anthropic(mock_url: &str) -> String {
 
 fn build_app(config: ccr_rust::config::Config) -> Router {
     let state = ccr_rust::router::AppState::from_config(config).unwrap();
-
-    Router::new()
-        .route("/v1/messages", post(ccr_rust::router::handle_messages))
-        .route(
-            "/v1/chat/completions",
-            post(ccr_rust::router::handle_chat_completions),
-        )
+    support::base_routes()
         .route("/v1/responses", post(ccr_rust::router::handle_responses))
         .with_state(state)
 }
 
 /// Skip integration tests that require opening localhost sockets when the
 /// execution environment forbids binding ports.
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets in this environment");
-    true
-}
-
 #[tokio::test]
 async fn test_responses_non_stream_returns_response_object() {
     if skip_if_localhost_bind_unavailable("test_responses_non_stream_returns_response_object") {

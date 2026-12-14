@@ -8,12 +8,13 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::Router;
 use serde_json::json;
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+mod support;
 
 // ============================================================================
 // Test Fixtures and Helpers
@@ -30,6 +31,18 @@ fn codex_request_body() -> serde_json::Value {
         "max_tokens": 100,
         "temperature": 0.7
     })
+}
+
+fn build_app(config: ccr_rust::config::Config) -> Router {
+    support::build_app(config)
+        .route(
+            "/v1/frontend-metrics",
+            get(ccr_rust::metrics::frontend_metrics_handler),
+        )
+        .route(
+            "/v1/tool-metrics",
+            get(ccr_rust::metrics::tool_metrics_handler),
+        )
 }
 
 fn json_contains_text(value: &serde_json::Value, needle: &str) -> bool {
@@ -57,48 +70,7 @@ fn json_contains_text_checks_values_but_not_keys() {
     assert!(json_contains_text(&value, "ordinary tool"));
 }
 
-fn make_test_config(mock_url: &str) -> String {
-    let config = json!({
-        "Providers": [
-            {
-                "name": "mock",
-                "api_base_url": mock_url,
-                "api_key": "test-key",
-                "models": ["test-model"]
-            }
-        ],
-        "Router": {
-            "default": "mock,test-model"
-        },
-        "API_TIMEOUT_MS": 5000
-    });
-
-    serde_json::to_string_pretty(&config).unwrap()
-}
-
 /// Build the Axum app with all necessary state
-fn build_app(config: ccr_rust::config::Config) -> Router {
-    let state = ccr_rust::router::AppState::from_config(config).unwrap();
-
-    // Register both Anthropic and OpenAI endpoints
-    Router::new()
-        .route("/v1/messages", post(ccr_rust::router::handle_messages))
-        .route(
-            "/v1/chat/completions",
-            post(ccr_rust::router::handle_chat_completions),
-        )
-        .route("/v1/models", get(ccr_rust::router::list_models))
-        .route(
-            "/v1/frontend-metrics",
-            get(ccr_rust::metrics::frontend_metrics_handler),
-        )
-        .route(
-            "/v1/tool-metrics",
-            get(ccr_rust::metrics::tool_metrics_handler),
-        )
-        .with_state(state)
-}
-
 /// Skip integration tests that require opening localhost sockets when the
 /// execution environment forbids binding ports.
 fn skip_if_localhost_bind_unavailable() -> bool {
@@ -146,7 +118,7 @@ async fn test_codex_request_detection_by_user_agent() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -220,7 +192,7 @@ async fn test_codex_unwraps_openai_success_envelope() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -261,7 +233,7 @@ async fn test_models_endpoint_includes_route_ids_for_codex() {
     }
     let mock_server = MockServer::start().await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -331,7 +303,7 @@ async fn test_frontend_metrics_records_codex_requests() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -417,7 +389,7 @@ async fn test_tool_metrics_record_codex_tool_use_without_payload_leak() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -617,7 +589,7 @@ async fn test_codex_request_detection_by_format() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -700,7 +672,7 @@ async fn test_codex_request_transformation_openai_to_internal() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -791,7 +763,7 @@ async fn test_codex_request_transformation_with_tools() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -889,7 +861,7 @@ async fn test_codex_response_transformation_simple() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -988,7 +960,7 @@ async fn test_codex_response_transformation_with_tool_calls() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -1066,7 +1038,7 @@ async fn test_codex_response_transformation_max_tokens() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -1137,7 +1109,7 @@ async fn test_codex_end_to_end_full_flow() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -1229,7 +1201,7 @@ async fn test_codex_backend_error_propagation() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -1278,7 +1250,7 @@ async fn test_codex_rate_limited_error_normalization_and_headers() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -1349,7 +1321,7 @@ async fn test_codex_multimodal_content() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -1439,7 +1411,7 @@ async fn test_codex_response_transformation_with_reasoning_content() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
@@ -1508,7 +1480,7 @@ async fn test_codex_empty_messages() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
+    let config_json = support::make_test_config("openai", &mock_server.uri());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, &config_json).unwrap();
