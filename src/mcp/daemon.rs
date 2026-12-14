@@ -12,10 +12,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use reqwest::Client;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::mcp::auth::BearerAuth;
-use crate::mcp::protocol::JsonRpcMessage;
+use crate::mcp::protocol::{
+    initialize_result, method_not_found, rpc_error, rpc_result, JsonRpcMessage,
+};
 use crate::mcp::tools::context7::Context7Tool;
 use crate::mcp::tools::exa::ExaTool;
 use crate::mcp::tools::jina::JinaTool;
@@ -242,16 +244,7 @@ async fn dispatch(
     match method {
         "initialize" => Ok(Some(rpc_result(
             request.id,
-            json!({
-                "protocolVersion": "2024-11-05",
-                "serverInfo": {
-                    "name": "ccr-rust-mcp-daemon",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                }
-            }),
+            initialize_result("ccr-rust-mcp-daemon"),
         ))),
         "notifications/initialized" => Ok(None),
         "ping" => Ok(Some(rpc_result(request.id, json!({})))),
@@ -279,41 +272,6 @@ async fn dispatch(
                 ))),
             }
         }
-        _ => {
-            if request.id.is_some() {
-                Ok(Some(rpc_error(
-                    request.id,
-                    -32601,
-                    format!("method not found: {method}"),
-                )))
-            } else {
-                Ok(None)
-            }
-        }
-    }
-}
-
-fn rpc_result(id: Option<Value>, result: Value) -> JsonRpcMessage {
-    JsonRpcMessage {
-        jsonrpc: Some("2.0".to_string()),
-        id,
-        method: None,
-        params: None,
-        result: Some(result),
-        error: None,
-    }
-}
-
-fn rpc_error(id: Option<Value>, code: i64, message: impl Into<String>) -> JsonRpcMessage {
-    JsonRpcMessage {
-        jsonrpc: Some("2.0".to_string()),
-        id,
-        method: None,
-        params: None,
-        result: None,
-        error: Some(json!({
-            "code": code,
-            "message": message.into()
-        })),
+        _ => Ok(method_not_found(&request)),
     }
 }

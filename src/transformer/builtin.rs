@@ -10,6 +10,27 @@ use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
 
+/// Give every `tool_use` block that has no id one, so a provider that omits
+/// ids still produces a well-formed Anthropic response.
+pub(crate) fn ensure_tool_use_ids(response: &mut Value) {
+    let Some(content_array) = response.get_mut("content").and_then(|c| c.as_array_mut()) else {
+        return;
+    };
+    for block in content_array {
+        let Some(block_obj) = block.as_object_mut() else {
+            continue;
+        };
+        if block_obj.get("type") == Some(&Value::String("tool_use".to_string()))
+            && !block_obj.contains_key("id")
+        {
+            block_obj.insert(
+                "id".to_string(),
+                Value::String(format!("toolu_{}", uuid_nopanic::timestamp_ms())),
+            );
+        }
+    }
+}
+
 /// Anthropic to OpenAI transformer.
 ///
 /// Converts Anthropic API format to OpenAI API format.
@@ -279,21 +300,7 @@ impl Transformer for ToolUseTransformer {
     }
 
     fn transform_response(&self, mut response: Value) -> Result<Value> {
-        // Ensure tool_use blocks have IDs
-        if let Some(content_array) = response.get_mut("content").and_then(|c| c.as_array_mut()) {
-            for block in content_array {
-                if let Some(block_obj) = block.as_object_mut() {
-                    if block_obj.get("type") == Some(&Value::String("tool_use".to_string()))
-                        && !block_obj.contains_key("id")
-                    {
-                        block_obj.insert(
-                            "id".to_string(),
-                            Value::String(format!("toolu_{}", uuid_nopanic::timestamp_ms())),
-                        );
-                    }
-                }
-            }
-        }
+        ensure_tool_use_ids(&mut response);
         Ok(response)
     }
 }

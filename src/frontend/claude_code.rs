@@ -144,19 +144,7 @@ impl Frontend for ClaudeCodeFrontend {
             "top_p",
             "top_k",
         ];
-        let mut extra = serde_json::Map::new();
-        if let Some(obj) = body.as_object() {
-            for (key, value) in obj {
-                if !standard_keys.contains(&key.as_str()) {
-                    extra.insert(key.clone(), value.clone());
-                }
-            }
-        }
-        let extra_params = if extra.is_empty() {
-            None
-        } else {
-            Some(Value::Object(extra))
-        };
+        let extra_params = super::extra_params(&body, standard_keys);
 
         Ok(InternalRequest {
             model,
@@ -337,11 +325,7 @@ fn parse_anthropic_tools(body: &Value) -> Result<Option<Vec<Tool>>> {
                     });
                 }
             }
-            if tools.is_empty() {
-                None
-            } else {
-                Some(tools)
-            }
+            super::non_empty(tools)
         }
         _ => None,
     };
