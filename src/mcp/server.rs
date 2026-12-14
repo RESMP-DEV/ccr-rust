@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::HashSet;
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 
 use crate::mcp::backend::McpBackend;
 use crate::mcp::catalog::ToolCatalog;
-use crate::mcp::protocol::{JsonRpcMessage, McpToolCallParams};
+use crate::mcp::protocol::{
+    initialize_result, method_not_found, rpc_error, rpc_result, write_message, JsonRpcMessage,
+    McpToolCallParams,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct McpArgs {
@@ -126,16 +129,7 @@ async fn handle_request(
     match method {
         "initialize" => Ok(Some(rpc_result(
             request.id,
-            json!({
-                "protocolVersion": "2024-11-05",
-                "serverInfo": {
-                    "name": "ccr-rust-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                }
-            }),
+            initialize_result("ccr-rust-mcp"),
         ))),
         "notifications/initialized" => Ok(None),
         "ping" => Ok(Some(rpc_result(request.id, json!({})))),
@@ -170,58 +164,6 @@ async fn handle_request(
             let response = backend.send(&request).await?;
             Ok(Some(response))
         }
-        _ => {
-            if request.id.is_some() {
-                Ok(Some(rpc_error(
-                    request.id,
-                    -32601,
-                    format!("method not found: {method}"),
-                )))
-            } else {
-                Ok(None)
-            }
-        }
+        _ => Ok(method_not_found(&request)),
     }
-}
-
-fn rpc_result(id: Option<Value>, result: Value) -> JsonRpcMessage {
-    JsonRpcMessage {
-        jsonrpc: Some("2.0".to_string()),
-        id,
-        method: None,
-        params: None,
-        result: Some(result),
-        error: None,
-    }
-}
-
-fn rpc_error(id: Option<Value>, code: i64, message: impl Into<String>) -> JsonRpcMessage {
-    JsonRpcMessage {
-        jsonrpc: Some("2.0".to_string()),
-        id,
-        method: None,
-        params: None,
-        result: None,
-        error: Some(json!({
-            "code": code,
-            "message": message.into()
-        })),
-    }
-}
-
-async fn write_message<W>(writer: &mut W, message: &JsonRpcMessage) -> Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    let encoded = serde_json::to_string(message).context("failed to serialize response")?;
-    writer
-        .write_all(encoded.as_bytes())
-        .await
-        .context("failed to write response")?;
-    writer
-        .write_all(b"\n")
-        .await
-        .context("failed to write response delimiter")?;
-    writer.flush().await.context("failed to flush response")?;
-    Ok(())
 }

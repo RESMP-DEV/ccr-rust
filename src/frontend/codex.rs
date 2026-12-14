@@ -122,24 +122,7 @@ fn reasoning_blocks_from_message(message: &Value) -> Vec<Value> {
     if let Some(blocks) = message.get("reasoning_blocks").and_then(Value::as_array) {
         return blocks
             .iter()
-            .filter_map(|block| {
-                let thinking = block.get("thinking")?.as_str()?;
-                if thinking.is_empty() {
-                    return None;
-                }
-                let mut value = serde_json::json!({
-                    "type": "thinking",
-                    "thinking": thinking
-                });
-                if let Some(signature) = block
-                    .get("signature")
-                    .and_then(Value::as_str)
-                    .filter(|signature| !signature.is_empty())
-                {
-                    value["signature"] = Value::String(signature.to_string());
-                }
-                Some(value)
-            })
+            .filter_map(crate::transform::openai_to_anthropic::helpers::thinking_block)
             .collect();
     }
 
@@ -344,19 +327,7 @@ impl Frontend for CodexFrontend {
             "tool_choice",
             "stop",
         ];
-        let mut extra = serde_json::Map::new();
-        if let Some(obj) = body.as_object() {
-            for (key, value) in obj {
-                if !standard_keys.contains(&key.as_str()) {
-                    extra.insert(key.clone(), value.clone());
-                }
-            }
-        }
-        let extra_params = if extra.is_empty() {
-            None
-        } else {
-            Some(Value::Object(extra))
-        };
+        let extra_params = super::extra_params(&body, standard_keys);
 
         Ok(InternalRequest {
             model,
@@ -614,11 +585,7 @@ fn parse_openai_tools(body: &Value) -> Result<Option<Vec<Tool>>> {
                     input_schema,
                 });
             }
-            if tools.is_empty() {
-                None
-            } else {
-                Some(tools)
-            }
+            super::non_empty(tools)
         }
         _ => None,
     };

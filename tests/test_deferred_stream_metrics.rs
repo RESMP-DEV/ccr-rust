@@ -23,14 +23,8 @@ use ccr_rust::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitSta
 use ccr_rust::config::Config;
 use ccr_rust::router::{handle_messages, AppState};
 use ccr_rust::stickiness::{ConversationMessageRef, StickySessionTracker};
-
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets in this environment");
-    true
-}
+use support::skip_if_localhost_bind_unavailable;
+mod support;
 
 fn build_state(config: Config, failure_threshold: u32) -> AppState {
     let circuit_breaker = Arc::new(CircuitBreaker::with_config(CircuitBreakerConfig {

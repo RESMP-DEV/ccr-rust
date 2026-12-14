@@ -10,6 +10,23 @@ use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The keys of a request body that no frontend reads itself, kept together as
+/// one object so a provider still receives what it was sent.
+pub(crate) fn extra_params(body: &Value, standard_keys: &[&str]) -> Option<Value> {
+    let extra: serde_json::Map<String, Value> = body
+        .as_object()?
+        .iter()
+        .filter(|(key, _)| !standard_keys.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    (!extra.is_empty()).then_some(Value::Object(extra))
+}
+
+/// `Some(items)` unless the list is empty, which every frontend sends as nothing.
+pub(crate) fn non_empty<T>(items: Vec<T>) -> Option<Vec<T>> {
+    (!items.is_empty()).then_some(items)
+}
+
 pub mod claude_code;
 pub mod codex;
 pub mod detection;

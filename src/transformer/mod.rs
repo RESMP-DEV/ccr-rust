@@ -144,9 +144,8 @@ pub struct DeepSeekTransformer;
 /// parameter, `output_config`, `tools`, `system`, and string-content
 /// messages are left untouched.
 ///
-/// Shared by both `DeepSeekTransformer` implementations (the dispatch
-/// registry here and the factory registry in `crate::transform::deepseek`)
-/// so the two construction paths cannot drift apart.
+/// Shared by every DeepSeek-shaped transformer so the construction paths
+/// cannot drift apart.
 pub(crate) fn inject_leading_thinking_blocks(request: &mut Value) {
     let Some(messages) = request.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
@@ -216,24 +215,7 @@ impl Transformer for DeepSeekTransformer {
     }
 
     fn transform_response(&self, mut response: Value) -> Result<Value> {
-        // DeepSeek may return tool calls in a different format
-        // Ensure tool calls are properly formatted for Anthropic format
-        if let Some(content_array) = response.get_mut("content").and_then(|c| c.as_array_mut()) {
-            for block in content_array {
-                if let Some(block_obj) = block.as_object_mut() {
-                    // Normalize tool use blocks
-                    if block_obj.get("type") == Some(&Value::String("tool_use".to_string()))
-                        && !block_obj.contains_key("id")
-                    {
-                        // Generate a deterministic ID if missing
-                        block_obj.insert(
-                            "id".to_string(),
-                            Value::String(format!("toolu_{}", uuid_nopanic::timestamp_ms())),
-                        );
-                    }
-                }
-            }
-        }
+        ensure_tool_use_ids(&mut response);
         Ok(response)
     }
 }
