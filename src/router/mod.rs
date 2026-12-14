@@ -27,6 +27,7 @@ pub use streaming::{
 mod strict_model;
 
 mod cache_economics;
+mod compaction;
 mod selection;
 pub mod thought_signatures;
 
@@ -102,6 +103,7 @@ async fn execute_attempt<'a>(
     request_deadline: Option<tokio::time::Instant>,
     workload: selection::RequestWorkload,
     is_strict: bool,
+    compaction: compaction::CompactionKind,
 ) -> Option<SelectedAttempt<'a>> {
     let config = &policy.config;
     let primary_forced_non_streaming = forced_non_streaming(config, tier);
@@ -155,6 +157,7 @@ async fn execute_attempt<'a>(
         attempt_index: attempt,
         is_hedge: false,
         is_strict,
+        compaction,
     });
     tokio::pin!(primary_future);
     let _primary_retry_permit = (retry_permit, attempt);
@@ -221,6 +224,7 @@ async fn execute_attempt<'a>(
                 attempt_index: attempt,
                 is_hedge: true,
                 is_strict,
+                compaction,
             });
             tokio::pin!(hedge_future);
             record_hedge_launched();
@@ -492,6 +496,7 @@ async fn handle_messages_scoped(
         estimate_request_tokens(&msg_values, request.system.as_ref(), tool_values.as_deref());
 
     let workload = selection::RequestWorkload::from_request(&request, admission_token_estimate);
+    let compaction = compaction::detect_compaction(&headers, &request, &passthrough);
 
     let (mut ordered, mut pinned_prefix_len) = selection::candidate_order(
         config,
@@ -866,6 +871,7 @@ async fn handle_messages_scoped(
                     request_deadline,
                     workload,
                     strict_model,
+                    compaction,
                 )
                 .await
                 else {

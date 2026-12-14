@@ -1396,6 +1396,83 @@ async fn reasoning_policy_e2e_clamps_anthropic_budget_and_preserves_history_thin
     assert_eq!(bodies[0]["messages"], historical_messages);
 }
 
+#[tokio::test]
+async fn reasoning_policy_e2e_defaults_claude_compaction_to_low_effort() {
+    if skip_if_localhost_bind_unavailable(
+        "reasoning_policy_e2e_defaults_claude_compaction_to_low_effort",
+    ) {
+        return;
+    }
+
+    let (ant_url, captured) = spawn_capturing_anthropic_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let config_json = json!({
+        "Providers": [
+            {
+                "name": "anthropic",
+                "api_base_url": ant_url,
+                "api_key": "ant-key",
+                "protocol": "anthropic",
+                "models": ["claude-sonnet-4-6"]
+            }
+        ],
+        "Router": {
+            "default": "anthropic,claude-sonnet-4-6",
+            "tiers": ["anthropic,claude-sonnet-4-6"],
+            "tierGates": {
+                "anthropic,claude-sonnet-4-6": {
+                    "reasoningPolicy": {
+                        "maxEffort": "high"
+                    }
+                }
+            }
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    std::fs::write(&path, serde_json::to_vec(&config_json).unwrap()).unwrap();
+    let config = ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap();
+    let state = ccr_rust::router::AppState::from_config(config).unwrap();
+    let app = Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .with_state(state);
+
+    // An ordinary turn keeps the client's high effort.
+    let (status, body) = send_payload(
+        &app,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": "Analyze this architecture"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    // Claude Code's summary-generation request carries the compaction prompt
+    // as its final user message; the default cap is low.
+    let (status, body) = send_payload(
+        &app,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 4096,
+            "output_config": {"effort": "high"},
+            "messages": [{
+                "role": "user",
+                "content": "Your task is to create a detailed summary of the conversation so far, including all requests."
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let bodies = captured.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["output_config"]["effort"], "high");
+    assert_eq!(bodies[1]["output_config"]["effort"], "low");
+}
+
 async fn spawn_streaming_capable_openai_upstream() -> String {
     let app = Router::new().route(
         "/chat/completions",

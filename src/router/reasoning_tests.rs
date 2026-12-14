@@ -105,6 +105,7 @@ fn resolve_target_effort_picks_tightest_cap_and_applies_retry_step_down() {
         is_hedge: false,
         active_requests: 1,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
     assert_eq!(
         resolve_target_effort(Some(ReasoningEffort::High), &ctx_plain),
@@ -129,6 +130,7 @@ fn resolve_target_effort_picks_tightest_cap_and_applies_retry_step_down() {
         is_hedge: true,
         active_requests: 12,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
     assert_eq!(
         resolve_target_effort(Some(ReasoningEffort::Max), &ctx_all),
@@ -156,6 +158,7 @@ fn resolve_target_effort_picks_tightest_cap_and_applies_retry_step_down() {
         is_hedge: true,
         active_requests: 10,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
     assert_eq!(
         resolve_target_effort(Some(ReasoningEffort::High), &ctx_hedge),
@@ -200,6 +203,7 @@ fn resolve_target_effort_respects_bypass_on_strict() {
         is_hedge: false,
         active_requests: 0,
         is_strict: true,
+        compaction: CompactionKind::None,
     };
     assert_eq!(
         resolve_target_effort(Some(ReasoningEffort::Max), &ctx_strict_bypass),
@@ -221,6 +225,68 @@ fn resolve_target_effort_respects_bypass_on_strict() {
 }
 
 #[test]
+fn compaction_defaults_to_low_and_overrides_requested_high_effort() {
+    let policy = ReasoningPolicyConfig {
+        max_effort: Some(ReasoningEffort::Max),
+        ..Default::default()
+    };
+    assert_eq!(policy.compaction_max_effort, Some(ReasoningEffort::Low));
+
+    let ctx = ReasoningContext {
+        policy: &policy,
+        workload: base_workload(),
+        interval_remaining_pct: None,
+        attempt_index: 0,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+        compaction: CompactionKind::Codex,
+    };
+    assert_eq!(
+        resolve_target_effort(Some(ReasoningEffort::Max), &ctx),
+        Some((ReasoningEffort::Low, "compaction"))
+    );
+
+    let openai = make_provider("https://api.openai.com/v1", ProviderProtocol::Openai);
+    let mut body = json!({
+        "model": "gpt-5",
+        "reasoning_effort": "high",
+        "messages": [{"role": "user", "content": "summary"}]
+    });
+    assert!(apply_reasoning_policy(
+        &openai,
+        "openai,gpt-5",
+        &mut body,
+        ClientEffort::Known(ReasoningEffort::High),
+        &ctx
+    ));
+    assert_eq!(body["reasoning_effort"], "low");
+}
+
+#[test]
+fn compaction_cap_composes_with_a_tighter_quota_cap() {
+    let policy = ReasoningPolicyConfig {
+        quota_low_interval_pct: Some(25.0),
+        quota_low_max_effort: Some(ReasoningEffort::Minimal),
+        ..Default::default()
+    };
+    let ctx = ReasoningContext {
+        policy: &policy,
+        workload: base_workload(),
+        interval_remaining_pct: Some(10.0),
+        attempt_index: 0,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+        compaction: CompactionKind::ClaudeCode,
+    };
+    assert_eq!(
+        resolve_target_effort(Some(ReasoningEffort::Max), &ctx),
+        Some((ReasoningEffort::Minimal, "quota_low"))
+    );
+}
+
+#[test]
 fn apply_reasoning_policy_handles_openai_gemini_and_force_override() {
     let policy = ReasoningPolicyConfig {
         default_effort: Some(ReasoningEffort::Max),
@@ -235,6 +301,7 @@ fn apply_reasoning_policy_handles_openai_gemini_and_force_override() {
         is_hedge: false,
         active_requests: 0,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
 
     // Gemini OpenAI endpoint maps default Max -> "xhigh".
@@ -304,6 +371,7 @@ fn apply_reasoning_policy_handles_responses_preserving_summary() {
         is_hedge: false,
         active_requests: 0,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
     let responses_provider =
         make_provider("https://api.openai.com/v1", ProviderProtocol::Responses);
@@ -339,6 +407,7 @@ fn apply_reasoning_policy_handles_anthropic_effort_budget_none_and_preserves_mes
         is_hedge: false,
         active_requests: 0,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
 
     let original_messages = json!([
@@ -638,6 +707,7 @@ fn client_requested_effort_and_thinking_disabled_are_respected() {
         is_hedge: false,
         active_requests: 0,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
     for disabled_thinking in [json!({"type": "Disabled"}), json!(false)] {
         let mut body = json!({
@@ -671,6 +741,7 @@ fn synthetic_encoder_effort_does_not_defeat_default_effort() {
         is_hedge: false,
         active_requests: 0,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
 
     // Synthetic encoder default ("high" for e.g. deepseek-reasoner) when client_requested is None:
@@ -720,6 +791,7 @@ fn openai_forwarded_thinking_is_clamped_and_disabled_on_none() {
         is_hedge: false,
         active_requests: 0,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
     let mut clamped_body = json!({
         "model": "glm-5",
@@ -794,6 +866,7 @@ fn retry_step_down_progresses_across_attempts_and_clamps_at_minimal() {
         is_hedge: false,
         active_requests: 0,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
 
     assert_eq!(
@@ -844,6 +917,7 @@ fn anthropic_minimal_effort_maps_to_low_on_wire() {
         is_hedge: false,
         active_requests: 0,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
     let mut quota_body = json!({
         "model": "claude-sonnet-4-6",
@@ -872,6 +946,7 @@ fn anthropic_minimal_effort_maps_to_low_on_wire() {
         is_hedge: false,
         active_requests: 0,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
     let mut retry_body = json!({
         "model": "claude-sonnet-4-6",
@@ -950,6 +1025,7 @@ fn unknown_or_non_string_client_effort_is_preserved_untouched() {
         is_hedge: false,
         active_requests: 0,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
 
     let openai = make_provider("https://api.openai.com/v1", ProviderProtocol::Openai);
@@ -1001,6 +1077,7 @@ fn clamp_thinking_budget_skips_small_max_tokens_and_never_violates_floor() {
         is_hedge: false,
         active_requests: 0,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
 
     for max_tok in [1024_u64, 512_u64] {
@@ -1042,6 +1119,7 @@ fn gemini_minimal_effort_maps_to_low_on_wire() {
         is_hedge: true,
         active_requests: 0,
         is_strict: false,
+        compaction: CompactionKind::None,
     };
     let mut hedge_body = json!({
         "model": "gemini-4-hydrogen",

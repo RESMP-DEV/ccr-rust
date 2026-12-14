@@ -929,6 +929,10 @@ pub struct ReasoningPolicyConfig {
     pub default_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub max_effort: Option<ReasoningEffort>,
+    /// Compaction is a lossy handoff; high effort tends to overthink a
+    /// mechanical summary. Defaults to low for every reasoning policy.
+    #[serde(default = "default_compaction_max_effort")]
+    pub compaction_max_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub tool_continuation_max_effort: Option<ReasoningEffort>,
     #[serde(default)]
@@ -958,6 +962,7 @@ impl Default for ReasoningPolicyConfig {
         Self {
             default_effort: None,
             max_effort: None,
+            compaction_max_effort: default_compaction_max_effort(),
             tool_continuation_max_effort: None,
             large_prompt_tokens: None,
             large_prompt_max_effort: None,
@@ -973,6 +978,10 @@ impl Default for ReasoningPolicyConfig {
     }
 }
 
+fn default_compaction_max_effort() -> Option<ReasoningEffort> {
+    Some(ReasoningEffort::Low)
+}
+
 /// Partial field-by-field override for [`ReasoningPolicyConfig`] inside a UTC window override.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -981,6 +990,8 @@ pub struct ReasoningPolicyOverride {
     pub default_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub max_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub compaction_max_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub tool_continuation_max_effort: Option<ReasoningEffort>,
     #[serde(default)]
@@ -1015,6 +1026,9 @@ impl ReasoningPolicyOverride {
         }
         if let Some(v) = self.max_effort {
             merged.max_effort = Some(v);
+        }
+        if let Some(v) = self.compaction_max_effort {
+            merged.compaction_max_effort = Some(v);
         }
         if let Some(v) = self.tool_continuation_max_effort {
             merged.tool_continuation_max_effort = Some(v);

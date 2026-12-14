@@ -12,8 +12,10 @@ use serde_json::{json, Map, Value};
 use tracing::info;
 
 use crate::config::{Config, Provider, ProviderProtocol, ReasoningEffort, ReasoningPolicyConfig};
+use crate::metrics::{record_reasoning_policy_change, record_reasoning_policy_evaluation};
 use crate::quota::QuotaTracker;
 
+use super::compaction::CompactionKind;
 use super::selection::{current_utc_hour, fresh_snapshot, RequestWorkload};
 use super::types::{AnthropicRequest, InboundPassthrough};
 
@@ -26,12 +28,17 @@ pub(super) struct ReasoningContext<'a> {
     pub(super) is_hedge: bool,
     pub(super) active_requests: usize,
     pub(super) is_strict: bool,
+    pub(super) compaction: CompactionKind,
 }
 
 fn tightest_cap(ctx: &ReasoningContext<'_>) -> Option<(ReasoningEffort, &'static str)> {
     let policy = ctx.policy;
     let candidates = [
         policy.max_effort.map(|cap| (cap, "max_effort")),
+        policy
+            .compaction_max_effort
+            .filter(|_| ctx.compaction.is_compaction())
+            .map(|cap| (cap, "compaction")),
         policy
             .tool_continuation_max_effort
             .filter(|_| ctx.workload.is_tool_result_continuation)
@@ -73,6 +80,44 @@ fn tightest_cap(ctx: &ReasoningContext<'_>) -> Option<(ReasoningEffort, &'static
         }
     }
     best
+}
+
+fn protocol_label(protocol: ProviderProtocol) -> &'static str {
+    match protocol {
+        ProviderProtocol::Openai => "openai",
+        ProviderProtocol::Responses => "responses",
+        ProviderProtocol::Anthropic => "anthropic",
+    }
+}
+
+fn effort_label(effort: Option<ReasoningEffort>) -> &'static str {
+    match effort {
+        None => "absent",
+        Some(ReasoningEffort::None) => "none",
+        Some(ReasoningEffort::Minimal) => "minimal",
+        Some(ReasoningEffort::Low) => "low",
+        Some(ReasoningEffort::Medium) => "medium",
+        Some(ReasoningEffort::High) => "high",
+        Some(ReasoningEffort::Max) => "max",
+    }
+}
+
+fn client_effort_label(effort: ClientEffort) -> &'static str {
+    match effort {
+        ClientEffort::Absent => "absent",
+        ClientEffort::Known(effort) => effort_label(Some(effort)),
+        ClientEffort::Unknown => "unknown",
+    }
+}
+
+fn attempt_label(attempt_index: usize, is_hedge: bool) -> &'static str {
+    if is_hedge {
+        "hedge"
+    } else if attempt_index > 0 {
+        "retry"
+    } else {
+        "initial"
+    }
 }
 
 pub(super) fn resolve_target_effort(
@@ -248,9 +293,29 @@ pub(super) fn apply_reasoning_policy(
     ctx: &ReasoningContext<'_>,
 ) -> bool {
     if ctx.is_strict && ctx.policy.bypass_on_strict {
+        record_reasoning_policy_evaluation(
+            tier,
+            protocol_label(provider.protocol),
+            "skipped",
+            "strict_bypass",
+            client_effort_label(client_requested),
+            "unchanged",
+            attempt_label(ctx.attempt_index, ctx.is_hedge),
+            ctx.compaction.as_label(),
+        );
         return false;
     }
     let Some(obj) = body.as_object_mut() else {
+        record_reasoning_policy_evaluation(
+            tier,
+            protocol_label(provider.protocol),
+            "skipped",
+            "request_body_invalid",
+            client_effort_label(client_requested),
+            "unchanged",
+            attempt_label(ctx.attempt_index, ctx.is_hedge),
+            ctx.compaction.as_label(),
+        );
         return false;
     };
 
@@ -260,6 +325,13 @@ pub(super) fn apply_reasoning_policy(
         ClientEffort::Unknown => (true, None),
     };
     let skip_effort = provider.force_reasoning_effort.is_some() || skip_client_unknown;
+    let effort_skip_reason = if provider.force_reasoning_effort.is_some() {
+        Some("provider_forced")
+    } else if skip_client_unknown {
+        Some("client_unknown_preserved")
+    } else {
+        None
+    };
     let mut requested_effort: Option<ReasoningEffort> = None;
     let mut effective_effort: Option<ReasoningEffort> = None;
     let mut reason: Option<&'static str> = None;
@@ -353,16 +425,58 @@ pub(super) fn apply_reasoning_policy(
     }
 
     let changed = effort_changed || budget_clamped || thinking_disabled;
+    let protocol = protocol_label(provider.protocol);
+    let attempt = attempt_label(ctx.attempt_index, ctx.is_hedge);
+    let request_kind = ctx.compaction.as_label();
+    let reason_label = reason
+        .or(thinking_disabled.then_some("thinking_disabled"))
+        .or(effort_skip_reason)
+        .or(budget_clamped.then_some("budget_cap"))
+        .unwrap_or("unchanged");
+    let outcome = if changed { "applied" } else { "unchanged" };
+    let effective_label = if effort_changed {
+        effort_label(effective_effort)
+    } else {
+        "unchanged"
+    };
+
+    record_reasoning_policy_evaluation(
+        tier,
+        protocol,
+        outcome,
+        reason_label,
+        client_effort_label(client_requested),
+        effective_label,
+        attempt,
+        request_kind,
+    );
+    if effort_changed {
+        record_reasoning_policy_change(tier, protocol, "effort", reason_label, request_kind);
+    }
+    if budget_clamped {
+        record_reasoning_policy_change(tier, protocol, "budget", "budget_cap", request_kind);
+    }
+    if thinking_disabled {
+        record_reasoning_policy_change(
+            tier,
+            protocol,
+            "thinking",
+            "thinking_disabled",
+            request_kind,
+        );
+    }
+
     if changed {
         info!(
             tier = %tier,
             protocol = ?provider.protocol,
-            requested_effort = ?requested_effort.map(ReasoningEffort::as_canonical_str),
-            effective_effort = ?effective_effort.map(ReasoningEffort::as_canonical_str),
-            reason = reason
-                .or(thinking_disabled.then_some("thinking_disabled"))
-                .unwrap_or("budget_cap"),
+            requested_effort = client_effort_label(client_requested),
+            effective_effort = effective_label,
+            reason = reason_label,
             budget_clamped,
+            request_kind,
+            attempt,
+            outcome,
             "Modulated reasoning policy for upstream attempt"
         );
     }
@@ -383,15 +497,51 @@ pub(super) fn modulate_attempt_request(
     is_hedge: bool,
     active_requests: usize,
     is_strict: bool,
+    compaction: CompactionKind,
 ) -> bool {
+    let requested = client_requested_effort(request, passthrough);
+    let protocol = protocol_label(provider.protocol);
+    let attempt = attempt_label(attempt_index, is_hedge);
+    let request_kind = compaction.as_label();
+    let requested_label = client_effort_label(requested);
     let Some(gate) = config.router().tier_gates.get(tier) else {
+        record_reasoning_policy_evaluation(
+            tier,
+            protocol,
+            "skipped",
+            "tier_gate_missing",
+            requested_label,
+            "unchanged",
+            attempt,
+            request_kind,
+        );
         return false;
     };
     let eff = gate.effective_at_utc_hour(current_utc_hour());
     let Some(policy) = eff.reasoning_policy.as_ref() else {
+        record_reasoning_policy_evaluation(
+            tier,
+            protocol,
+            "skipped",
+            "policy_disabled",
+            requested_label,
+            "unchanged",
+            attempt,
+            request_kind,
+        );
         return false;
     };
     if is_strict && policy.bypass_on_strict {
+        record_reasoning_policy_evaluation(
+            tier,
+            protocol,
+            "skipped",
+            "strict_bypass",
+            requested_label,
+            "unchanged",
+            attempt,
+            request_kind,
+        );
         return false;
     }
     let interval_remaining_pct = if policy.quota_low_interval_pct.is_some() {
@@ -408,8 +558,8 @@ pub(super) fn modulate_attempt_request(
         is_hedge,
         active_requests,
         is_strict,
+        compaction,
     };
-    let requested = client_requested_effort(request, passthrough);
     apply_reasoning_policy(provider, tier, body, requested, &ctx)
 }
 

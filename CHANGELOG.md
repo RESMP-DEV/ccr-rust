@@ -13,6 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added observability and a compaction default to dynamic reasoning
+  modulation. Every per-attempt policy evaluation now increments
+  `ccr_reasoning_policy_evaluations_total` with bounded `tier`, `protocol`,
+  `outcome`, `reason`, `requested_effort`, `effective_effort`, `attempt`, and
+  `request_kind` labels; concrete effort, thinking-budget, and
+  thinking-disable changes increment `ccr_reasoning_policy_changes_total`.
+  The applied log line now records the same request kind and attempt class.
+  Context compaction is detected from Codex
+  `x-codex-turn-metadata.request_kind == "compaction"` and from Claude Code's
+  final-user-message summary prompts. Every reasoning policy now defaults
+  `compactionMaxEffort` to `low`, configurable per policy and per UTC window,
+  because compaction is a lossy handoff where high effort tends to overthink a
+  mechanical summary.
+
 - Activated the Tetra vLLM loopback tunnel on 2026-12-11 with user
   authorization and repointed `scripts/tetra_vllm_tunnel.sh` from Tetra
   `127.0.0.1:8317` to `127.0.0.1:30001`, where the live server now serves

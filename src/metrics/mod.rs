@@ -124,6 +124,31 @@ lazy_static! {
     )
     .unwrap();
 
+    // Dynamic reasoning modulation telemetry. Every label is a closed set
+    // except `tier`, which is bounded by the configured tier chain.
+    static ref REASONING_POLICY_EVALUATIONS_TOTAL: CounterVec = register_counter_vec!(
+        "ccr_reasoning_policy_evaluations_total",
+        "Reasoning policy evaluations per tier, outcome, reason, effort, attempt class, and request kind",
+        &[
+            "tier",
+            "protocol",
+            "outcome",
+            "reason",
+            "requested_effort",
+            "effective_effort",
+            "attempt",
+            "request_kind"
+        ]
+    )
+    .unwrap();
+
+    static ref REASONING_POLICY_CHANGES_TOTAL: CounterVec = register_counter_vec!(
+        "ccr_reasoning_policy_changes_total",
+        "Reasoning policy wire changes per tier, protocol, change type, and request kind",
+        &["tier", "protocol", "change", "reason", "request_kind"]
+    )
+    .unwrap();
+
     // Cardinality: `served_model` is bounded by the models configured for the
     // router, so this label set stays small.
     static ref SERVED_MODEL_REQUESTS_TOTAL: CounterVec = register_counter_vec!(
@@ -971,6 +996,47 @@ pub fn record_usage(
     );
 }
 
+/// Record one dynamic reasoning-policy evaluation, whether it changed the
+/// upstream body or not. Labels are closed sets so a request cannot create
+/// unbounded Prometheus series.
+#[allow(clippy::too_many_arguments)]
+pub fn record_reasoning_policy_evaluation(
+    tier: &str,
+    protocol: &str,
+    outcome: &str,
+    reason: &str,
+    requested_effort: &str,
+    effective_effort: &str,
+    attempt: &str,
+    request_kind: &str,
+) {
+    REASONING_POLICY_EVALUATIONS_TOTAL
+        .with_label_values(&[
+            tier,
+            protocol,
+            outcome,
+            reason,
+            requested_effort,
+            effective_effort,
+            attempt,
+            request_kind,
+        ])
+        .inc();
+}
+
+/// Record one concrete wire change made by the dynamic reasoning policy.
+pub fn record_reasoning_policy_change(
+    tier: &str,
+    protocol: &str,
+    change: &str,
+    reason: &str,
+    request_kind: &str,
+) {
+    REASONING_POLICY_CHANGES_TOTAL
+        .with_label_values(&[tier, protocol, change, reason, request_kind])
+        .inc();
+}
+
 /// Record estimated USD cost for one completed request against its tier.
 ///
 /// Callers resolve the model's pricing at request time (where the tier and
@@ -1073,8 +1139,9 @@ pub fn verify_token_usage(tier: &str, local_estimate: u64, upstream_input: u64) 
 mod tests {
     use super::{
         estimate_request_tokens, key_matches_persistence_prefix, record_pre_request_tokens,
-        record_usage, ActiveStreamGuard, Arc, AtomicUsize, Ordering, AUDIT_LOG,
-        REASONING_TOKENS_TOTAL, SERVED_MODEL_REQUESTS_TOTAL,
+        record_reasoning_policy_change, record_reasoning_policy_evaluation, record_usage,
+        ActiveStreamGuard, Arc, AtomicUsize, Ordering, AUDIT_LOG, REASONING_POLICY_CHANGES_TOTAL,
+        REASONING_POLICY_EVALUATIONS_TOTAL, REASONING_TOKENS_TOTAL, SERVED_MODEL_REQUESTS_TOTAL,
     };
 
     /// The router can fall back to another tier, so the served model is
@@ -1116,6 +1183,45 @@ mod tests {
             REASONING_TOKENS_TOTAL.with_label_values(&[tier]).get(),
             before
         );
+    }
+
+    #[test]
+    fn reasoning_policy_metrics_record_evaluation_and_change() {
+        let tier = "reasoning-policy-metrics-tier";
+        let evaluation = REASONING_POLICY_EVALUATIONS_TOTAL.with_label_values(&[
+            tier,
+            "openai",
+            "applied",
+            "compaction",
+            "high",
+            "low",
+            "initial",
+            "codex_compaction",
+        ]);
+        let change = REASONING_POLICY_CHANGES_TOTAL.with_label_values(&[
+            tier,
+            "openai",
+            "effort",
+            "compaction",
+            "codex_compaction",
+        ]);
+        let evaluation_before = evaluation.get();
+        let change_before = change.get();
+
+        record_reasoning_policy_evaluation(
+            tier,
+            "openai",
+            "applied",
+            "compaction",
+            "high",
+            "low",
+            "initial",
+            "codex_compaction",
+        );
+        record_reasoning_policy_change(tier, "openai", "effort", "compaction", "codex_compaction");
+
+        assert_eq!(evaluation.get() - evaluation_before, 1.0);
+        assert_eq!(change.get() - change_before, 1.0);
     }
 
     #[test]

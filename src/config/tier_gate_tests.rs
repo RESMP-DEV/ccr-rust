@@ -453,7 +453,8 @@ fn reasoning_policy_serde_overrides_and_validation_rules() {
                 "startHourUtc": 15,
                 "endHourUtc": 1,
                 "reasoningPolicy": {
-                    "maxEffort": "max"
+                    "maxEffort": "max",
+                    "compactionMaxEffort": "medium"
                 }
             }
         ]
@@ -465,12 +466,17 @@ fn reasoning_policy_serde_overrides_and_validation_rules() {
     let peak_rp = peak.reasoning_policy.expect("base reasoningPolicy");
     assert_eq!(peak_rp.default_effort, Some(ReasoningEffort::Medium));
     assert_eq!(peak_rp.max_effort, Some(ReasoningEffort::Max));
+    assert_eq!(peak_rp.compaction_max_effort, Some(ReasoningEffort::Low));
     assert!(!peak_rp.bypass_on_strict);
 
     let offpeak = gate.effective_at_utc_hour(20);
     let offpeak_rp = offpeak.reasoning_policy.expect("override reasoningPolicy");
     assert_eq!(offpeak_rp.default_effort, Some(ReasoningEffort::Medium));
     assert_eq!(offpeak_rp.max_effort, Some(ReasoningEffort::Max));
+    assert_eq!(
+        offpeak_rp.compaction_max_effort,
+        Some(ReasoningEffort::Medium)
+    );
     assert_eq!(
         offpeak_rp.tool_continuation_max_effort,
         Some(ReasoningEffort::Low)

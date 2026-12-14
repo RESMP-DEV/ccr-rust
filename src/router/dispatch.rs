@@ -168,6 +168,7 @@ pub(super) struct TryRequestArgs<'a> {
     pub(super) is_hedge: bool,
     pub(super) active_requests: usize,
     pub(super) is_strict: bool,
+    pub(super) compaction: super::compaction::CompactionKind,
 }
 
 /// Resolve the model id that goes on the wire for one provider.
@@ -294,6 +295,7 @@ pub(super) struct AttemptDispatchParams<'a, 'b> {
     pub(super) attempt_index: usize,
     pub(super) is_hedge: bool,
     pub(super) is_strict: bool,
+    pub(super) compaction: super::compaction::CompactionKind,
 }
 
 pub(super) async fn dispatch_attempt<'a, 'b>(
@@ -336,6 +338,7 @@ pub(super) async fn dispatch_attempt<'a, 'b>(
             is_hedge: params.is_hedge,
             active_requests: params.state.retry_budget.active_requests(),
             is_strict: params.is_strict,
+            compaction: params.compaction,
         },
         hook,
     )
@@ -412,6 +415,7 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
         is_hedge,
         active_requests,
         is_strict,
+        compaction,
     } = args;
     let provider = config.resolve_provider(tier).ok_or_else(|| {
         TryRequestError::Other(anyhow::anyhow!("Provider not found for tier: {}", tier))
@@ -454,6 +458,7 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
         is_hedge,
         active_requests,
         is_strict,
+        compaction,
     );
 
     let protocol_args = TryRequestProtocolArgs {

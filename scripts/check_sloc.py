@@ -176,7 +176,12 @@ SOURCE_ROOT = ROOT / "src"
 # (alpha, beta) cross-field check in config/validate.rs, and missing-field
 # validation tests in router/cache_economics.rs).
 # Measured total 62866; zero hotspot ceilings changed.
-TOTAL_CEILING = 62_866
+# Re-pinned 2026-12-11 for dynamic reasoning telemetry and compaction-aware
+# effort defaults: router/compaction.rs and its tests, bounded evaluation and
+# change counters in metrics/mod.rs, compaction cap propagation through
+# reasoning.rs and dispatch, and config/default/E2E coverage.
+# Measured total 63485; zero hotspot ceilings changed.
+TOTAL_CEILING = 63_485
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
