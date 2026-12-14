@@ -21,18 +21,12 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use ccr_rust::router::ThoughtSignatureCache;
+use support::skip_if_localhost_bind_unavailable;
+mod support;
 
 const GEMINI_PATH: &str = "/generativelanguage.googleapis.com/v1beta/openai";
 const GEMINI_CHAT_PATH: &str = "/generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 const BYPASS_SIG: &str = "skip_thought_signature_validator";
-
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets in this environment");
-    true
-}
 
 fn build_app(config: ccr_rust::config::Config) -> Router {
     let state = ccr_rust::router::AppState::from_config(config).unwrap();

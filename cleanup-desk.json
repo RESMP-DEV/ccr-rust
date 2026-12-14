@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "tool": "cleanup-desk",
-  "measured_at": "2026-12-14T08:26:33+00:00",
-  "source_revision": "9ca5389c7bf3a5fafbc2de1862316a0a750926b4",
+  "measured_at": "2026-12-14T15:01:36+00:00",
+  "source_revision": "dde18c64be20be00277adf191299535e5f5c93c3",
   "settings": {
     "loc_threshold": 1000,
     "ceiling_notes": {
@@ -13,7 +13,8 @@
       "src/config/types.rs": "raised from 1935 to 1949 on 2026-12-14: the file had already outgrown the lock on main, because the repository's gate did not run the lock; this records the tree as it stands and does not loosen anything above it",
       "src/metrics/mod.rs": "raised from 1317 to 1423 on 2026-12-14: the file had already outgrown the lock on main, because the repository's gate did not run the lock; this records the tree as it stands and does not loosen anything above it",
       "src/router/dispatch.rs": "raised from 1581 to 1586 on 2026-12-14: the file had already outgrown the lock on main, because the repository's gate did not run the lock; this records the tree as it stands and does not loosen anything above it",
-      "scripts/ccr_fallback_policy.py": "raised from 1809 to 1812 on 2026-12-14: ruff format expands the call layouts in this file; the policy text is unchanged"
+      "scripts/ccr_fallback_policy.py": "raised from 1809 to 1812 on 2026-12-14: ruff format expands the call layouts in this file; the policy text is unchanged",
+      "tests/integration_codex.rs": "1674 on 2026-12-14, down from the 1702 main carried: the shared fixtures remove 28 lines and restoring the tool-metrics route this refactor had dropped puts 5 back"
     }
   },
   "file_ceilings": {
@@ -25,7 +26,7 @@
     "src/config/types.rs": 1949,
     "src/config/validate.rs": 1153,
     "src/debug_capture.rs": 1101,
-    "src/frontend/codex.rs": 1322,
+    "src/frontend/codex.rs": 1289,
     "src/main.rs": 1181,
     "src/metrics/mod.rs": 1423,
     "src/metrics/persistence.rs": 1101,
@@ -40,19 +41,19 @@
     "src/router/selection.rs": 2283,
     "src/router/translate_response.rs": 1288,
     "src/transform/minimax.rs": 1023,
-    "src/transform/openai_to_anthropic/mod.rs": 1033,
-    "src/transformer/mod.rs": 1056,
-    "tests/integration_claude_code.rs": 1021,
-    "tests/integration_codex.rs": 1702,
+    "src/transform/openai_to_anthropic/mod.rs": 1030,
+    "src/transformer/mod.rs": 1038,
+    "tests/integration_claude_code.rs": 1014,
+    "tests/integration_codex.rs": 1674,
     "tests/integration_meta_responses.rs": 1089,
     "tests/integration_reasoning_controls.rs": 1085,
-    "tests/integration_responses.rs": 1361,
-    "tests/test_gemini_thought_signatures.rs": 1452,
-    "tests/test_routing.rs": 2640,
-    "tests/test_tier_gates.rs": 1974
+    "tests/integration_responses.rs": 1348,
+    "tests/test_gemini_thought_signatures.rs": 1446,
+    "tests/test_routing.rs": 2633,
+    "tests/test_tier_gates.rs": 1950
   },
   "ceilings": {
-    "hygiene.duplicate-block": 38,
+    "hygiene.duplicate-block": 19,
     "hygiene.orphan-script": 1,
     "pep8.N802": 2,
     "pep8.N818": 1

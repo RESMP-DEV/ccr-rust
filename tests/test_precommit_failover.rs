@@ -9,9 +9,11 @@ use axum::Router;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use support::{skip_if_localhost_bind_unavailable, spawn_upstream};
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+mod support;
 
 fn build_app_with_trackers(
     config: ccr_rust::config::Config,
@@ -38,23 +40,6 @@ fn build_app_with_tracker(
 ) -> (Router, Arc<ccr_rust::ratelimit::RateLimitTracker>) {
     let (app, ratelimit_tracker, _breaker) = build_app_with_trackers(config);
     (app, ratelimit_tracker)
-}
-
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets");
-    true
-}
-
-async fn spawn_upstream(app: Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
 }
 
 async fn spawn_upstream_counted(

@@ -13,16 +13,13 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::middleware;
-use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
-use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
-use tokio_stream::wrappers::ReceiverStream;
 #[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -33,14 +30,9 @@ use ccr_rust::config::Config;
 use ccr_rust::reload::spawn_sighup_handler;
 use ccr_rust::reload::{handle_admin_reload, ReloadCoordinator, ReloadReport};
 use ccr_rust::router::{handle_messages, list_models, require_client_auth, AppState};
-
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets in this environment");
-    true
-}
+use support::skip_if_localhost_bind_unavailable;
+use support::start_gated_openai_sse_server;
+mod support;
 
 fn write_json_atomic(path: &Path, value: &Value) {
     let parent = path.parent().expect("config path must have parent");
@@ -71,78 +63,6 @@ fn build_auth_router(state: AppState) -> Router {
         ))
         .layer(CorsLayer::permissive())
         .with_state(state)
-}
-
-async fn start_gated_openai_sse_server(
-    tail_gate: Arc<Notify>,
-    upstream_closed: Arc<AtomicBool>,
-) -> String {
-    let app = Router::new().route(
-        "/chat/completions",
-        post(move || {
-            let tail_gate = tail_gate.clone();
-            let upstream_closed = upstream_closed.clone();
-            async move {
-                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
-                tokio::spawn(async move {
-                    let first = format!(
-                        "data: {}\n\n",
-                        json!({
-                            "id": "chatcmpl-tier-a",
-                            "object": "chat.completion.chunk",
-                            "created": 1730000000,
-                            "model": "m_a",
-                            "choices": [{
-                                "index": 0,
-                                "delta": {"role": "assistant", "content": "tier-a-head"},
-                                "finish_reason": null
-                            }]
-                        })
-                    );
-                    if tx.send(Ok(Bytes::from(first))).await.is_err() {
-                        upstream_closed.store(true, Ordering::SeqCst);
-                        return;
-                    }
-                    tokio::select! {
-                        _ = tail_gate.notified() => {}
-                        _ = tx.closed() => {
-                            upstream_closed.store(true, Ordering::SeqCst);
-                            return;
-                        }
-                    }
-                    let tail = format!(
-                        "data: {}\n\ndata: [DONE]\n\n",
-                        json!({
-                            "id": "chatcmpl-tier-a",
-                            "object": "chat.completion.chunk",
-                            "created": 1730000000,
-                            "model": "m_a",
-                            "choices": [{
-                                "index": 0,
-                                "delta": {"content": "-tier-a-tail"},
-                                "finish_reason": "stop"
-                            }]
-                        })
-                    );
-                    let _ = tx.send(Ok(Bytes::from(tail))).await;
-                    upstream_closed.store(true, Ordering::SeqCst);
-                });
-
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/event-stream")
-                    .body(Body::from_stream(ReceiverStream::new(rx)))
-                    .unwrap()
-            }
-        }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    format!("http://{addr}")
 }
 
 async fn start_instant_openai_server(reply_text: &'static str, model_name: &'static str) -> String {
@@ -190,8 +110,15 @@ async fn concurrent_sse_stream_finishes_on_old_policy_while_new_request_uses_rel
 
     let tail_gate = Arc::new(Notify::new());
     let upstream_closed = Arc::new(AtomicBool::new(false));
-    let tier_a_url =
-        start_gated_openai_sse_server(tail_gate.clone(), upstream_closed.clone()).await;
+    let tier_a_url = start_gated_openai_sse_server(
+        tail_gate.clone(),
+        upstream_closed.clone(),
+        "chatcmpl-tier-a",
+        "m_a",
+        "tier-a-head",
+        "-tier-a-tail",
+    )
+    .await;
     let tier_b_url = start_instant_openai_server("tier-b-ok", "m_b").await;
 
     let dir = tempfile::tempdir().unwrap();

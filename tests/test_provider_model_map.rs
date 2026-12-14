@@ -8,23 +8,19 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::body::Body;
 use axum::extract::State;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use tower::ServiceExt;
+use support::skip_if_localhost_bind_unavailable;
+
+async fn send(app: &Router, body: Value) -> (StatusCode, Value) {
+    support::send_json(app, "/v1/messages", body).await
+}
+mod support;
 
 /// Skip integration tests that require opening localhost sockets.
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets");
-    true
-}
-
 /// OpenAI-compatible upstream that records the `model` field of every
 /// request it serves.
 async fn spawn_recording_upstream() -> (String, Arc<Mutex<Vec<String>>>) {
@@ -102,28 +98,6 @@ fn build_app(config: ccr_rust::config::Config) -> Router {
 }
 
 /// Send an Anthropic-shaped client request and return the status and body.
-async fn send(app: &Router, body: Value) -> (StatusCode, Value) {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let value = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|_| json!({"raw_body": String::from_utf8_lossy(&bytes).to_string()}));
-    (status, value)
-}
-
 /// A retired model id pinned by a client is aliased onto its successor: the
 /// upstream receives the mapped id and the client response reports it.
 #[tokio::test]

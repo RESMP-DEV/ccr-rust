@@ -23,16 +23,11 @@ use tower::ServiceExt;
 use ccr_rust::config::Config;
 use ccr_rust::metrics::{get_active_requests, get_active_streams};
 use ccr_rust::router::{handle_chat_completions, handle_messages, handle_responses, AppState};
+use support::skip_if_localhost_bind_unavailable;
+use support::start_gated_openai_sse_server;
+mod support;
 
 static STREAM_GUARD_TEST_LOCK: Mutex<()> = Mutex::const_new(());
-
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets in this environment");
-    true
-}
 
 fn build_test_state(config: Config) -> AppState {
     AppState::from_config(config).unwrap()
@@ -82,78 +77,6 @@ fn load_test_config(mock_url: &str, protocol: &str) -> Config {
     )
     .unwrap();
     Config::from_file(config_path.to_str().unwrap()).unwrap()
-}
-
-async fn start_gated_openai_sse_server(
-    tail_gate: Arc<Notify>,
-    upstream_closed: Arc<AtomicBool>,
-) -> String {
-    let app = Router::new().route(
-        "/chat/completions",
-        post(move || {
-            let tail_gate = tail_gate.clone();
-            let upstream_closed = upstream_closed.clone();
-            async move {
-                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
-                tokio::spawn(async move {
-                    let first = format!(
-                        "data: {}\n\n",
-                        json!({
-                            "id": "chatcmpl-guard",
-                            "object": "chat.completion.chunk",
-                            "created": 1730000000,
-                            "model": "test-model",
-                            "choices": [{
-                                "index": 0,
-                                "delta": {"role": "assistant", "content": "hello"},
-                                "finish_reason": null
-                            }]
-                        })
-                    );
-                    if tx.send(Ok(Bytes::from(first))).await.is_err() {
-                        upstream_closed.store(true, Ordering::SeqCst);
-                        return;
-                    }
-                    tokio::select! {
-                        _ = tail_gate.notified() => {}
-                        _ = tx.closed() => {
-                            upstream_closed.store(true, Ordering::SeqCst);
-                            return;
-                        }
-                    }
-                    let tail = format!(
-                        "data: {}\n\ndata: [DONE]\n\n",
-                        json!({
-                            "id": "chatcmpl-guard",
-                            "object": "chat.completion.chunk",
-                            "created": 1730000000,
-                            "model": "test-model",
-                            "choices": [{
-                                "index": 0,
-                                "delta": {"content": " world"},
-                                "finish_reason": "stop"
-                            }]
-                        })
-                    );
-                    let _ = tx.send(Ok(Bytes::from(tail))).await;
-                    upstream_closed.store(true, Ordering::SeqCst);
-                });
-
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/event-stream")
-                    .body(Body::from_stream(ReceiverStream::new(rx)))
-                    .unwrap()
-            }
-        }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    format!("http://{addr}")
 }
 
 async fn start_gated_anthropic_sse_server(
@@ -282,7 +205,15 @@ async fn responses_stream_holds_guards_mid_stream_with_single_stream_count() {
 
     let tail_gate = Arc::new(Notify::new());
     let upstream_closed = Arc::new(AtomicBool::new(false));
-    let mock_url = start_gated_openai_sse_server(tail_gate.clone(), upstream_closed.clone()).await;
+    let mock_url = start_gated_openai_sse_server(
+        tail_gate.clone(),
+        upstream_closed.clone(),
+        "chatcmpl-guard",
+        "test-model",
+        "hello",
+        " world",
+    )
+    .await;
     let state = build_test_state(load_test_config(&mock_url, "openai"));
     let router_url = start_router_server(state.clone()).await;
 
@@ -345,7 +276,15 @@ async fn responses_stream_early_client_drop_cancels_upstream_and_guards() {
 
     let tail_gate = Arc::new(Notify::new());
     let upstream_closed = Arc::new(AtomicBool::new(false));
-    let mock_url = start_gated_openai_sse_server(tail_gate.clone(), upstream_closed.clone()).await;
+    let mock_url = start_gated_openai_sse_server(
+        tail_gate.clone(),
+        upstream_closed.clone(),
+        "chatcmpl-guard",
+        "test-model",
+        "hello",
+        " world",
+    )
+    .await;
     let state = build_test_state(load_test_config(&mock_url, "openai"));
     let router_url = start_router_server(state.clone()).await;
 
@@ -401,8 +340,15 @@ async fn chat_completions_stream_clean_completion_and_early_client_drop() {
     {
         let tail_gate = Arc::new(Notify::new());
         let upstream_closed = Arc::new(AtomicBool::new(false));
-        let mock_url =
-            start_gated_openai_sse_server(tail_gate.clone(), upstream_closed.clone()).await;
+        let mock_url = start_gated_openai_sse_server(
+            tail_gate.clone(),
+            upstream_closed.clone(),
+            "chatcmpl-guard",
+            "test-model",
+            "hello",
+            " world",
+        )
+        .await;
         let state = build_test_state(load_test_config(&mock_url, "openai"));
         let router_url = start_router_server(state.clone()).await;
 
@@ -454,8 +400,15 @@ async fn chat_completions_stream_clean_completion_and_early_client_drop() {
     {
         let tail_gate = Arc::new(Notify::new());
         let upstream_closed = Arc::new(AtomicBool::new(false));
-        let mock_url =
-            start_gated_openai_sse_server(tail_gate.clone(), upstream_closed.clone()).await;
+        let mock_url = start_gated_openai_sse_server(
+            tail_gate.clone(),
+            upstream_closed.clone(),
+            "chatcmpl-guard",
+            "test-model",
+            "hello",
+            " world",
+        )
+        .await;
         let state = build_test_state(load_test_config(&mock_url, "openai"));
         let router_url = start_router_server(state.clone()).await;
 

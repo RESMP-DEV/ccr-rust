@@ -12,6 +12,8 @@ use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use ccr_rust::config::TierRetryConfig;
+use support::skip_if_localhost_bind_unavailable;
+mod support;
 
 // ---------------------------------------------------------------------------
 // Unit-level tests for TierRetryConfig::backoff_duration
@@ -559,15 +561,6 @@ fn build_app(config: ccr_rust::config::Config) -> Router {
 
 /// Skip integration tests that require opening localhost sockets when the
 /// execution environment forbids binding ports.
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets in this environment");
-    true
-}
-
 fn test_request_body() -> serde_json::Value {
     json!({
         "model": "mock,test-model",
