@@ -22,20 +22,30 @@ pub use kimi::KimiTransformer;
 pub use minimax::MinimaxTransformer;
 
 // Other transformers
-pub mod anthropic;
-pub use anthropic::AnthropicToOpenaiTransformer;
 pub mod anthropic_to_openai;
 pub use anthropic_to_openai::AnthropicToOpenAiResponseTransformer;
 pub mod maxtoken;
 pub use maxtoken::MaxTokenTransformer;
-pub mod openai;
 pub mod openai_to_anthropic;
 pub use openai_to_anthropic::OpenAiToAnthropicTransformer;
-pub mod registry;
-pub use registry::TransformerRegistry;
 pub mod output_compress;
 pub mod toolcompress;
 pub use output_compress::OutputCompressTransformer;
 pub use toolcompress::ToolCompressTransformer;
-pub mod thinktag;
-pub use thinktag::ThinkTagTransformer;
+
+/// Strip every `<think>`-style span that `pattern` matches from `content` and
+/// return the remaining text with the spans' contents joined as the reasoning.
+pub(crate) fn split_thinking(content: &str, pattern: &regex::Regex) -> (String, Option<String>) {
+    let mut reasoning = String::new();
+    let clean = pattern.replace_all(content, |caps: &regex::Captures| {
+        if let Some(think) = caps.get(1) {
+            if !reasoning.is_empty() {
+                reasoning.push('\n');
+            }
+            reasoning.push_str(think.as_str().trim());
+        }
+        ""
+    });
+    let reasoning_opt = (!reasoning.is_empty()).then_some(reasoning);
+    (clean.trim().to_string(), reasoning_opt)
+}

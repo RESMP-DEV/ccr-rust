@@ -57,22 +57,7 @@ impl Default for GlmTransformer {
 
 impl GlmTransformer {
     fn extract_thinking(content: &str) -> (String, Option<String>) {
-        let mut reasoning = String::new();
-        let clean = THINK_REGEX.replace_all(content, |caps: &regex::Captures| {
-            if let Some(think) = caps.get(1) {
-                if !reasoning.is_empty() {
-                    reasoning.push('\n');
-                }
-                reasoning.push_str(think.as_str().trim());
-            }
-            ""
-        });
-        let reasoning_opt = if reasoning.is_empty() {
-            None
-        } else {
-            Some(reasoning)
-        };
-        (clean.trim().to_string(), reasoning_opt)
+        super::split_thinking(content, &THINK_REGEX)
     }
 
     fn trailing_partial_len(text: &str, token: &str) -> usize {

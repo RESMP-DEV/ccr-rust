@@ -94,8 +94,9 @@ Standard OpenAI- or Anthropic-compatible upstreams need **config only** — no
 code changes (see [docs/configuration.md](docs/configuration.md)). Only add
 code when a provider truly needs normalization:
 
-1. Add a transformer in `src/transform/` and register it in **both** registry
-   construction paths (`src/transform/registry.rs` and `src/transformer/mod.rs`)
+1. Add a transformer under `src/transformer/` (or `src/transform/` when it is a
+   provider format adapter) and register it in the one registry,
+   `TransformerRegistry::new` in `src/transformer/mod.rs`
 2. Add a protocol variant only if the upstream cannot fit the current transport model
 3. Update `docs/configuration.md` with API key setup
 4. Add integration coverage in `tests/` (mocked upstreams) and run `cargo test --all-features`

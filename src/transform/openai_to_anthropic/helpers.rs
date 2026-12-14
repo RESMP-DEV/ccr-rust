@@ -154,24 +154,7 @@ pub(super) fn transform_message_content_to_anthropic(
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|block| {
-                let thinking = block.get("thinking")?.as_str()?.to_string();
-                if thinking.is_empty() {
-                    return None;
-                }
-                let mut value = serde_json::json!({
-                    "type": "thinking",
-                    "thinking": thinking
-                });
-                if let Some(signature) = block
-                    .get("signature")
-                    .and_then(Value::as_str)
-                    .filter(|signature| !signature.is_empty())
-                {
-                    value["signature"] = Value::String(signature.to_string());
-                }
-                Some(value)
-            })
+            .filter_map(|block| thinking_block(&block))
             .collect::<Vec<_>>();
         if !thinking_blocks.is_empty() {
             if !message_obj.contains_key("content") {
@@ -822,6 +805,27 @@ fn generated_tool_id(name: &str, arguments: &str, ordinal: usize) -> String {
     let mut hasher = DefaultHasher::new();
     (name, arguments, ordinal).hash(&mut hasher);
     format!("toolu_{:016x}", hasher.finish())
+}
+
+/// One Anthropic `thinking` content block from a provider block that carries
+/// thinking text, with its signature when the provider sent one.
+pub(crate) fn thinking_block(block: &Value) -> Option<Value> {
+    let thinking = block.get("thinking")?.as_str()?.to_string();
+    if thinking.is_empty() {
+        return None;
+    }
+    let mut value = serde_json::json!({
+        "type": "thinking",
+        "thinking": thinking
+    });
+    if let Some(signature) = block
+        .get("signature")
+        .and_then(Value::as_str)
+        .filter(|signature| !signature.is_empty())
+    {
+        value["signature"] = Value::String(signature.to_string());
+    }
+    Some(value)
 }
 
 #[cfg(test)]

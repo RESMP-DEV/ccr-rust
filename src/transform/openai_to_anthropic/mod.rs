@@ -10,7 +10,7 @@
 //! - Response: choices array → message format
 //! - Tool calls → tool_use content blocks
 
-mod helpers;
+pub(crate) mod helpers;
 use helpers::*;
 
 use crate::transformer::Transformer;
@@ -36,9 +36,6 @@ use tracing::debug;
 /// - Tool calls → tool_use content blocks
 #[derive(Debug, Clone)]
 pub struct OpenAiToAnthropicTransformer;
-
-/// Backwards-compatible alias for existing references.
-pub type OpenaiToAnthropicTransformer = OpenAiToAnthropicTransformer;
 
 impl Transformer for OpenAiToAnthropicTransformer {
     fn name(&self) -> &str {
