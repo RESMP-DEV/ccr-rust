@@ -13,60 +13,8 @@ use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 use ccr_rust::circuit_breaker::{CircuitBreaker, CircuitFailureKind, CircuitStateKind};
-
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets in this environment");
-    true
-}
-
-async fn spawn_fixed_upstream(status: u16, body: Value) -> (String, Arc<AtomicUsize>) {
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = hits.clone();
-    let status = StatusCode::from_u16(status).expect("valid status code");
-    let app = Router::new().route(
-        "/chat/completions",
-        post(move || {
-            let hits = counter.clone();
-            let body = body.clone();
-            async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                if status.is_success() {
-                    axum::Json(json!({
-                        "id": "resp_ok",
-                        "object": "chat.completion",
-                        "created": 1,
-                        "model": "test-model",
-                        "choices": [{
-                            "index": 0,
-                            "message": {"role": "assistant", "content": "ok"},
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {"prompt_tokens": 1, "completion_tokens": 1}
-                    }))
-                    .into_response()
-                } else {
-                    (status, axum::Json(body)).into_response()
-                }
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), hits)
-}
-
-fn load_config(config_json: &Value) -> ccr_rust::config::Config {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.json");
-    std::fs::write(&path, serde_json::to_vec(config_json).unwrap()).unwrap();
-    ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap()
-}
+use support::{load_config, skip_if_localhost_bind_unavailable, spawn_fixed_upstream};
+mod support;
 
 fn build_app_with_breaker(
     config: ccr_rust::config::Config,

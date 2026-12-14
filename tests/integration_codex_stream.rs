@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Integration tests for Codex streaming conversion from Anthropic SSE to OpenAI SSE.
 
-use axum::body::{to_bytes, Body};
+use axum::body::to_bytes;
 use axum::http::StatusCode;
-use axum::response::Response;
-use axum::routing::post;
-use axum::Router;
 use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
 use tokio::time::{timeout, Duration};
-use tokio_stream::wrappers::ReceiverStream;
 
 mod support;
 
@@ -20,63 +15,13 @@ fn sse_event(event_type: &str, payload: Value) -> String {
 }
 
 async fn start_anthropic_stream_server(chunks: Vec<(Bytes, u64)>) -> String {
-    start_anthropic_stream_server_with_gate(chunks, None).await
-}
-
-async fn start_anthropic_stream_server_with_gate(
-    chunks: Vec<(Bytes, u64)>,
-    tail_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
-) -> String {
-    let chunks = std::sync::Arc::new(chunks);
-    let app = Router::new().route(
-        "/messages",
-        post({
-            let chunks = chunks.clone();
-            let tail_gate = tail_gate.clone();
-            move || {
-                let chunks = chunks.clone();
-                let tail_gate = tail_gate.clone();
-                async move {
-                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
-                    tokio::spawn(async move {
-                        for (index, (chunk, delay_ms)) in chunks.iter().enumerate() {
-                            if tx.send(Ok(chunk.clone())).await.is_err() {
-                                return;
-                            }
-                            if index == 0 {
-                                if let Some(gate) = &tail_gate {
-                                    gate.notified().await;
-                                }
-                            }
-                            if *delay_ms > 0 {
-                                tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
-                            }
-                        }
-                    });
-
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/event-stream")
-                        .body(Body::from_stream(ReceiverStream::new(rx)))
-                        .unwrap()
-                }
-            }
-        }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    format!("http://{}", addr)
+    support::start_chunked_sse_server("/messages", chunks, None).await
 }
 
 #[tokio::test]
 async fn test_anthropic_stream_chunk_boundary_inside_frame_is_parsed() {
     // Skip if we cannot bind localhost sockets in this environment
-    if support::skip_if_localhost_bind_unavailable() {
+    if support::skip_if_localhost_bind_unavailable("integration_codex_stream::1") {
         return;
     }
     let message_start = sse_event(
@@ -171,7 +116,7 @@ async fn test_anthropic_stream_chunk_boundary_inside_frame_is_parsed() {
 #[tokio::test]
 async fn test_anthropic_stream_emits_first_assistant_delta_before_completion() {
     // Skip if we cannot bind localhost sockets in this environment
-    if support::skip_if_localhost_bind_unavailable() {
+    if support::skip_if_localhost_bind_unavailable("integration_codex_stream::2") {
         return;
     }
     let first_event_with_delta = format!(
@@ -219,7 +164,8 @@ async fn test_anthropic_stream_emits_first_assistant_delta_before_completion() {
 
     let release_tail = std::sync::Arc::new(tokio::sync::Notify::new());
     let upstream_url =
-        start_anthropic_stream_server_with_gate(stream_chunks, Some(release_tail.clone())).await;
+        support::start_chunked_sse_server("/messages", stream_chunks, Some(release_tail.clone()))
+            .await;
     let config_json = support::make_test_config("anthropic", &upstream_url);
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
@@ -272,7 +218,7 @@ async fn test_anthropic_stream_emits_first_assistant_delta_before_completion() {
 #[tokio::test]
 async fn test_anthropic_stream_tool_deltas_and_stop_events_are_well_formed() {
     // Skip if we cannot bind localhost sockets in this environment
-    if support::skip_if_localhost_bind_unavailable() {
+    if support::skip_if_localhost_bind_unavailable("integration_codex_stream::3") {
         return;
     }
     let stream_chunks = vec![
@@ -395,7 +341,7 @@ async fn test_anthropic_stream_tool_deltas_and_stop_events_are_well_formed() {
 #[tokio::test]
 async fn test_anthropic_stream_emits_exactly_one_done_marker_at_end() {
     // Skip if we cannot bind localhost sockets in this environment
-    if support::skip_if_localhost_bind_unavailable() {
+    if support::skip_if_localhost_bind_unavailable("integration_codex_stream::4") {
         return;
     }
     let stream_chunks = vec![
@@ -460,7 +406,7 @@ async fn test_anthropic_stream_emits_exactly_one_done_marker_at_end() {
 #[tokio::test]
 async fn test_anthropic_stream_utf8_split_across_chunks() {
     // Skip if we cannot bind localhost sockets in this environment
-    if support::skip_if_localhost_bind_unavailable() {
+    if support::skip_if_localhost_bind_unavailable("integration_codex_stream::5") {
         return;
     }
     // "hello" in Japanese is "こんにちは" (Kon'nichiwa)
@@ -533,7 +479,7 @@ async fn test_anthropic_stream_utf8_split_across_chunks() {
 #[tokio::test]
 async fn test_anthropic_stream_abrupt_closure_emits_done_marker() {
     // Skip if we cannot bind localhost sockets in this environment
-    if support::skip_if_localhost_bind_unavailable() {
+    if support::skip_if_localhost_bind_unavailable("integration_codex_stream::6") {
         return;
     }
     let stream_chunks = vec![

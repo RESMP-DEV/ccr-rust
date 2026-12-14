@@ -15,6 +15,8 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use ccr_rust::frontend::{detect_frontend, FrontendType};
+use support::skip_if_localhost_bind_unavailable;
+mod support;
 
 // ---------------------------------------------------------------------------
 // Test Helpers
@@ -70,15 +72,6 @@ fn openai_request_body() -> serde_json::Value {
 
 /// Skip integration tests that require opening localhost sockets when the
 /// execution environment forbids binding ports.
-fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
-    if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
-        return false;
-    }
-
-    eprintln!("Skipping {test_name}: cannot bind localhost sockets in this environment");
-    true
-}
-
 // ---------------------------------------------------------------------------
 // Frontend Detection Tests
 // ---------------------------------------------------------------------------

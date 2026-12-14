@@ -1,58 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Integration tests for Codex streaming conversion when upstream is OpenAI-compatible SSE.
 
-use axum::body::{to_bytes, Body};
+use axum::body::to_bytes;
 use axum::http::StatusCode;
-use axum::response::Response;
-use axum::routing::post;
-use axum::Router;
 use bytes::Bytes;
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
-use tokio::time::Duration;
-use tokio_stream::wrappers::ReceiverStream;
 
 mod support;
-
-async fn start_openai_stream_server(chunks: Vec<(Bytes, u64)>) -> String {
-    let chunks = std::sync::Arc::new(chunks);
-    let app = Router::new().route(
-        "/chat/completions",
-        post({
-            let chunks = chunks.clone();
-            move || {
-                let chunks = chunks.clone();
-                async move {
-                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
-                    tokio::spawn(async move {
-                        for (chunk, delay_ms) in chunks.iter() {
-                            if tx.send(Ok(chunk.clone())).await.is_err() {
-                                return;
-                            }
-                            if *delay_ms > 0 {
-                                tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
-                            }
-                        }
-                    });
-
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/event-stream")
-                        .body(Body::from_stream(ReceiverStream::new(rx)))
-                        .unwrap()
-                }
-            }
-        }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    format!("http://{}", addr)
-}
 
 #[tokio::test]
 async fn test_codex_stream_reassembles_fragmented_openai_sse_frames() {
@@ -68,7 +22,7 @@ async fn test_codex_stream_reassembles_fragmented_openai_sse_frames() {
     }
 
     // Skip if we cannot bind localhost sockets in this environment
-    if support::skip_if_localhost_bind_unavailable() {
+    if support::skip_if_localhost_bind_unavailable("integration_codex_openai_stream::1") {
         return;
     }
     let role_frame = format!(
@@ -140,7 +94,8 @@ async fn test_codex_stream_reassembles_fragmented_openai_sse_frames() {
         (Bytes::from("data: [DONE]\n\n"), 0),
     ];
 
-    let upstream_url = start_openai_stream_server(stream_chunks).await;
+    let upstream_url =
+        support::start_chunked_sse_server("/chat/completions", stream_chunks, None).await;
     let config_json = support::make_test_config("openai", &upstream_url);
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.json");
