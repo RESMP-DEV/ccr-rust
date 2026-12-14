@@ -1111,9 +1111,7 @@ class PolicyTests(unittest.TestCase):
                 )
                 gates = derived["Router"]["tierGates"]
                 self.assertEqual(gates["minimax,MiniMax-M4"], expected_m4_main)
-                self.assertEqual(
-                    gates["minimax,MiniMax-M3.1-Flash"], expected_m31_main
-                )
+                self.assertEqual(gates["minimax,MiniMax-M3.1-Flash"], expected_m31_main)
                 self.assertIn("minimax", derived["Router"]["quotaSources"])
 
         workers = policy.derive(
@@ -1192,9 +1190,7 @@ class PolicyTests(unittest.TestCase):
                 )
                 gates = derived["Router"]["tierGates"]
                 self.assertEqual(gates["zai,glm-5.4"], expected_glm54_main)
-                self.assertEqual(
-                    gates["zai,glm-5.3-flash"], expected_glm53_flash_main
-                )
+                self.assertEqual(gates["zai,glm-5.3-flash"], expected_glm53_flash_main)
                 self.assertEqual(
                     gates["gemini-api,gemini-4-hydrogen"], expected_gemini_hydrogen
                 )
@@ -1248,9 +1244,7 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(derived["Router"]["tierGates"][route], expected_gate)
                 # The Strata gate names no quota source, while all four
                 # machine consumers now carry MiniMax quota-gated tiers.
-                self.assertEqual(
-                    set(derived["Router"]["quotaSources"]), {"minimax"}
-                )
+                self.assertEqual(set(derived["Router"]["quotaSources"]), {"minimax"})
 
     def test_derive_filters_unreferenced_quota_sources_and_rejects_unknown(
         self,

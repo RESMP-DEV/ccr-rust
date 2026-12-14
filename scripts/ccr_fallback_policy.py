@@ -464,7 +464,10 @@ MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
         "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_MAIN_TIER_GATE),
         "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_MAIN_TIER_GATE),
         "gemini-api,gemini-4-hydrogen": copy.deepcopy(_GEMINI_HYDROGEN_TIER_GATE),
-        **{route: copy.deepcopy(gate) for route, gate in _STRATA_QWEN4_35B_GATES.items()},
+        **{
+            route: copy.deepcopy(gate)
+            for route, gate in _STRATA_QWEN4_35B_GATES.items()
+        },
     }
     for name in ("config.json", "config-auth.json")
 }
