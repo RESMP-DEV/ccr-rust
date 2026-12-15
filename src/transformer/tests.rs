@@ -297,13 +297,78 @@ fn bare_maxtoken_entry_builds_default_chain() {
 
 #[test]
 fn openai_to_anthropic_registry_passes_through_anthropic_response() {
-    let body = json!({"id": "m", "content": [{"type": "text", "text": "ok"}]});
+    let body = json!({"id": "m", "type": "message", "content": [{"type": "text", "text": "ok"}]});
     let result = TransformerRegistry::new()
         .get("openai-to-anthropic")
         .unwrap()
         .transform_response(body.clone())
         .unwrap();
     assert_eq!(result, body);
+}
+
+#[test]
+fn openai_to_anthropic_rejects_content_array_without_message_type() {
+    let body = json!({"id": "m", "content": [{"type": "text", "text": "ok"}]});
+    let result = TransformerRegistry::new()
+        .get("openai-to-anthropic")
+        .unwrap()
+        .transform_response(body);
+    assert!(result.is_err(), "{:?}", result);
+}
+
+#[test]
+fn maxtoken_rejects_malformed_options() {
+    let registry = TransformerRegistry::new();
+    for options in [
+        json!({"max_tokens": "8192"}),
+        json!({"max_tokens": 0}),
+        json!({"max_tokens": u64::from(u32::MAX) + 1}),
+        json!({"only_if_missing": "yes"}),
+        json!({"override_if_higher": 1}),
+    ] {
+        let error = match registry.create_with_options_checked("maxtoken", &options) {
+            Ok(_) => panic!("expected malformed options to be rejected"),
+            Err(message) => message,
+        };
+        assert!(error.contains("maxtoken option"), "{error}");
+    }
+}
+
+#[test]
+fn maxtoken_rejects_conflicting_only_if_missing_and_override_if_higher() {
+    let registry = TransformerRegistry::new();
+    let options = json!({"max_tokens": 4096, "only_if_missing": true, "override_if_higher": true});
+    let error = match registry.create_with_options_checked("maxtoken", &options) {
+        Ok(_) => panic!("expected conflicting options to be rejected"),
+        Err(message) => message,
+    };
+    assert!(error.contains("mutually exclusive"), "{error}");
+}
+
+#[test]
+fn registry_validates_maxtoken_option_entries() {
+    let registry = TransformerRegistry::new();
+    let malformed = vec![TransformerEntry::WithOptions {
+        name: "maxtoken".to_string(),
+        options: json!({"max_tokens": "8192"}),
+    }];
+    let errors = registry.validate_entries(&malformed);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("maxtoken"), "{errors:?}");
+
+    let conflicting = vec![TransformerEntry::WithOptions {
+        name: "maxtoken".to_string(),
+        options: json!({"max_tokens": 4096, "only_if_missing": true, "override_if_higher": true}),
+    }];
+    let errors = registry.validate_entries(&conflicting);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("mutually exclusive"), "{errors:?}");
+
+    let valid = vec![TransformerEntry::WithOptions {
+        name: "maxtoken".to_string(),
+        options: json!({"max_tokens": 8192, "only_if_missing": true}),
+    }];
+    assert!(registry.validate_entries(&valid).is_empty());
 }
 
 #[test]

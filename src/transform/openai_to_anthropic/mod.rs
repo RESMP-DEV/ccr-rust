@@ -201,6 +201,7 @@ impl Transformer for OpenAiToAnthropicTransformer {
         // An upstream may already speak Anthropic format; pass it through
         // untouched instead of failing on the missing OpenAI `choices` array.
         let already_anthropic = openai_response.get("choices").is_none()
+            && openai_response.get("type").and_then(Value::as_str) == Some("message")
             && matches!(openai_response.get("content"), Some(Value::Array(_)));
         if already_anthropic {
             return Ok(openai_response);

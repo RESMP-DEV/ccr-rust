@@ -345,19 +345,84 @@ impl MaxTokenTransformer {
     }
 
     /// Build from the config options object, defaulting to 65536 tokens.
-    pub fn from_options(options: &serde_json::Value) -> Self {
-        Self::with_options(
-            options
-                .get("max_tokens")
-                .and_then(|v| v.as_u64())
-                .map(|v| v.min(u64::from(u32::MAX)) as u32)
-                .unwrap_or(65536),
-            options
-                .get("only_if_missing")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            options.get("override_if_higher").and_then(|v| v.as_bool()),
-        )
+    ///
+    /// Returns an error message when a supplied option value is malformed,
+    /// out of range, or when `only_if_missing` conflicts with
+    /// `override_if_higher`.
+    pub fn from_options(options: &serde_json::Value) -> Result<Self, String> {
+        let parsed = MaxTokenOptions::from_options(options)?;
+        Ok(Self::with_options(
+            parsed.max_tokens,
+            parsed.only_if_missing,
+            parsed.override_if_higher,
+        ))
+    }
+}
+
+/// Validated options for the `maxtoken` transformer.
+///
+/// Parsing is strict: a present but malformed or out-of-range value is an
+/// error instead of a silent fallback to the default limit, and mutually
+/// exclusive options are rejected.
+#[derive(Debug, Clone)]
+pub struct MaxTokenOptions {
+    /// The configured output token limit.
+    pub max_tokens: u32,
+    /// Never touch an existing `max_tokens`.
+    pub only_if_missing: bool,
+    /// `Some(true)` raises lower values only, `Some(false)` always sets the
+    /// configured value, `None` keeps the legacy capping behavior.
+    pub override_if_higher: Option<bool>,
+}
+
+impl MaxTokenOptions {
+    /// Default output token limit when `max_tokens` is omitted.
+    pub const DEFAULT_MAX_TOKENS: u32 = 65536;
+
+    /// Parse and validate the `maxtoken` options object.
+    pub fn from_options(options: &serde_json::Value) -> Result<Self, String> {
+        let max_tokens = match options.get("max_tokens") {
+            None => Self::DEFAULT_MAX_TOKENS,
+            Some(raw) => {
+                let value = raw.as_u64().ok_or_else(|| {
+                    "maxtoken option 'max_tokens' must be a positive integer".to_string()
+                })?;
+                if value == 0 || value > u64::from(u32::MAX) {
+                    return Err(format!(
+                        "maxtoken option 'max_tokens' must be between 1 and {}",
+                        u32::MAX
+                    ));
+                }
+                value as u32
+            }
+        };
+
+        let only_if_missing = match options.get("only_if_missing") {
+            None => false,
+            Some(raw) => raw
+                .as_bool()
+                .ok_or_else(|| "maxtoken option 'only_if_missing' must be a boolean".to_string())?,
+        };
+
+        let override_if_higher = match options.get("override_if_higher") {
+            None => None,
+            Some(raw) => Some(raw.as_bool().ok_or_else(|| {
+                "maxtoken option 'override_if_higher' must be a boolean".to_string()
+            })?),
+        };
+
+        if only_if_missing && override_if_higher.is_some() {
+            return Err(
+                "maxtoken options 'only_if_missing' and 'override_if_higher' are mutually exclusive"
+                    .to_string(),
+            );
+        }
+
+        Ok(Self {
+            max_tokens,
+            only_if_missing,
+            override_if_higher,
+        })
     }
 }
 

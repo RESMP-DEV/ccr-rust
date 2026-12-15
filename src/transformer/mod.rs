@@ -446,10 +446,37 @@ impl TransformerRegistry {
     ///
     /// Some transformers accept configuration via a JSON options object.
     pub fn create_with_options(&self, name: &str, options: &Value) -> Option<Arc<dyn Transformer>> {
+        match self.create_with_options_checked(name, options) {
+            Ok(transformer) => transformer,
+            Err(message) => {
+                tracing::warn!(
+                    name = name,
+                    error = %message,
+                    "invalid transformer options, skipping transformer"
+                );
+                None
+            }
+        }
+    }
+
+    /// Create a transformer with options, surfacing invalid option values.
+    ///
+    /// Returns `Err` with a human-readable message when a supplied option is
+    /// malformed, out of range, or mutually exclusive with another option.
+    pub fn create_with_options_checked(
+        &self,
+        name: &str,
+        options: &Value,
+    ) -> Result<Option<Arc<dyn Transformer>>, String> {
         match name {
-            "maxtoken" => Some(Arc::new(MaxTokenTransformer::from_options(options))),
-            "toolcompress" => Some(Arc::new(ToolCompressTransformer::from_options(options))),
-            _ => self.get(name),
+            "maxtoken" => {
+                let transformer = MaxTokenTransformer::from_options(options)?;
+                Ok(Some(Arc::new(transformer)))
+            }
+            "toolcompress" => Ok(Some(Arc::new(ToolCompressTransformer::from_options(
+                options,
+            )))),
+            _ => Ok(self.get(name)),
         }
     }
 
@@ -486,6 +513,14 @@ impl TransformerRegistry {
         for entry in entries {
             if self.get(entry.name()).is_none() && !OPTION_ONLY_BUILTINS.contains(&entry.name()) {
                 errors.push(format!("Unknown transformer: {}", entry.name()));
+            } else if let Some(options) = entry.options() {
+                if let Err(message) = self.create_with_options_checked(entry.name(), options) {
+                    errors.push(format!(
+                        "Invalid options for transformer '{}': {}",
+                        entry.name(),
+                        message
+                    ));
+                }
             }
         }
         errors

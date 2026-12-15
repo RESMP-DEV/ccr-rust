@@ -13,11 +13,23 @@ fn test_transform_response_passes_through_anthropic_shaped_body() {
     let transformer = OpenAiToAnthropicTransformer;
     let response = serde_json::json!({
         "id": "m",
+        "type": "message",
         "content": [{"type": "text", "text": "ok"}]
     });
 
     let result = transformer.transform_response(response.clone()).unwrap();
     assert_eq!(result, response);
+}
+
+#[test]
+fn test_transform_response_rejects_content_array_without_message_type() {
+    let transformer = OpenAiToAnthropicTransformer;
+    let response = serde_json::json!({
+        "id": "m",
+        "content": [{"type": "text", "text": "ok"}]
+    });
+
+    assert!(transformer.transform_response(response).is_err());
 }
 
 #[test]

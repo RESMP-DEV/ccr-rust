@@ -43,6 +43,34 @@ fn known_transformers_pass_including_bare_maxtoken() {
 }
 
 #[test]
+fn malformed_maxtoken_options_are_rejected() {
+    let (_dir, path) = write_config(r#"{"use": [["maxtoken", {"max_tokens": "8192"}]]}"#);
+    let error = Config::from_file(path.to_str().unwrap()).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("maxtoken"), "{message}");
+    assert!(message.contains("max_tokens"), "{message}");
+}
+
+#[test]
+fn conflicting_maxtoken_options_are_rejected() {
+    let (_dir, path) = write_config(
+        r#"{"use": [["maxtoken", {"max_tokens": 4096, "only_if_missing": true, "override_if_higher": true}]]}"#,
+    );
+    let error = Config::from_file(path.to_str().unwrap()).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("maxtoken"), "{message}");
+    assert!(message.contains("mutually exclusive"), "{message}");
+}
+
+#[test]
+fn valid_maxtoken_options_pass_validation() {
+    let (_dir, path) =
+        write_config(r#"{"use": [["maxtoken", {"max_tokens": 8192, "only_if_missing": true}]]}"#);
+    let result = Config::from_file(path.to_str().unwrap());
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+#[test]
 fn configured_plugin_transformer_passes_validation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");

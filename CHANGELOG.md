@@ -73,8 +73,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   preserves legacy capping), and bare `"maxtoken"` entries in `build_chain`
   instantiate with the 65536-token default instead of being skipped.
 - Fixed `openai-to-anthropic` non-streaming response handling so already
-  Anthropic-shaped responses (lacking `choices` and carrying a `content` array)
-  pass through unchanged rather than failing.
+  Anthropic-shaped responses (lacking `choices`, carrying `type: "message"`,
+  and holding a `content` array) pass through unchanged rather than failing.
+  Arbitrary payloads that merely carry a `content` array are no longer
+  forwarded as Anthropic responses.
+- Made `maxtoken` transformer options strict: a present-but-malformed or
+  out-of-range `max_tokens`, a non-boolean `only_if_missing` or
+  `override_if_higher`, and the combination of `only_if_missing` with
+  `override_if_higher` now fail configuration validation instead of silently
+  falling back to the 65536-token default.
 - Wired `TransformerRegistry::validate_entries` into `Config::from_file`
   validation (`ccr-rust validate`, `start`, and `doctor`) across provider and
   model-override transformer lists (including configured/drop-in plugins), so
