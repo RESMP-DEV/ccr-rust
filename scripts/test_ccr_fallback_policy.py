@@ -477,7 +477,7 @@ class PolicyTests(unittest.TestCase):
     ) -> None:
         # 2026-12-04: MiniMax M4 is a direct-only first judgment seat (never in
         # Router.tiers). 2026-12-07: both Strata routes left the automatic
-        # chains, and MiniMax-M3.1-Flash remains the task-worker primary.
+        # chains. 2026-12-15: GLM-5.4 is the task-worker primary (GLM-first).
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
             "zai,glm-5.4",
@@ -684,9 +684,9 @@ class PolicyTests(unittest.TestCase):
     def test_worker_chain_uses_m31_flash_primary_ahead_of_glm54(
         self,
     ) -> None:
-        # 2026-12-04: MiniMax-M3.1-Flash leads the task-worker lane ahead of
-        # GLM-5.3-Flash and GLM-5.4; paid-per-query Gemini 4 Hydrogen is the
-        # last cloud fallback, and MiniMax M4 is a direct-only judgment seat.
+        # 2026-12-04: MiniMax-M3.1-Flash led the task-worker lane; since
+        # 2026-12-15 GLM-5.4 leads (GLM-first). MiniMax M4 remains a
+        # direct-only judgment seat.
         # 2026-12-07: Strata left the automatic chain. 2026-12-09: zai-alt
         # and local35 left the automatic chain too.
         self.assertEqual(

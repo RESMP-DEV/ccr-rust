@@ -157,9 +157,10 @@ MACHINE_CONSUMERS: dict[str, str] = {
     # stays a direct-only first judgment seat below.
     "config.json": "zai,glm-5.4",
     "config-auth.json": "zai,glm-5.4",
-    # 2026-12-06 user direction: the task-worker lane is local-first. The two
-    # B550 lanes are free, hold 1M context each, and were measured serving
-    # concurrently, so the paid cloud tiers move behind them as overflow.
+    # 2026-12-15 user direction: the task-worker lane is GLM-first. GLM-5.4
+    # leads, GLM-5.3-Flash and MiniMax-M3.1-Flash follow as overflow. The
+    # B550 Strata lanes (local-first on 2026-12-06) are registered-not-routed
+    # and are not in the automatic chain.
     "glm-workers.json": "zai,glm-5.4",
     # OCR keeps its distinct code-review route, but that route is no longer the
     # default: the lane now defaults to GLM-5.4 and the OpenRouter pin moves
