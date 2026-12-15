@@ -10,13 +10,10 @@
 //! - Kimi
 //! - Minimax
 
-// Core model transformers
-pub mod deepseek;
 pub mod glm;
 pub mod kimi;
 pub mod minimax;
 
-pub use deepseek::DeepSeekTransformer;
 pub use glm::GlmTransformer;
 pub use kimi::KimiTransformer;
 pub use minimax::MinimaxTransformer;
@@ -24,8 +21,6 @@ pub use minimax::MinimaxTransformer;
 // Other transformers
 pub mod anthropic_to_openai;
 pub use anthropic_to_openai::AnthropicToOpenAiResponseTransformer;
-pub mod maxtoken;
-pub use maxtoken::MaxTokenTransformer;
 pub mod openai_to_anthropic;
 pub use openai_to_anthropic::OpenAiToAnthropicTransformer;
 pub mod output_compress;
