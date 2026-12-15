@@ -27,7 +27,6 @@ HOME = Path.home()
 STATE = HOME / ".local/state/ccr-anomaly"
 AUDIT = STATE / "audit.jsonl"
 KILL_SWITCH = STATE / "DISABLED"
-QUEUE_DB = HOME / ".local/state/ocr-poller/webhook/queue.sqlite3"
 OPENRABBIT_DB = HOME / ".local/state/openrabbit/openrabbit.sqlite3"
 SERVED_TSV = (
     HOME / "ccr-rust/build/reports/glm54-utilization-20261124/ccr_served_counts.tsv"
@@ -51,7 +50,6 @@ HEALTH_PATHS = {
     3458: "/health",
     3461: "/health",
     8791: "/healthz",
-    8787: "/healthz",
 }
 # Only the CCR lanes serve the token-audit ring. OpenRabbit is a GitHub App
 # service on its own port and answers no such endpoint, so probing it here
@@ -129,12 +127,6 @@ def collect_listeners() -> dict[str, dict]:
             "health_status": status,
             "healthy": status is not None and status < 500,
         }
-    webhook = http_status(f"http://127.0.0.1:8787{HEALTH_PATHS[8787]}")
-    out["ocr-webhook"] = {
-        "port": 8787,
-        "health_status": webhook,
-        "healthy": webhook is not None and webhook < 500,
-    }
     return out
 
 
@@ -165,73 +157,13 @@ def collect_quota() -> dict | None:
     return None
 
 
-def collect_queue(path: Path = QUEUE_DB) -> dict:
-    if not path.exists():
-        return {"exists": False, "running": [], "pending": [], "counts": {}}
-    try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
-    except sqlite3.Error as error:
-        return {
-            "exists": path.exists(),
-            "running": [],
-            "pending": [],
-            "counts": {},
-            "error": f"{type(error).__name__}: {error}",
-        }
-    try:
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        counts = {
-            row["status"]: row["n"]
-            for row in cur.execute(
-                "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
-            )
-        }
-        running = [
-            dict(row)
-            for row in cur.execute(
-                "SELECT repo, pr, profile, status, generation, retry_at, claimed_at, claimed_slot "
-                "FROM jobs WHERE status='running'"
-            )
-        ]
-        pending = [
-            dict(row)
-            for row in cur.execute(
-                "SELECT repo, pr, profile, status, generation, retry_at, claimed_at, claimed_slot "
-                "FROM jobs WHERE status='pending' AND retry_at > 0"
-            )
-        ]
-    except sqlite3.Error as error:
-        # A retired queue database can keep its file after the jobs table is
-        # gone. That is an absent queue, not a broken scan.
-        return {
-            "exists": True,
-            "running": [],
-            "pending": [],
-            "counts": {},
-            "error": f"{type(error).__name__}: {error}",
-        }
-    finally:
-        conn.close()
-    # Keep the JSON readable: the dormant rows number in the hundreds.
-    return {
-        "exists": True,
-        "running": running,
-        "pending": pending[:10],
-        "pending_total": len(pending),
-        "counts": counts,
-    }
-
-
 def collect_openrabbit_queue(path: Path = OPENRABBIT_DB) -> dict:
     """Inspect the OpenRabbit job queue in read-only mode.
 
-    OpenRabbit keeps its job rows in the same shape the ocr-poller queue
-    used, but with a different schema: the lane is a job kind rather than a
-    profile, and the pending status is spelled ``queued``. The rows are
-    normalized to the shared queue shape so one predicate set covers both
-    queues, and a missing or retired database reports itself as absent
-    instead of raising.
+    OpenRabbit stores the lane in ``kind`` rather than ``profile`` and spells
+    the pending status ``queued``. Rows are normalized onto the shared queue
+    shape (``profile`` holds ``kind``) for ``evaluate_queue``, and a missing or
+    unreadable database reports itself gracefully instead of raising.
     """
     if not path.exists():
         return {"exists": False, "running": [], "pending": [], "counts": {}}
@@ -303,9 +235,8 @@ def _normalize_openrabbit_row(row: sqlite3.Row) -> dict:
 
 
 def collect_queues() -> dict[str, dict]:
-    """Both job queues, keyed by lane name, each possibly absent."""
+    """Active job queues, keyed by lane name, each possibly absent."""
     return {
-        "ocr-poller": collect_queue(QUEUE_DB),
         "openrabbit": collect_openrabbit_queue(OPENRABBIT_DB),
     }
 
@@ -591,6 +522,26 @@ def evaluate_lane_ood(
     return findings
 
 
+def _parse_quota_sample(line: str) -> tuple[datetime, float] | None:
+    try:
+        record = json.loads(line)
+        stamp = datetime.fromisoformat(record["captured_at"])
+        percentage = next(
+            (
+                float(limit["percentage"])
+                for limit in record["quota"]["limits"]
+                if limit.get("key") == "TOKENS_LIMIT|3"
+            ),
+            None,
+        )
+    except (ValueError, KeyError, TypeError):
+        return None
+    if percentage is None:
+        return None
+    aware = stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp
+    return aware, percentage
+
+
 def load_quota_baseline(
     path: Path = WATCH_JSONL, days: int = 28
 ) -> dict[int, list[float]]:
@@ -601,22 +552,10 @@ def load_quota_baseline(
     samples: list[tuple[datetime, float]] = []
     with path.open(errors="replace") as stream:
         for line in stream:
-            try:
-                record = json.loads(line)
-                stamp = datetime.fromisoformat(record["captured_at"])
-                percentage = next(
-                    (
-                        float(limit["percentage"])
-                        for limit in record["quota"]["limits"]
-                        if limit.get("key") == "TOKENS_LIMIT|3"
-                    ),
-                    None,
-                )
-            except (ValueError, KeyError, TypeError):
+            parsed = _parse_quota_sample(line)
+            if parsed is None or parsed[0].timestamp() < cutoff.timestamp():
                 continue
-            if percentage is None or stamp < cutoff:
-                continue
-            samples.append((stamp, percentage))
+            samples.append(parsed)
     samples.sort()
     hourly: dict[tuple[str, int], list[float]] = {}
     previous = None
@@ -662,21 +601,10 @@ def current_hour_quota_delta(path: Path = WATCH_JSONL) -> float | None:
     samples: list[tuple[datetime, float]] = []
     with path.open(errors="replace") as stream:
         for line in stream:
-            try:
-                record = json.loads(line)
-                stamp = datetime.fromisoformat(record["captured_at"])
-                percentage = next(
-                    (
-                        float(limit["percentage"])
-                        for limit in record["quota"]["limits"]
-                        if limit.get("key") == "TOKENS_LIMIT|3"
-                    ),
-                    None,
-                )
-            except (ValueError, KeyError, TypeError):
+            parsed = _parse_quota_sample(line)
+            if parsed is None or parsed[0].timestamp() < start.timestamp():
                 continue
-            if percentage is not None and stamp >= start:
-                samples.append((stamp, percentage))
+            samples.append(parsed)
     samples.sort()
     if len(samples) < 2:
         return None
@@ -919,7 +847,7 @@ def scan() -> dict:
         "findings": findings,
         "signals": {
             "listeners": listeners,
-            "queue": queues["ocr-poller"],
+            "queue": queues["openrabbit"],
             "queues": queues,
             "guards": guards,
             "quota": quota,
@@ -940,20 +868,19 @@ def park_runaway_queue(
     pr: int,
     profile: str,
     yes: bool,
-    queue: str = "ocr-poller",
+    queue: str = "openrabbit",
 ) -> dict:
     if not yes:
         raise SystemExit("refusing to park without --yes")
-    if queue not in {"ocr-poller", "openrabbit"}:
-        raise SystemExit(f"unknown queue {queue}; allowed: ['ocr-poller', 'openrabbit']")
-    db_path = OPENRABBIT_DB if queue == "openrabbit" else QUEUE_DB
+    if queue != "openrabbit":
+        raise SystemExit(f"unknown queue {queue}; allowed: ['openrabbit']")
+    db_path = OPENRABBIT_DB
     if not db_path.exists():
         raise SystemExit(f"queue database not found: {db_path}")
     STATE.mkdir(parents=True, exist_ok=True)
     backups = STATE / "backups"
     backups.mkdir(parents=True, exist_ok=True)
-    backup_prefix = "openrabbit" if queue == "openrabbit" else "queue"
-    backup = backups / f"{backup_prefix}-{now_utc()}.sqlite3"
+    backup = backups / f"openrabbit-{now_utc()}.sqlite3"
     src_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
     dst_conn = sqlite3.connect(backup)
     try:
@@ -975,18 +902,11 @@ def park_runaway_queue(
         conn.execute("PRAGMA busy_timeout=30000")
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        if queue == "openrabbit":
-            cur.execute(
-                "UPDATE jobs SET status='dead', retry_at=0, claimed_at=NULL, run_token=NULL "
-                "WHERE repo=? AND pr=? AND kind=?",
-                (repo, pr, profile),
-            )
-        else:
-            cur.execute(
-                "UPDATE jobs SET status='idle', retry_at=0, claimed_at=NULL, claimed_slot=NULL "
-                "WHERE repo=? AND pr=? AND profile=?",
-                (repo, pr, profile),
-            )
+        cur.execute(
+            "UPDATE jobs SET status='dead', retry_at=0, claimed_at=NULL, run_token=NULL "
+            "WHERE repo=? AND pr=? AND kind=?",
+            (repo, pr, profile),
+        )
         changed = cur.rowcount
         conn.commit()
     finally:
@@ -1012,7 +932,6 @@ def restart_listener(service: str, yes: bool) -> dict:
         "auth",
         "ocr",
         "portal",
-        "ocr-webhook",
         "openrabbit",
     }
     if service not in allowed:
@@ -1110,8 +1029,8 @@ cumulative counters. Use the structured endpoints and recorded baselines here.""
     apply_parser.add_argument("--profile")
     apply_parser.add_argument(
         "--queue",
-        default="ocr-poller",
-        choices=["ocr-poller", "openrabbit"],
+        default="openrabbit",
+        choices=["openrabbit"],
     )
     apply_parser.add_argument("--service")
     apply_parser.add_argument("--yes", action="store_true")

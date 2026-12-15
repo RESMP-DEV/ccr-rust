@@ -118,7 +118,9 @@ failure looks exactly like an expired credential. This happened on 2026-09-23
 after a manual restart and was misdiagnosed as key expiry before the env loss
 was found.
 
-Canonical restarts on this workstation are **launchd**, not manual shells:
+Canonical restarts on this workstation go through `ccr-service-restart`
+(which wraps Arbiter's idle-gated service protocol around launchd), not manual
+shells or bare `launchctl kickstart -k`:
 the main, worker, OCR, and authenticated LaunchAgents all run the governed
 `serve*.py` launchers with
 `KeepAlive`, so a manually started listener fights the agent (recurring
@@ -126,10 +128,10 @@ the main, worker, OCR, and authenticated LaunchAgents all run the governed
 any manual process exiting.
 
 ```bash
-launchctl kickstart -k gui/$(id -u)/com.kearm.ccr-rust
-launchctl kickstart -k gui/$(id -u)/com.kearm.ccr-glm-workers
-launchctl kickstart -k gui/$(id -u)/com.kearm.ccr-ocr
-launchctl kickstart -k gui/$(id -u)/com.kearm.ccr-rust-auth
+ccr-service-restart main --wait 5m
+ccr-service-restart worker --wait 5m
+ccr-service-restart ocr --wait 5m
+ccr-service-restart auth --wait 5m
 ```
 
 Service logs land under `~/.claude-code-router/logs/`, not the manual
