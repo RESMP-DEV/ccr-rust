@@ -179,6 +179,16 @@ async fn pure_admission_deferral_synthesizes_429_with_retry_after() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
     assert_eq!(body["error"]["code"], "rate_limited");
     assert_eq!(body["error"]["details"][0]["reason"], "admission_deferred");
+    // No tier was actually rate limited, so the rate-limited header is
+    // omitted rather than published as an empty list; the union header
+    // stays, and the deferred detail carries the uniform null hint.
+    assert!(
+        !headers.contains_key("x-ccr-rate-limited-tiers"),
+        "headers: {headers:?}"
+    );
+    assert!(headers.contains_key("x-ccr-deferred-tiers"));
+    assert!(headers.contains_key("x-ccr-exhausted-tiers"));
+    assert!(body["error"]["details"][0]["retry_after_ms"].is_null());
     let retry_after: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
     assert!(
         retry_after >= 1,
@@ -321,4 +331,71 @@ async fn correlation_headers_present_across_protocol_surfaces() {
     let (status, headers, _body) = send(&router, "/v1/messages", anthropic_body()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(headers.contains_key("x-ccr-request-id"));
+}
+
+/// A strict-model refusal is a client-visible API error: the requested model
+/// was not served and no fallback is permitted, so the 503 body reports
+/// `api_error` while a generic exhaustion stays `server_error`.
+#[tokio::test]
+async fn strict_model_exhaustion_reports_an_api_error_type() {
+    if skip_if_localhost_bind_unavailable("strict_model_exhaustion_reports_an_api_error_type") {
+        return;
+    }
+    let (url, hits) = spawn_fixed_upstream(500, json!({"error": {"message": "boom"}})).await;
+    let config = json!({
+        "Providers": [{
+            "name": "mocka",
+            "api_base_url": url,
+            "api_key": "test-key",
+            "models": ["test-model"]
+        }],
+        "Router": {
+            "default": "mocka,test-model",
+            "tiers": ["mocka,test-model"],
+            "tierRetries": {"mocka": {"max_retries": 0}},
+            "retrySweeps": {"enabled": false}
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    let (router, _state) = build_app(config);
+
+    let mut body = anthropic_body();
+    body["model"] = json!("strict:mocka,test-model");
+    let (status, headers, payload) = send(&router, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {payload}");
+    assert_eq!(payload["error"]["type"], "api_error");
+    assert_eq!(payload["error"]["code"], "strict_model_unavailable");
+    assert_eq!(headers["x-ccr-strict-model"], "true");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// A generic exhausted cascade keeps the `server_error` type.
+#[tokio::test]
+async fn generic_exhaustion_keeps_the_server_error_type() {
+    if skip_if_localhost_bind_unavailable("generic_exhaustion_keeps_the_server_error_type") {
+        return;
+    }
+    let (url, hits) = spawn_fixed_upstream(500, json!({"error": {"message": "boom"}})).await;
+    let config = json!({
+        "Providers": [{
+            "name": "mocka",
+            "api_base_url": url,
+            "api_key": "test-key",
+            "models": ["test-model"]
+        }],
+        "Router": {
+            "default": "mocka,test-model",
+            "tiers": ["mocka,test-model"],
+            "tierRetries": {"mocka": {"max_retries": 0}},
+            "retrySweeps": {"enabled": false}
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    let (router, _state) = build_app(config);
+
+    let (status, _headers, payload) = send(&router, "/v1/messages", anthropic_body()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {payload}");
+    assert_eq!(payload["error"]["type"], "server_error");
+    assert_eq!(payload["error"]["code"], "service_unavailable");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

@@ -156,6 +156,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Request-token estimation skips every base64 `data:` URI, not only
     `data:image/` payloads, so binary attachments (PDF, video, audio) no
     longer cost a full BPE pass.
+  - Terminal response contracts were tightened in `src/router/terminal.rs`:
+    `x-ccr-rate-limited-tiers` and `x-ccr-deferred-tiers` are now omitted
+    when no route was observed for that reason, instead of publishing an
+    empty list; `x-ccr-exhausted-tiers` remains the always-present union.
+    Admission-deferred `details` entries carry the same
+    `retry_after_ms: null` field as rate-limited entries, so clients can
+    parse the array without branching on the reason. A strict-model refusal
+    (503, `strict_model_unavailable`) now reports `type: "api_error"`,
+    while a generic exhausted cascade keeps `type: "server_error"`.
 
 - Fixed three Kilo review findings on the local delegation docs:
   `docs/worker-inspection.md` now requires a non-zero `--print-timeout` for

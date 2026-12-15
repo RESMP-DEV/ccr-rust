@@ -42,6 +42,7 @@ pub(crate) fn exhaustion_details(
             "route": route,
             "tier_name": tier_name,
             "reason": "admission_deferred",
+            "retry_after_ms": serde_json::Value::Null,
         })
     }));
     details
@@ -157,11 +158,22 @@ pub(crate) fn rate_limit_exhausted_response(
     for (name, value) in [
         ("x-ccr-rate-limited-tiers", rate_limited),
         ("x-ccr-deferred-tiers", deferred),
-        ("x-ccr-exhausted-tiers", exhausted),
     ] {
+        // An empty joined string would advertise "no tiers were rate
+        // limited" under a header that is supposed to name the observed
+        // routes. The union header below is always present.
+        if value.is_empty() {
+            continue;
+        }
         if let Ok(value) = value.parse::<axum::http::HeaderValue>() {
             response.headers_mut().insert(name, value);
         }
+    }
+    // The union header is always present on the terminal 429 path.
+    if let Ok(value) = exhausted.parse::<axum::http::HeaderValue>() {
+        response
+            .headers_mut()
+            .insert("x-ccr-exhausted-tiers", value);
     }
     if let Some(route) = served_route {
         response = attach_ccr_served_route(route, response);
@@ -187,8 +199,11 @@ pub(crate) fn service_unavailable_response(
     strict_model: bool,
 ) -> Response {
     let details = exhaustion_details(rate_limited_tiers, deferred_tiers);
+    // A strict-model refusal is a client-visible API error (the requested
+    // model was not served and no fallback is permitted); a generic
+    // exhaustion stays a server error.
     let mut error = serde_json::json!({
-        "type": "server_error",
+        "type": if strict_model { "api_error" } else { "server_error" },
         "message": message,
         "code": code,
     });
@@ -204,4 +219,89 @@ pub(crate) fn service_unavailable_response(
         super::strict_model::mark_response(&mut response);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(response: &Response, name: &str) -> Option<String> {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.to_string())
+    }
+
+    /// An empty joined tier string must not be published under a header
+    /// that promises to name the observed routes; the union header stays.
+    #[test]
+    fn empty_tier_lists_omit_their_headers() {
+        let response = rate_limit_exhausted_response(
+            Some(std::time::Duration::from_secs(1)),
+            &[],
+            false,
+            &[("prov,m".to_string(), "prov".to_string())],
+            None,
+        );
+        assert_eq!(header(&response, "x-ccr-rate-limited-tiers"), None);
+        assert_eq!(
+            header(&response, "x-ccr-deferred-tiers"),
+            Some("prov,m".to_string())
+        );
+        assert_eq!(
+            header(&response, "x-ccr-exhausted-tiers"),
+            Some("prov,m".to_string())
+        );
+    }
+
+    /// Admission-deferred entries carry the same field names as
+    /// rate-limited ones, including a null `retry_after_ms`.
+    #[tokio::test]
+    async fn deferred_details_use_the_uniform_entry_shape() {
+        let details = exhaustion_details(
+            &[(
+                "prov,m".to_string(),
+                "prov".to_string(),
+                Some(std::time::Duration::from_millis(250)),
+            )],
+            &[("prov2,m".to_string(), "prov2".to_string())],
+        );
+        assert_eq!(details[0]["retry_after_ms"], 250);
+        assert!(details[1]["retry_after_ms"].is_null());
+        assert_eq!(details[1]["reason"], "admission_deferred");
+    }
+
+    /// A strict-model refusal is an `api_error`; a generic exhaustion stays
+    /// a `server_error`.
+    #[tokio::test]
+    async fn strict_model_failures_report_an_api_error_type() {
+        let strict = service_unavailable_response(
+            "Strict model request failed".to_string(),
+            "strict_model_unavailable",
+            &[],
+            &[],
+            None,
+            true,
+        );
+        let bytes = axum::body::to_bytes(strict.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["error"]["type"], "api_error");
+
+        let generic = service_unavailable_response(
+            "All tiers failed".to_string(),
+            "service_unavailable",
+            &[],
+            &[],
+            None,
+            false,
+        );
+        let bytes = axum::body::to_bytes(generic.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["error"]["type"], "server_error");
+    }
 }
