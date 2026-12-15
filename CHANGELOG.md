@@ -38,10 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     instead of cloning and replacing the whole per-stream state map.
 
 - Fixed the streaming frame handling reported by the OpenRabbit review:
-  - A `message_stop` frame no longer carries a flushed `text` field, and a
-    flushed text on that frame is stripped without emitting a
-    `content_block_delta` that would arrive after the message terminal. Only
-    a closed content block still flushes its pending text as a delta.
+  - A `message_stop` frame no longer carries a flushed `text` field. When it
+    arrives before the `content_block_stop` of a block, the pending text of
+    that block is delivered as a `content_block_delta` and the block is
+    closed before the message terminal, so no delta arrives after the message
+    ended and no pending text is lost.
   - The OpenAI-to-Anthropic translated stream no longer runs the
     transformer chain a second time on the translated Anthropic events;
     the chain already ran on the OpenAI chunk, so the second pass applied
@@ -185,24 +186,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `agy-ccr-worker` alongside the other launchers it recognizes.
 
 - Fixed OpenAI-protocol streaming to run the response transformer chain on
-  every frame before translation: each OpenAI chunk, each translated
-  Anthropic event, and passthrough JSON frames are now transformed, and a
-  failing or malformed transform falls back to the original frame with a
-  debug diagnostic instead of tearing down the stream. The dead
-  end-of-stream synthetic aggregate transform was removed.
+  every frame before translation: each OpenAI chunk and each passthrough
+  JSON frame are now transformed, and a failing or malformed transform falls
+  back to the original frame with a debug diagnostic instead of tearing down
+  the stream. Translated Anthropic events are forwarded as the translator
+  produced them, without a second transform pass over the same text. The
+  dead end-of-stream synthetic aggregate transform was removed.
 - Extended `ThinkTagTransformer` to strip complete `<think>`, `<thinking>`,
   and `<reasoning>` blocks from OpenAI `message`/`delta` content and
   Anthropic SSE `text_delta` text, not only Anthropic `content[].text`.
 - Isolated stateful transformers per stream: `TransformerChain::fresh_for_stream`
   clones chains with fresh state at stream start and in `TransformerRegistry`
-  lookups, and `GlmTransformer` keys its `<think>` stream state by chunk `id`
-  in a bounded map, so concurrent streams can no longer poison each other's
-  reasoning classification.
+  lookups, so concurrent streams can no longer poison each other's reasoning
+  classification. A fresh per-stream `GlmTransformer` or `ThinkTagTransformer`
+  keys its `<think>` parse position by a constant stream namespace plus the
+  choice index, so an upstream proxy that varies or omits the chunk `id`
+  cannot reset it; a shared instance keeps keying by chunk `id`, and a
+  missing `id` uses a namespace of its own instead of sharing a slot with a
+  literal `@unkeyed` id. Both maps stay bounded at 1,024 streams.
 - Made think-tag stripping stateful across streaming frames: a `<think>`
   (or `<thinking>`, `<reasoning>`) tag split across deltas, and the reasoning
   content between an opening and a closing tag, no longer reach the client
   through the OpenAI `delta` path or the Anthropic `text_delta` path. The
-  parse position is tracked per stream and per choice in a bounded map.
+  parse position is tracked per stream, per choice, and per Anthropic content
+  block in a bounded map.
+- Delivered the text a transformer held back for a possible tag instead of
+  dropping it: it is flushed at `finish_reason`, at `content_block_stop`, and
+  when `[DONE]` arrives with no `finish_reason` chunk, always as a
+  `content_block_delta` before the block is closed, while text held inside a
+  thinking block stays dropped and the stop reason of the stream is left
+  unchanged. When `message_stop` arrives before `content_block_stop`, the
+  held-back text of every block is delivered and that block is closed before
+  the message terminal, and the Anthropic passthrough frames of the
+  OpenAI-protocol route use the same handling. The flushed text travels under
+  a private extension key, so a raw upstream stop frame that carries a
+  top-level `text` field is forwarded unchanged and is never turned into
+  visible assistant text.
+- Estimated the output tokens of an OpenAI-protocol stream from the original
+  upstream chunk when the provider reports no usage, so a transformer that
+  strips reasoning no longer zeroes the estimate.
+- Made a rolled-back streaming frame leave no trace in a stateful transformer:
+  the snapshot of a frame now covers the eviction and the recency order of the
+  bounded state maps as well as the active Anthropic message id, eviction runs
+  when a frame is committed instead of while it is being transformed, and the
+  chain restores the snapshots of a repeated transformer in reverse order so
+  the state returns to the earliest one.
 - Isolated streaming frames per transformer: a transformer that does not
   understand the frame shape (for example `openai-to-anthropic` on a
   streaming chunk) is skipped for that frame instead of failing the whole

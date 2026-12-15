@@ -13,11 +13,10 @@
 //!
 //! GLM-5.2 supports `reasoning_effort` values: "low", "medium", "high"
 
-use crate::transformer::Transformer;
+use crate::transformer::{LruStateMap, Transformer};
 use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use tracing::trace;
 
@@ -46,74 +45,55 @@ struct StreamState {
     pending: String,
 }
 
-/// `<think>` parse position per stream, keyed by the chunk `id` and the
-/// choice index. The least recently used entry is evicted past the bound so
-/// a shared instance cannot grow forever and an active stream keeps its
-/// parse position.
-#[derive(Debug, Default, Clone)]
+/// Namespace of the stream a chunk belongs to.
+///
+/// The variants are distinct, so a chunk without a usable `id` never shares
+/// the state of a chunk whose `id` is literally "@unkeyed".
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum StreamId {
+    /// A per-stream instance: every chunk of the instance is one stream.
+    Constant,
+    /// A shared instance: the chunk carries no usable `id`.
+    Missing,
+    /// A shared instance: the chunk carries an `id`.
+    Named(String),
+}
+
+/// Key of the `<think>` parse position of one choice of one stream.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StreamKey {
+    stream: StreamId,
+    index: u64,
+}
+
+/// `<think>` parse position per stream and choice. The least recently used
+/// entry is evicted when a frame is committed, so a shared instance cannot
+/// grow forever and an active stream keeps its parse position.
+#[derive(Debug, Clone)]
 struct StreamStates {
-    states: HashMap<String, StreamState>,
-    order: VecDeque<String>,
+    map: LruStateMap<StreamKey, StreamState>,
 }
 
 impl StreamStates {
-    fn entry(&mut self, id: &str) -> &mut StreamState {
-        if !self.states.contains_key(id) {
-            while self.states.len() >= MAX_TRACKED_STREAMS {
-                let Some(oldest) = self.order.pop_front() else {
-                    break;
-                };
-                self.states.remove(&oldest);
-            }
-            self.order.push_back(id.to_string());
-        } else {
-            // Refresh the eviction order: the entry is used again, so it
-            // must not be the next one evicted.
-            self.order.retain(|entry| entry != id);
-            self.order.push_back(id.to_string());
+    fn new() -> Self {
+        Self {
+            map: LruStateMap::new(MAX_TRACKED_STREAMS),
         }
-        self.states.entry(id.to_string()).or_default()
     }
 
-    fn remove(&mut self, id: &str) {
-        self.states.remove(id);
-        self.order.retain(|key| key != id);
-    }
-
-    /// Snapshot the state of the given keys only.
-    ///
-    /// A key that has no state yet is remembered as absent, so restoring the
-    /// snapshot removes the state the frame created.
-    fn snapshot_keys(&self, keys: &[String]) -> Vec<(String, Option<StreamState>)> {
-        keys.iter()
-            .map(|key| (key.clone(), self.states.get(key).cloned()))
-            .collect()
-    }
-
-    /// Restore the state of the given keys, leaving every other stream
-    /// untouched.
-    fn restore_keys(&mut self, entries: Vec<(String, Option<StreamState>)>) {
-        for (key, state) in entries {
-            match state {
-                Some(state) => {
-                    self.states.insert(key.clone(), state);
-                    if !self.order.contains(&key) {
-                        self.order.push_back(key);
-                    }
-                }
-                None => {
-                    self.states.remove(&key);
-                    self.order.retain(|entry| entry != &key);
-                }
-            }
-        }
+    fn entry(&mut self, key: &StreamKey) -> &mut StreamState {
+        self.map.entry(key)
     }
 }
 
-/// Namespace used for responses whose `id` is missing, empty, or not a
-/// string. Such responses share one slot: the streaming path hands every
-/// stream its own transformer instance, so the slot is per stream there.
-const UNKEYED_STREAM: &str = "@unkeyed";
+/// Snapshot of the `<think>` parse position.
+#[derive(Debug)]
+struct GlmSnapshot {
+    /// State of every stream the frame touched.
+    entries: Vec<(StreamKey, Option<StreamState>)>,
+    /// Recency position of every stream the frame touched.
+    order: Vec<(StreamKey, usize)>,
+}
 
 #[derive(Debug)]
 pub struct GlmTransformer {
@@ -132,7 +112,7 @@ pub struct GlmTransformer {
 impl Default for GlmTransformer {
     fn default() -> Self {
         Self {
-            stream_states: Arc::new(Mutex::new(StreamStates::default())),
+            stream_states: Arc::new(Mutex::new(StreamStates::new())),
             keyed_by_id: true,
         }
     }
@@ -142,7 +122,7 @@ impl Clone for GlmTransformer {
     /// A clone never shares parse position with its source.
     fn clone(&self) -> Self {
         Self {
-            stream_states: Arc::new(Mutex::new(StreamStates::default())),
+            stream_states: Arc::new(Mutex::new(StreamStates::new())),
             keyed_by_id: self.keyed_by_id,
         }
     }
@@ -219,32 +199,33 @@ impl GlmTransformer {
         (clean, reasoning_opt)
     }
 
-    /// Key of the stream a frame belongs to.
+    /// Namespace of the stream a frame belongs to.
     ///
     /// A shared instance keys by the response `id`, so concurrent streams
-    /// stay isolated. A per-stream instance uses a constant key, so a proxy
-    /// that varies or omits the `id` between chunks of one stream keeps the
-    /// same parse position.
-    fn stream_id(&self, frame: &Value) -> String {
+    /// stay isolated, and a missing `id` stays distinct from an explicit one.
+    /// A per-stream instance uses a constant namespace, so a proxy that
+    /// varies or omits the `id` between chunks of one stream keeps the same
+    /// parse position.
+    fn stream_id(&self, frame: &Value) -> StreamId {
         if !self.keyed_by_id {
-            return UNKEYED_STREAM.to_string();
+            return StreamId::Constant;
         }
         frame
             .get("id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
-            .unwrap_or(UNKEYED_STREAM)
-            .to_string()
+            .map(|id| StreamId::Named(id.to_string()))
+            .unwrap_or(StreamId::Missing)
     }
 
     /// Keys of the streams a frame touches.
     ///
     /// Only these keys are snapshotted for a frame, so a rollback never
     /// clones or replaces the state of unrelated streams.
-    fn frame_keys(&self, frame: &Value) -> Vec<String> {
-        let stream_id = self.stream_id(frame);
+    fn frame_keys(&self, frame: &Value) -> Vec<StreamKey> {
+        let stream = self.stream_id(frame);
         let Some(choices) = frame.get("choices").and_then(Value::as_array) else {
-            return vec![format!("{stream_id}:0")];
+            return vec![StreamKey { stream, index: 0 }];
         };
         choices
             .iter()
@@ -254,12 +235,15 @@ impl GlmTransformer {
                     .get("index")
                     .and_then(Value::as_u64)
                     .unwrap_or(position as u64);
-                format!("{stream_id}:{index}")
+                StreamKey {
+                    stream: stream.clone(),
+                    index,
+                }
             })
             .collect()
     }
 
-    fn process_parent(&self, parent: &mut Value, is_streaming_delta: bool, stream_key: &str) {
+    fn process_parent(&self, parent: &mut Value, is_streaming_delta: bool, stream_key: &StreamKey) {
         let Some(obj) = parent.as_object_mut() else {
             return;
         };
@@ -340,32 +324,45 @@ impl Transformer for GlmTransformer {
 
     fn fresh_for_stream(&self) -> Option<Arc<dyn Transformer>> {
         Some(Arc::new(Self {
-            stream_states: Arc::new(Mutex::new(StreamStates::default())),
+            stream_states: Arc::new(Mutex::new(StreamStates::new())),
             keyed_by_id: false,
         }))
     }
 
     fn snapshot_state(&self, frame: &Value) -> Option<Box<dyn std::any::Any + Send>> {
         let keys = self.frame_keys(frame);
-        if keys.is_empty() {
-            return None;
-        }
         let states = self
             .stream_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(Box::new(states.snapshot_keys(&keys)))
+        Some(Box::new(GlmSnapshot {
+            entries: states.map.snapshot_entries(&keys),
+            order: states.map.snapshot_order(&keys),
+        }))
     }
 
     fn restore_state(&self, snapshot: Box<dyn std::any::Any + Send>) {
-        let Ok(entries) = snapshot.downcast::<Vec<(String, Option<StreamState>)>>() else {
+        let Ok(snapshot) = snapshot.downcast::<GlmSnapshot>() else {
             return;
         };
         let mut guard = self
             .stream_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.restore_keys(*entries);
+        guard
+            .map
+            .restore(snapshot.entries.clone(), snapshot.order.clone());
+    }
+
+    fn commit_state(&self, _snapshot: Box<dyn std::any::Any + Send>) {
+        // The eviction of the least recently used stream is deferred to the
+        // commit of the frame: a rolled-back frame must not remove the state
+        // of another stream.
+        let mut guard = self
+            .stream_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.map.evict_over_capacity();
     }
 
     fn transform_request(&self, mut request: Value) -> Result<Value> {
@@ -407,10 +404,10 @@ impl Transformer for GlmTransformer {
     fn transform_response(&self, mut response: Value) -> Result<Value> {
         trace!(response = ?response, "Starting GLM transform");
 
-        // Chunks of one stream share a stream key and a choice index; a
-        // shared instance keys by the response `id`, a per-stream instance
-        // uses one constant key.
-        let stream_id = self.stream_id(&response);
+        // Chunks of one stream share a stream namespace and a choice index;
+        // a shared instance keys by the response `id`, a per-stream instance
+        // uses one constant namespace.
+        let stream = self.stream_id(&response);
         if let Some(choices) = response.get_mut("choices").and_then(|c| c.as_array_mut()) {
             for (position, choice) in choices.iter_mut().enumerate() {
                 // The choice index identifies the stream of that choice; the
@@ -420,7 +417,10 @@ impl Transformer for GlmTransformer {
                     .get("index")
                     .and_then(Value::as_u64)
                     .unwrap_or(position as u64);
-                let stream_key = format!("{stream_id}:{index}");
+                let stream_key = StreamKey {
+                    stream: stream.clone(),
+                    index,
+                };
                 if let Some(message) = choice.get_mut("message") {
                     self.process_parent(message, false, &stream_key);
                 }
@@ -433,19 +433,61 @@ impl Transformer for GlmTransformer {
                     .get("finish_reason")
                     .is_some_and(|reason| !reason.is_null())
                 {
-                    self.stream_states
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&stream_key);
+                    let flushed = {
+                        let mut states = self
+                            .stream_states
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        // The held-back text is taken before the slot is
+                        // removed, so a terminal delta without content does
+                        // not lose the tail of the stream.
+                        let pending = states.map.get_mut(&stream_key).map(|state| {
+                            let pending = std::mem::take(&mut state.pending);
+                            (pending, state.in_think)
+                        });
+                        states.map.remove(&stream_key);
+                        pending
+                    };
+                    // Text held inside a thinking block stays dropped.
+                    if let Some((text, false)) = flushed {
+                        if !text.is_empty() {
+                            append_delta_content(choice, &text);
+                        }
+                    }
                 }
             }
         } else {
-            let stream_key = format!("{stream_id}:0");
+            let stream_key = StreamKey { stream, index: 0 };
             self.process_parent(&mut response, false, &stream_key);
         }
 
         trace!(response = ?response, "Finished GLM transform");
         Ok(response)
+    }
+}
+
+/// Append flushed text to the `delta.content` of one OpenAI choice.
+///
+/// The field is created when the terminal delta carries no content or a null
+/// content.
+fn append_delta_content(choice: &mut Value, text: &str) {
+    let Some(obj) = choice.as_object_mut() else {
+        return;
+    };
+    match obj.get_mut("delta").and_then(Value::as_object_mut) {
+        Some(delta) => match delta.get("content") {
+            Some(Value::String(existing)) => {
+                let mut merged = existing.clone();
+                merged.push_str(text);
+                delta.insert("content".to_string(), Value::String(merged));
+            }
+            _ => {
+                delta.insert("content".to_string(), Value::String(text.to_string()));
+            }
+        },
+        None => {
+            obj.insert("delta".to_string(), serde_json::json!({"content": text}));
+        }
     }
 }
 
@@ -781,20 +823,129 @@ Then, I recall the answer from my knowledge base.</think>";
 
     #[test]
     fn eviction_refreshes_the_order_on_access() {
-        let mut states = StreamStates::default();
+        let mut states = StreamStates::new();
         for index in 0..MAX_TRACKED_STREAMS {
-            states.entry(&format!("stream-{index}"));
+            let key = StreamKey {
+                stream: StreamId::Named(format!("stream-{index}")),
+                index: 0,
+            };
+            states.entry(&key);
         }
 
         // Accessing the oldest entry makes it the most recently used one.
-        states.entry("stream-0");
-        // The next entry evicts the least recently used one, which is now
-        // "stream-1" and not the accessed "stream-0".
-        states.entry("stream-new");
+        let accessed = StreamKey {
+            stream: StreamId::Named("stream-0".to_string()),
+            index: 0,
+        };
+        states.entry(&accessed);
+        // One more entry exceeds the bound.
+        let new_key = StreamKey {
+            stream: StreamId::Named("stream-new".to_string()),
+            index: 0,
+        };
+        states.entry(&new_key);
 
-        assert!(states.states.contains_key("stream-0"));
-        assert!(!states.states.contains_key("stream-1"));
-        assert!(states.states.contains_key("stream-new"));
+        // The eviction happens when the frame is committed, so a
+        // rolled-back frame cannot remove the state of another stream.
+        assert!(tracked(&states, &new_key));
+        states.map.evict_over_capacity();
+
+        let evicted = StreamKey {
+            stream: StreamId::Named("stream-1".to_string()),
+            index: 0,
+        };
+        assert!(tracked(&states, &accessed));
+        assert!(!tracked(&states, &evicted));
+        assert!(tracked(&states, &new_key));
+    }
+
+    /// Whether the state map tracks a stream key.
+    fn tracked(states: &StreamStates, key: &StreamKey) -> bool {
+        states.map.keys().any(|tracked| tracked == key)
+    }
+
+    #[test]
+    fn a_missing_id_is_not_the_explicit_unkeyed_slot() {
+        let transformer = GlmTransformer::default();
+
+        // The first stream has no usable id and opens a thinking block.
+        transformer
+            .transform_response(json!({
+                "choices": [{"index": 0, "delta": {"content": "<think>secret"}}]
+            }))
+            .unwrap();
+
+        // A second stream with the literal id "@unkeyed" keeps its own
+        // state, so its ordinary text is not classified as reasoning.
+        let transformed = transformer
+            .transform_response(json!({
+                "id": "@unkeyed",
+                "choices": [{"index": 0, "delta": {"content": "hello"}}]
+            }))
+            .unwrap();
+        assert_eq!(transformed["choices"][0]["delta"]["content"], "hello");
+        assert!(transformed["choices"][0]["delta"]
+            .get("reasoning_content")
+            .is_none());
+    }
+
+    #[test]
+    fn a_finished_stream_flushes_the_held_back_text() {
+        let transformer = GlmTransformer::default();
+
+        transformer
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [{"index": 0, "delta": {"content": "answer <thi"}}]
+            }))
+            .unwrap();
+
+        // The terminal delta carries no content: the held-back text is
+        // appended to it before the slot is removed.
+        let terminal = transformer
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+            }))
+            .unwrap();
+        assert_eq!(terminal["choices"][0]["delta"]["content"], "<thi");
+        assert!(terminal["choices"][0]["delta"]
+            .get("reasoning_content")
+            .is_none());
+
+        // The slot was removed, so a later stream with the same id starts
+        // with an empty parse position.
+        let later = transformer
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [{"index": 0, "delta": {"content": "fresh"}}]
+            }))
+            .unwrap();
+        assert_eq!(later["choices"][0]["delta"]["content"], "fresh");
+    }
+
+    #[test]
+    fn a_finished_stream_inside_a_think_block_drops_the_held_back_text() {
+        let transformer = GlmTransformer::default();
+
+        transformer
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [{"index": 0, "delta": {"content": "<think>hidden <thi"}}]
+            }))
+            .unwrap();
+
+        let terminal = transformer
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [{"index": 0, "delta": {"content": null}, "finish_reason": "stop"}]
+            }))
+            .unwrap();
+        let content = terminal["choices"][0]["delta"].get("content");
+        assert!(
+            content.is_none_or(|content| content.is_null()),
+            "reasoning content leaked at the end of the stream: {terminal}"
+        );
     }
 
     #[test]

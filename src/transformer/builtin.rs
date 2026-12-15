@@ -6,10 +6,10 @@
 
 use super::uuid_nopanic;
 use super::Transformer;
+use super::{LruStateMap, FLUSHED_BLOCKS_KEY, FLUSHED_TEXT_KEY};
 use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// Give every `tool_use` block that has no id one, so a provider that omits
@@ -556,13 +556,23 @@ pub struct ThinkTagTransformer {
     states: Arc<Mutex<ThinkTagStates>>,
     /// Stream id of the Anthropic event stream currently being processed.
     anthropic_stream_id: Arc<Mutex<Option<String>>>,
+    /// Whether the OpenAI parse position is keyed by the chunk `id`.
+    ///
+    /// A shared instance keys its state by `id`, so concurrent streams stay
+    /// isolated. A per-stream instance (see
+    /// [`Transformer::fresh_for_stream`]) owns exactly one stream, so it uses
+    /// a constant namespace: an upstream proxy that varies or omits the `id`
+    /// across the chunks of one stream would otherwise reset the parse
+    /// position and lose the held-back text.
+    keyed_by_id: bool,
 }
 
 impl Default for ThinkTagTransformer {
     fn default() -> Self {
         Self {
-            states: Arc::new(Mutex::new(ThinkTagStates::default())),
+            states: Arc::new(Mutex::new(ThinkTagStates::new())),
             anthropic_stream_id: Arc::new(Mutex::new(None)),
+            keyed_by_id: true,
         }
     }
 }
@@ -570,7 +580,11 @@ impl Default for ThinkTagTransformer {
 impl Clone for ThinkTagTransformer {
     /// A clone never shares a parse position with its source.
     fn clone(&self) -> Self {
-        Self::default()
+        Self {
+            states: Arc::new(Mutex::new(ThinkTagStates::new())),
+            anthropic_stream_id: Arc::new(Mutex::new(None)),
+            keyed_by_id: self.keyed_by_id,
+        }
     }
 }
 
@@ -584,6 +598,13 @@ const THINK_TAG_PAIRS: &[(&str, &str)] = &[
 /// Upper bound on streams whose think-tag parse position is tracked at once.
 const MAX_TRACKED_STREAMS: usize = 1024;
 
+/// Namespace of the OpenAI parse position of a per-stream instance.
+///
+/// A per-stream instance owns exactly one stream, so its parse position
+/// does not depend on the chunk `id`. The namespace is distinct from every
+/// chunk id, so it can never collide with the state of another stream.
+const OPENAI_STREAM_NAMESPACE: &str = "@stream";
+
 /// Parse position of one stream: text held back because it may still turn
 /// into a tag, plus whether the stream is inside a thinking block.
 #[derive(Debug, Default, Clone)]
@@ -595,30 +616,22 @@ struct ThinkTagState {
 
 /// Think-tag parse position per stream, keyed by stream and choice.
 ///
-/// The least recently used entry is evicted past the bound, so a shared
-/// instance cannot grow forever and an active stream keeps its state.
-#[derive(Debug, Default, Clone)]
+/// The least recently used entry is evicted when a frame is committed, so a
+/// shared instance cannot grow forever and an active stream keeps its state.
+#[derive(Debug, Clone)]
 struct ThinkTagStates {
-    states: HashMap<String, ThinkTagState>,
-    order: VecDeque<String>,
+    map: LruStateMap<String, ThinkTagState>,
 }
 
 impl ThinkTagStates {
-    fn entry(&mut self, key: &str) -> &mut ThinkTagState {
-        if !self.states.contains_key(key) {
-            while self.states.len() >= MAX_TRACKED_STREAMS {
-                let Some(oldest) = self.order.pop_front() else {
-                    break;
-                };
-                self.states.remove(&oldest);
-            }
-            self.order.push_back(key.to_string());
-        } else {
-            // Refresh the eviction order: the entry is used again.
-            self.order.retain(|entry| entry != key);
-            self.order.push_back(key.to_string());
+    fn new() -> Self {
+        Self {
+            map: LruStateMap::new(MAX_TRACKED_STREAMS),
         }
-        self.states.entry(key.to_string()).or_default()
+    }
+
+    fn entry(&mut self, key: &str) -> &mut ThinkTagState {
+        self.map.entry(&key.to_string())
     }
 
     /// Release the held-back text of one stream.
@@ -627,8 +640,7 @@ impl ThinkTagStates {
     /// The state of the stream is released either way, so a finished block
     /// cannot leak its parse position into the next one.
     fn take_pending(&mut self, key: &str) -> Option<String> {
-        let state = self.states.remove(key)?;
-        self.order.retain(|entry| entry != key);
+        let state = self.map.remove(&key.to_string())?;
         if state.in_think {
             None
         } else {
@@ -637,47 +649,38 @@ impl ThinkTagStates {
     }
 
     /// Release the held-back text of every stream whose key starts with
-    /// `prefix`.
-    fn take_pending_with_prefix(&mut self, prefix: &str) -> Vec<String> {
+    /// `prefix`, together with the content block index of that stream.
+    fn take_pending_with_prefix(&mut self, prefix: &str) -> Vec<(Option<u64>, String)> {
         let keys: Vec<String> = self
-            .states
+            .map
             .keys()
-            .filter(|key| key.starts_with(prefix))
+            .filter(|key| is_prefix_match(key, prefix))
             .cloned()
             .collect();
         keys.iter()
-            .filter_map(|key| self.take_pending(key))
+            .filter_map(|key| {
+                let index = block_index_of(key, prefix);
+                self.take_pending(key).map(|text| (index, text))
+            })
             .collect()
     }
+}
 
-    /// Snapshot the state of the given keys only.
-    ///
-    /// A key that has no state yet is remembered as absent, so restoring the
-    /// snapshot removes the state the frame created.
-    fn snapshot_keys(&self, keys: &[String]) -> Vec<(String, Option<ThinkTagState>)> {
-        keys.iter()
-            .map(|key| (key.clone(), self.states.get(key).cloned()))
-            .collect()
-    }
+/// Whether `key` is `prefix` itself or a block key under `prefix`.
+fn is_prefix_match(key: &str, prefix: &str) -> bool {
+    key == prefix
+        || key
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
 
-    /// Restore the state of the given keys, leaving every other stream
-    /// untouched.
-    fn restore_keys(&mut self, entries: Vec<(String, Option<ThinkTagState>)>) {
-        for (key, state) in entries {
-            match state {
-                Some(state) => {
-                    self.states.insert(key.clone(), state);
-                    if !self.order.contains(&key) {
-                        self.order.push_back(key);
-                    }
-                }
-                None => {
-                    self.states.remove(&key);
-                    self.order.retain(|entry| entry != &key);
-                }
-            }
-        }
-    }
+/// Content block index of a state key.
+///
+/// A key is the prefix of the Anthropic message, optionally followed by the
+/// index of the content block.
+fn block_index_of(key: &str, prefix: &str) -> Option<u64> {
+    let suffix = key.strip_prefix(prefix)?.strip_prefix(':')?;
+    suffix.parse().ok()
 }
 
 /// Longest suffix of `text` that is a prefix of `token`.
@@ -810,36 +813,112 @@ fn strip_think_tags_openai(parent: Option<&mut Value>, trim: bool) {
     }
 }
 
+/// How a frame is classified for the Anthropic event stream.
+///
+/// The same classification decides whether a frame mutates the parse
+/// position and which state the frame snapshots, so a frame can never
+/// change a state that its snapshot does not cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnthropicFrameKind {
+    /// A text delta, with or without an outer event type.
+    TextDelta,
+    /// The start of a content block.
+    BlockStart,
+    /// The end of a content block.
+    BlockStop,
+    /// The end of the message.
+    MessageStop,
+    /// Every other frame.
+    Other,
+}
+
+/// Classify one frame of an Anthropic event stream.
+fn anthropic_frame_kind(frame: &Value) -> AnthropicFrameKind {
+    let delta_type = frame
+        .get("delta")
+        .and_then(|delta| delta.get("type"))
+        .and_then(Value::as_str);
+    if delta_type == Some("text_delta") {
+        return AnthropicFrameKind::TextDelta;
+    }
+    match frame.get("type").and_then(Value::as_str) {
+        Some("content_block_start") => AnthropicFrameKind::BlockStart,
+        Some("content_block_stop") => AnthropicFrameKind::BlockStop,
+        Some("message_stop") => AnthropicFrameKind::MessageStop,
+        _ => AnthropicFrameKind::Other,
+    }
+}
+
+/// Snapshot of the think-tag parse position.
+#[derive(Debug)]
+struct ThinkTagSnapshot {
+    /// State of every stream the frame touched.
+    entries: Vec<(String, Option<ThinkTagState>)>,
+    /// Recency position of every stream the frame touched.
+    order: Vec<(String, usize)>,
+    /// Id of the Anthropic message the events belong to.
+    anthropic_stream_id: Option<String>,
+}
+
 impl Transformer for ThinkTagTransformer {
     fn name(&self) -> &str {
         "thinktag"
     }
 
     fn fresh_for_stream(&self) -> Option<Arc<dyn Transformer>> {
-        Some(Arc::new(Self::default()))
+        Some(Arc::new(Self {
+            states: Arc::new(Mutex::new(ThinkTagStates::new())),
+            anthropic_stream_id: Arc::new(Mutex::new(None)),
+            keyed_by_id: false,
+        }))
     }
 
     fn snapshot_state(&self, frame: &Value) -> Option<Box<dyn std::any::Any + Send>> {
         let keys = self.frame_keys(frame);
-        if keys.is_empty() {
-            return None;
-        }
         let states = self
             .states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(Box::new(states.snapshot_keys(&keys)))
+        let anthropic_stream_id = self
+            .anthropic_stream_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Some(Box::new(ThinkTagSnapshot {
+            entries: states.map.snapshot_entries(&keys),
+            order: states.map.snapshot_order(&keys),
+            anthropic_stream_id,
+        }))
     }
 
     fn restore_state(&self, snapshot: Box<dyn std::any::Any + Send>) {
-        let Ok(entries) = snapshot.downcast::<Vec<(String, Option<ThinkTagState>)>>() else {
+        let Ok(snapshot) = snapshot.downcast::<ThinkTagSnapshot>() else {
             return;
         };
         let mut guard = self
             .states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.restore_keys(*entries);
+        guard
+            .map
+            .restore(snapshot.entries.clone(), snapshot.order.clone());
+        drop(guard);
+        let mut id_guard = self
+            .anthropic_stream_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *id_guard = snapshot.anthropic_stream_id.clone();
+    }
+
+    fn commit_state(&self, _snapshot: Box<dyn std::any::Any + Send>) {
+        // The eviction of the least recently used stream is deferred to the
+        // commit of the frame: a rolled-back frame must not remove the state
+        // of another stream.
+        let mut guard = self
+            .states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.map.evict_over_capacity();
     }
 
     fn transform_response(&self, mut response: Value) -> Result<Value> {
@@ -865,63 +944,82 @@ impl Transformer for ThinkTagTransformer {
             *guard = id;
         }
 
-        let is_text_delta = response
-            .get("delta")
-            .and_then(|delta| delta.get("type"))
-            .and_then(Value::as_str)
-            == Some("text_delta");
-
-        if is_text_delta || frame_type == "content_block_start" {
-            let key = self.anthropic_key(response.get("index").and_then(Value::as_u64));
-            let mut states = self
-                .states
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if is_text_delta {
-                strip_anthropic_delta_streaming(&mut response, &key, &mut states);
-            } else {
-                strip_anthropic_block_start(&mut response, &key, &mut states);
-            }
-            return Ok(response);
-        }
-
-        // A finished block or message ends the stream of that block: the
-        // held-back text is flushed (unless it is inside a thinking block,
-        // which stays dropped) and the parse position is released.
-        if frame_type == "content_block_stop" || frame_type == "message_stop" {
-            let flushed = {
+        match anthropic_frame_kind(&response) {
+            AnthropicFrameKind::TextDelta | AnthropicFrameKind::BlockStart => {
+                let key = self.anthropic_key(response.get("index").and_then(Value::as_u64));
                 let mut states = self
                     .states
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let prefix = self.anthropic_prefix();
-                if frame_type == "content_block_stop" {
-                    let key = self.anthropic_key(response.get("index").and_then(Value::as_u64));
-                    states.take_pending(&key).into_iter().collect::<Vec<_>>()
+                if anthropic_frame_kind(&response) == AnthropicFrameKind::TextDelta {
+                    strip_anthropic_delta_streaming(&mut response, &key, &mut states);
                 } else {
-                    states.take_pending_with_prefix(&prefix)
+                    strip_anthropic_block_start(&mut response, &key, &mut states);
                 }
-            };
-            // `message_stop` closes the whole message: a flushed text
-            // attached to it cannot be delivered as a `content_block_delta`
-            // afterwards, so it is dropped instead of being attached to a
-            // frame that must not carry it.
-            if frame_type == "message_stop" {
                 return Ok(response);
             }
-            let text = flushed.concat();
-            if !text.is_empty() {
-                response["text"] = Value::String(text);
+            AnthropicFrameKind::BlockStop => {
+                // The block ends: the held-back text is flushed (unless it
+                // is inside a thinking block, which stays dropped) and the
+                // parse position is released.
+                let flushed = {
+                    let mut states = self
+                        .states
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let key = self.anthropic_key(response.get("index").and_then(Value::as_u64));
+                    states.take_pending(&key).into_iter().collect::<Vec<_>>()
+                };
+                let text = flushed.concat();
+                if !text.is_empty() {
+                    // The flushed text is handed to the router through a
+                    // private extension key: a raw upstream frame that
+                    // carries a `text` field is never turned into visible
+                    // assistant text.
+                    response[FLUSHED_TEXT_KEY] = Value::String(text);
+                }
+                return Ok(response);
             }
-            return Ok(response);
+            AnthropicFrameKind::MessageStop => {
+                // The message ended before every content block was closed:
+                // the held-back text of each block is flushed so the router
+                // can deliver it before it closes the block.
+                let flushed = {
+                    let mut states = self
+                        .states
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let prefix = self.anthropic_prefix();
+                    states.take_pending_with_prefix(&prefix)
+                };
+                let mut flushed: Vec<Value> = flushed
+                    .into_iter()
+                    .filter(|(_, text)| !text.is_empty())
+                    .map(|(index, text)| {
+                        serde_json::json!({
+                            "index": index,
+                            "text": text,
+                        })
+                    })
+                    .collect();
+                // The blocks are flushed in index order, so every block
+                // receives its delta before its own `content_block_stop`.
+                flushed.sort_by_key(|block| {
+                    block
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(u64::MAX)
+                });
+                if !flushed.is_empty() {
+                    response[FLUSHED_BLOCKS_KEY] = Value::Array(flushed);
+                }
+                return Ok(response);
+            }
+            AnthropicFrameKind::Other => {}
         }
 
         if response.get("choices").is_some() {
-            let id = response
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+            let id = self.openai_stream_id(&response);
             let mut states = self
                 .states
                 .lock()
@@ -997,35 +1095,50 @@ impl ThinkTagTransformer {
         }
     }
 
+    /// Namespace of the OpenAI parse position of a frame.
+    ///
+    /// A shared instance keys the parse position by the chunk `id`, so
+    /// concurrent streams stay isolated. A per-stream instance uses one
+    /// constant namespace, so a proxy that varies or omits the `id` between
+    /// the chunks of one stream keeps the same parse position.
+    fn openai_stream_id(&self, frame: &Value) -> String {
+        if !self.keyed_by_id {
+            return OPENAI_STREAM_NAMESPACE.to_string();
+        }
+        frame
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    }
+
     /// Keys of the streams a frame touches.
     ///
     /// Only these keys are snapshotted for a frame, so a rollback never
     /// clones or replaces the state of unrelated streams.
     fn frame_keys(&self, frame: &Value) -> Vec<String> {
-        let frame_type = frame
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if matches!(
-            frame_type,
-            "content_block_delta" | "content_block_start" | "content_block_stop"
-        ) {
-            return vec![self.anthropic_key(frame.get("index").and_then(Value::as_u64))];
+        match anthropic_frame_kind(frame) {
+            AnthropicFrameKind::TextDelta
+            | AnthropicFrameKind::BlockStart
+            | AnthropicFrameKind::BlockStop => {
+                return vec![self.anthropic_key(frame.get("index").and_then(Value::as_u64))];
+            }
+            AnthropicFrameKind::MessageStop => {
+                let prefix = self.anthropic_prefix();
+                let states = self
+                    .states
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                return states
+                    .map
+                    .keys()
+                    .filter(|key| is_prefix_match(key, &prefix))
+                    .cloned()
+                    .collect();
+            }
+            AnthropicFrameKind::Other => {}
         }
-        if frame_type == "message_stop" {
-            let prefix = self.anthropic_prefix();
-            let states = self
-                .states
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return states
-                .states
-                .keys()
-                .filter(|key| key.starts_with(&prefix))
-                .cloned()
-                .collect();
-        }
-        let id = frame.get("id").and_then(Value::as_str).unwrap_or_default();
+        let id = self.openai_stream_id(frame);
         let Some(choices) = frame.get("choices").and_then(Value::as_array) else {
             return Vec::new();
         };
@@ -1045,17 +1158,22 @@ impl ThinkTagTransformer {
 
 /// Append flushed text to the delta content of one OpenAI choice.
 fn append_choice_content(choice: &mut Value, text: &str) {
-    let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut) else {
+    let Some(obj) = choice.as_object_mut() else {
         return;
     };
-    match delta.get("content") {
-        Some(Value::String(existing)) => {
-            let mut merged = existing.clone();
-            merged.push_str(text);
-            delta.insert("content".to_string(), Value::String(merged));
-        }
-        _ => {
-            delta.insert("content".to_string(), Value::String(text.to_string()));
+    match obj.get_mut("delta").and_then(Value::as_object_mut) {
+        Some(delta) => match delta.get("content") {
+            Some(Value::String(existing)) => {
+                let mut merged = existing.clone();
+                merged.push_str(text);
+                delta.insert("content".to_string(), Value::String(merged));
+            }
+            _ => {
+                delta.insert("content".to_string(), Value::String(text.to_string()));
+            }
+        },
+        None => {
+            obj.insert("delta".to_string(), serde_json::json!({"content": text}));
         }
     }
 }

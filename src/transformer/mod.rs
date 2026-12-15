@@ -10,6 +10,21 @@ pub use builtin::*;
 mod external;
 pub use external::{ExternalTransformer, PluginStageError};
 
+mod lru_state;
+pub(crate) use lru_state::LruStateMap;
+
+/// Extension key a transformer uses to hand the text it flushed at the end
+/// of a stream back to the router.
+///
+/// The key is private to CCR: only a transformer that accepted the frame
+/// sets it, so a raw upstream frame that happens to carry a `text` field is
+/// never turned into visible assistant text.
+pub const FLUSHED_TEXT_KEY: &str = "_ccr_flushed_text";
+
+/// Extension key that lists the content blocks a transformer flushed when
+/// the message ended before the block was closed.
+pub const FLUSHED_BLOCKS_KEY: &str = "_ccr_flushed_blocks";
+
 mod plugin_catalog;
 pub use plugin_catalog::{resolve_plugins, PluginSource, ResolvedPlugin};
 
@@ -104,6 +119,14 @@ pub trait Transformer: Send + Sync {
 
     /// Restore a snapshot previously taken by [`Transformer::snapshot_state`].
     fn restore_state(&self, _snapshot: Box<dyn std::any::Any + Send>) {}
+
+    /// Commit a snapshot taken by [`Transformer::snapshot_state`].
+    ///
+    /// Called when the frame the snapshot belongs to is accepted and the
+    /// mutated state is kept. A transformer that defers work to the commit
+    /// (for example the eviction of the least recently used stream) applies
+    /// it here.
+    fn commit_state(&self, _snapshot: Box<dyn std::any::Any + Send>) {}
 
     /// Whether a failure rejects the whole request (`on_error: "fail"`).
     fn fail_mode(&self) -> bool {
@@ -281,6 +304,8 @@ impl Transformer for OpenRouterTransformer {
 #[derive(Default)]
 pub struct FrameRollback {
     entries: Vec<(Arc<dyn Transformer>, Box<dyn std::any::Any + Send>)>,
+    /// Set when the state was restored, so the drop does not commit it.
+    restored: bool,
 }
 
 impl FrameRollback {
@@ -289,9 +314,30 @@ impl FrameRollback {
     }
 
     /// Restore the snapshotted state of every transformer that ran.
-    pub fn rollback(self) {
-        for (transformer, snapshot) in self.entries {
+    ///
+    /// The snapshots are restored in reverse order: a chain can hold the same
+    /// stateful transformer twice, and the earliest snapshot is the state
+    /// the frame started from.
+    pub fn rollback(mut self) {
+        self.restored = true;
+        for (transformer, snapshot) in self.entries.drain(..).rev() {
             transformer.restore_state(snapshot);
+        }
+    }
+}
+
+impl Drop for FrameRollback {
+    /// Commit the mutated state of the frame.
+    ///
+    /// Dropping the handle keeps the state, so a transformer that defers
+    /// work to the commit (for example the eviction of the least recently
+    /// used stream) applies it here.
+    fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        for (transformer, snapshot) in self.entries.drain(..).rev() {
+            transformer.commit_state(snapshot);
         }
     }
 }

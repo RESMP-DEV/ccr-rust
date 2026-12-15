@@ -1007,9 +1007,187 @@ fn thinktag_flushes_pending_text_at_an_anthropic_block_stop() {
         }))
         .unwrap();
     assert_eq!(
-        stop["text"], "<thi",
+        stop["_ccr_flushed_text"], "<thi",
         "the held-back text was dropped at the end of the block"
     );
+    assert!(
+        stop.get("text").is_none(),
+        "flushed text must not use the upstream `text` field: {stop}"
+    );
+}
+
+#[test]
+fn thinktag_flushes_every_block_at_a_message_stop() {
+    let transformer = ThinkTagTransformer::default();
+
+    // The message ends without a content_block_stop for either block.
+    for (index, text) in [(0u64, "first <thi"), (1, "second <th")] {
+        transformer
+            .transform_response(serde_json::json!({
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": "text_delta", "text": text}
+            }))
+            .unwrap();
+    }
+
+    let stop = transformer
+        .transform_response(serde_json::json!({"type": "message_stop"}))
+        .unwrap();
+    assert_eq!(
+        stop["_ccr_flushed_blocks"],
+        serde_json::json!([
+            {"index": 0, "text": "<thi"},
+            {"index": 1, "text": "<th"}
+        ]),
+        "the pending text of a block was lost at the message stop: {stop}"
+    );
+    assert!(
+        stop.get("text").is_none(),
+        "flushed text must not be attached to the message_stop: {stop}"
+    );
+}
+
+#[test]
+fn thinktag_message_stop_drops_reasoning_of_a_block() {
+    let transformer = ThinkTagTransformer::default();
+
+    transformer
+        .transform_response(serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "<think>secret"}
+        }))
+        .unwrap();
+    transformer
+        .transform_response(serde_json::json!({
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "text_delta", "text": "visible <thi"}
+        }))
+        .unwrap();
+
+    let stop = transformer
+        .transform_response(serde_json::json!({"type": "message_stop"}))
+        .unwrap();
+    assert_eq!(
+        stop["_ccr_flushed_blocks"],
+        serde_json::json!([{"index": 1, "text": "<thi"}]),
+        "reasoning content was flushed as text: {stop}"
+    );
+}
+
+#[test]
+fn thinktag_restores_the_anthropic_message_id_when_a_start_is_rejected() {
+    let transformer = ThinkTagTransformer::default();
+
+    // The stream of message A is active.
+    transformer
+        .transform_response(serde_json::json!({
+            "type": "message_start",
+            "message": {"id": "msg_a"}
+        }))
+        .unwrap();
+
+    // A message_start for message B is rejected: the router rolls the
+    // frame back, so the next block of message A must still find its state.
+    let start_b = serde_json::json!({
+        "type": "message_start",
+        "message": {"id": "msg_b"}
+    });
+    let snapshot = transformer.snapshot_state(&start_b).unwrap();
+    transformer.transform_response(start_b).unwrap();
+    transformer.restore_state(snapshot);
+
+    transformer
+        .transform_response(serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "hello <thi"}
+        }))
+        .unwrap();
+    let stop = transformer
+        .transform_response(serde_json::json!({
+            "type": "content_block_stop",
+            "index": 0
+        }))
+        .unwrap();
+    assert_eq!(
+        stop["_ccr_flushed_text"], "<thi",
+        "the rejected message_start corrupted the active message id"
+    );
+}
+
+#[test]
+fn thinktag_snapshots_a_typed_text_delta_without_an_outer_type() {
+    let transformer = ThinkTagTransformer::default();
+    // A frame that carries `delta.type == "text_delta"` but no outer event
+    // type enters the parser, so its block must be snapshotted as well.
+    let delta_frame = serde_json::json!({
+        "index": 0,
+        "delta": {"type": "text_delta", "text": "<think>hidden"}
+    });
+
+    let snapshot = transformer.snapshot_state(&delta_frame).unwrap();
+    transformer.transform_response(delta_frame).unwrap();
+    transformer.restore_state(snapshot);
+
+    let after_restore = transformer
+        .transform_response(serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "visible"}
+        }))
+        .unwrap();
+    assert_eq!(
+        after_restore["delta"]["text"], "visible",
+        "restoring the snapshot of a typed text delta failed to revert in_think"
+    );
+}
+
+#[test]
+fn thinktag_per_stream_instance_keeps_the_choice_state_across_chunk_ids() {
+    let transformer = ThinkTagTransformer::default();
+    let fresh = transformer
+        .fresh_for_stream()
+        .expect("thinktag is stateful");
+
+    // Chunk A opens a thinking block for choice 0.
+    let first = fresh
+        .transform_response(serde_json::json!({
+            "id": "chunk-a",
+            "choices": [{"index": 0, "delta": {"content": "<think>secret"}}]
+        }))
+        .unwrap();
+    assert_eq!(first["choices"][0]["delta"]["content"], "");
+
+    // Chunk B continues the same choice under a different chunk id.
+    let second = fresh
+        .transform_response(serde_json::json!({
+            "id": "chunk-b",
+            "choices": [{"index": 0, "delta": {"content": "still secret"}}]
+        }))
+        .unwrap();
+    assert_eq!(
+        second["choices"][0]["delta"]["content"], "",
+        "the per-stream state was reset by a changed chunk id"
+    );
+
+    // A shared instance keeps isolating its streams by chunk id.
+    let shared = ThinkTagTransformer::default();
+    shared
+        .transform_response(serde_json::json!({
+            "id": "chunk-a",
+            "choices": [{"index": 0, "delta": {"content": "<think>secret"}}]
+        }))
+        .unwrap();
+    let other = shared
+        .transform_response(serde_json::json!({
+            "id": "chunk-b",
+            "choices": [{"index": 0, "delta": {"content": "hello"}}]
+        }))
+        .unwrap();
+    assert_eq!(other["choices"][0]["delta"]["content"], "hello");
 }
 
 #[test]
@@ -1131,5 +1309,39 @@ fn thinktag_snapshot_covers_anthropic_content_block_delta() {
     assert_eq!(
         after_restore["delta"]["text"], "visible",
         "restoring the content_block_delta snapshot failed to revert in_think"
+    );
+}
+
+#[test]
+fn rollback_restores_the_earliest_snapshot_of_a_repeated_transformer() {
+    let shared: Arc<dyn Transformer> = Arc::new(ThinkTagTransformer::default());
+    let chain = TransformerChain::new()
+        .with_transformer(shared.clone())
+        .with_transformer(shared);
+
+    // The stream validator rejects the frame, so both invocations of the
+    // shared transformer must roll back to the state before the frame.
+    let frame = json!({
+        "id": "chatcmpl-1",
+        "choices": [{"index": 0, "delta": {"content": "<think>hidden"}}]
+    })
+    .to_string();
+    let output = chain.apply_frame_str(&frame, |_| false);
+    assert_eq!(output, frame, "a rejected frame must forward the original");
+
+    // The thinking block must not be open any more, or the following visible
+    // text would be swallowed by the state of the rejected frame.
+    let visible = chain.apply_frame_str(
+        &json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": "visible"}}]
+        })
+        .to_string(),
+        |_| true,
+    );
+    let visible: Value = serde_json::from_str(&visible).unwrap();
+    assert_eq!(
+        visible["choices"][0]["delta"]["content"], "visible",
+        "the rollback restored the later snapshot of the repeated transformer"
     );
 }

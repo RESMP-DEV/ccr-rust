@@ -51,6 +51,42 @@ async fn run_stream(chain: TransformerChain, body: String) -> String {
     String::from_utf8(body.to_vec()).unwrap()
 }
 
+/// Events of an Anthropic SSE response, as `(event, data)` pairs.
+fn anthropic_events(sse: &str) -> Vec<(String, Value)> {
+    sse.split("\n\n")
+        .filter_map(|frame| {
+            let event = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("event: "))?
+                .to_string();
+            let data = frame.lines().find_map(|line| line.strip_prefix("data: "))?;
+            Some((event, serde_json::from_str::<Value>(data).ok()?))
+        })
+        .collect()
+}
+
+/// Text of every `content_block_delta` of an Anthropic SSE response.
+fn anthropic_text_deltas(sse: &str) -> Vec<String> {
+    anthropic_events(sse)
+        .into_iter()
+        .filter(|(event, _)| event == "content_block_delta")
+        .filter_map(|(_, data)| data["delta"]["text"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Anthropic SSE frames of a passthrough stream.
+fn anthropic_sse(frames: &[Value]) -> String {
+    let mut payload = String::new();
+    for frame in frames {
+        payload.push_str(&format!(
+            "event: {}\ndata: {}\n\n",
+            frame["type"].as_str().unwrap_or_default(),
+            frame
+        ));
+    }
+    payload
+}
+
 fn thinktag_chain() -> TransformerChain {
     TransformerChain::new().with_transformer(Arc::new(ThinkTagTransformer::default()))
 }
@@ -351,6 +387,22 @@ async fn concurrent_glm_streams_do_not_share_think_state() {
     let clean = String::from_utf8(clean_bytes.to_vec()).unwrap();
 
     assert!(poisoned.contains("message_stop"), "poisoned stream aborted");
+    // Stream A must really have been transformed: its raw tag and reasoning
+    // text never reach the client as a text delta.
+    for text in anthropic_text_deltas(&poisoned) {
+        assert!(
+            !text.contains("<think>"),
+            "stream A emitted the raw think tag as text: {poisoned}"
+        );
+        assert!(
+            !text.contains("secret"),
+            "stream A emitted reasoning as text: {poisoned}"
+        );
+    }
+    assert!(
+        !poisoned.contains("<think>"),
+        "stream A emitted the raw think tag: {poisoned}"
+    );
     assert!(!clean.contains("secret"), "state leaked across streams");
     assert!(clean.contains(r#""text":"hello""#), "clean stream: {clean}");
 
@@ -414,5 +466,180 @@ async fn fallback_to_the_original_chunk_does_not_commit_the_transformer_state() 
         parse_position.load(Ordering::SeqCst),
         0,
         "the state of the rejected frame was committed"
+    );
+}
+
+#[tokio::test]
+async fn done_flushes_the_text_held_back_for_a_possible_tag() {
+    // The provider ends with `[DONE]` and sends no `finish_reason` chunk:
+    // the text ThinkTag held back for a possible tag must still be delivered
+    // before the open block is closed, and the stop reason must stay null.
+    let body = payload(vec![chunk(json!({"content": "answer <thi"}))]);
+    let sse = run_stream(thinktag_chain(), body).await;
+
+    assert_eq!(
+        anthropic_text_deltas(&sse),
+        vec!["answer ", "<thi"],
+        "the held-back text was lost at [DONE]: {sse}"
+    );
+    let events = anthropic_events(&sse);
+    let stop_position = events
+        .iter()
+        .position(|(event, _)| event == "content_block_stop")
+        .expect("the text block was never closed");
+    let flushed_position = events
+        .iter()
+        .position(|(_, data)| data["delta"]["text"] == "<thi")
+        .expect("the flushed text is missing");
+    assert!(
+        flushed_position < stop_position,
+        "the flushed text arrived after the block was closed: {sse}"
+    );
+    let message_delta = events
+        .iter()
+        .find(|(event, _)| event == "message_delta")
+        .map(|(_, data)| data.clone())
+        .expect("the message terminal is missing");
+    assert_eq!(
+        message_delta["delta"]["stop_reason"],
+        Value::Null,
+        "the [DONE] flush changed the stop reason: {sse}"
+    );
+}
+
+#[tokio::test]
+async fn done_does_not_flush_text_held_inside_a_thinking_block() {
+    let body = payload(vec![chunk(json!({"content": "<think>hidden <thi"}))]);
+    let sse = run_stream(thinktag_chain(), body).await;
+
+    assert_eq!(
+        anthropic_text_deltas(&sse),
+        Vec::<String>::new(),
+        "reasoning was flushed as text at [DONE]: {sse}"
+    );
+    assert!(
+        !sse.contains("hidden"),
+        "reasoning leaked into the stream: {sse}"
+    );
+}
+
+#[tokio::test]
+async fn upstream_output_tokens_are_estimated_from_the_original_chunk() {
+    // The provider reports no usage, so the output estimate counts the text
+    // the provider produced. ThinkTag leaves only `ok`, so an estimate taken
+    // from the transformed chunk would be zero.
+    let reasoning = "x".repeat(80);
+    let body = payload(vec![chunk_with_finish(
+        json!({"content": format!("<think>{reasoning}</think>ok")}),
+        Some("stop"),
+    )]);
+    let sse = run_stream(thinktag_chain(), body).await;
+
+    assert_eq!(anthropic_text_deltas(&sse), vec!["ok"], "text lost: {sse}");
+    let usage = anthropic_events(&sse)
+        .iter()
+        .find(|(event, _)| event == "message_delta")
+        .and_then(|(_, data)| data.get("usage").cloned())
+        .expect("the message terminal carries no usage");
+    let output_tokens = usage["output_tokens"]
+        .as_u64()
+        .expect("output_tokens is not a number");
+    assert!(
+        output_tokens >= 20,
+        "the estimate ignored the upstream output: {usage} ({sse})"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_passthrough_delivers_flushed_text_before_the_block_stop() {
+    // Neither frame parses as an OpenAI chunk, so both take the passthrough
+    // path: the flushed text must still arrive as a delta before the stop.
+    let body = anthropic_sse(&[
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "hello <thi"}
+        }),
+        json!({"type": "content_block_stop", "index": 0}),
+    ]);
+    let sse = run_stream(thinktag_chain(), body).await;
+
+    assert_eq!(
+        anthropic_text_deltas(&sse),
+        vec!["hello ", "<thi"],
+        "the flushed text was not delivered: {sse}"
+    );
+    let events = anthropic_events(&sse);
+    let stop_position = events
+        .iter()
+        .position(|(event, _)| event == "content_block_stop")
+        .expect("the stop frame was not forwarded");
+    let flushed_position = events
+        .iter()
+        .position(|(_, data)| data["delta"]["text"] == "<thi")
+        .expect("the flushed delta is missing");
+    assert!(
+        flushed_position < stop_position,
+        "the flushed text arrived after the block was closed: {sse}"
+    );
+    assert!(
+        !sse.contains("_ccr_flushed"),
+        "the private flush key leaked to the client: {sse}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_passthrough_message_stop_closes_the_flushed_blocks() {
+    // The message ends before the block is closed: the held-back text of the
+    // block is delivered and the block is closed before `message_stop`.
+    let body = anthropic_sse(&[
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "hello <thi"}
+        }),
+        json!({"type": "message_stop"}),
+    ]);
+    let sse = run_stream(thinktag_chain(), body).await;
+
+    assert_eq!(
+        anthropic_text_deltas(&sse),
+        vec!["hello ", "<thi"],
+        "the held-back text was lost at message_stop: {sse}"
+    );
+    let events = anthropic_events(&sse);
+    let stop_position = events
+        .iter()
+        .position(|(event, _)| event == "content_block_stop")
+        .expect("the flushed block was not closed");
+    let message_stop_position = events
+        .iter()
+        .rposition(|(event, _)| event == "message_stop")
+        .expect("the message terminal is missing");
+    assert!(
+        stop_position < message_stop_position,
+        "the block was closed after the message terminal: {sse}"
+    );
+    assert_eq!(events[stop_position].1["index"], 0);
+}
+
+#[tokio::test]
+async fn anthropic_passthrough_keeps_a_raw_stop_frame_unchanged() {
+    // With no transformer the passthrough frame is upstream payload: its
+    // `text` extension must not become a synthetic text delta.
+    let body = anthropic_sse(&[json!({
+        "type": "content_block_stop",
+        "index": 0,
+        "text": "upstream extension"
+    })]);
+    let sse = run_stream(TransformerChain::new(), body).await;
+
+    assert!(
+        anthropic_text_deltas(&sse).is_empty(),
+        "a raw frame emitted a synthetic delta: {sse}"
+    );
+    assert!(
+        sse.contains(r#""text":"upstream extension""#),
+        "the raw payload was not preserved: {sse}"
     );
 }
