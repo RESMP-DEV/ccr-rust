@@ -161,13 +161,13 @@ MACHINE_CONSUMERS: dict[str, str] = {
     # leads, GLM-5.3-Flash and MiniMax-M3.1-Flash follow as overflow. The
     # B550 Strata lanes (local-first on 2026-12-06) are registered-not-routed
     # and are not in the automatic chain.
-    "glm-workers.json": "zai,glm-5.4",
-    # OCR keeps its distinct code-review route, but that route is no longer the
-    # default: the lane now defaults to GLM-5.4 and the OpenRouter pin moves
-    # to a direct-only seat below. SenseNova is not inserted: that consumer is
-    # review traffic, not image OCR, and the user explicitly excluded
-    # SenseNova from review work.
-    "ocr-reviewers.json": "zai,glm-5.4",
+    "workers.json": "zai,glm-5.4",
+    # The reviewers lane keeps its distinct code-review route, but that route
+    # is no longer the default: the lane now defaults to GLM-5.4 and the
+    # OpenRouter pin moves to a direct-only seat below. SenseNova is not
+    # inserted because that consumer is review traffic, and the user
+    # explicitly excluded SenseNova from review work.
+    "reviewers.json": "zai,glm-5.4",
 }
 # Additional routes are private seats ahead of the shared chain. Main and auth
 # place MiniMax M4 behind both flat-rate Z.AI tiers (glm-5.4 then glm-5.3-flash)
@@ -176,7 +176,7 @@ MACHINE_CONSUMERS: dict[str, str] = {
 MACHINE_CONSUMER_ADDITIONAL_ROUTES: dict[str, tuple[str, ...]] = {
     "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
     "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
-    "glm-workers.json": (),
+    "workers.json": (),
 }
 MACHINE_QUOTA_SOURCES: dict[str, dict[str, Any]] = {
     "minimax": {
@@ -269,7 +269,7 @@ _M31_MAIN_TIER_GATE: dict[str, Any] = {
         "bypassOnStrict": True,
     },
 }
-# 2026-12-10: background worker M3.1-Flash (glm-workers.json, :3457) previously
+# 2026-12-10: background worker M3.1-Flash (workers.json, :3457) previously
 # used minIntervalRemainingPct 10.0 with bypassOnDirect=True, making the gate
 # a live no-op for explicit worker pins and starving foreground M4 during
 # awake peak (91.2%-99.8% used). Setting bypassOnDirect=False enforces a 35%
@@ -328,7 +328,7 @@ _M31_WORKER_TIER_GATE: dict[str, Any] = {
         }
     ],
 }
-# 2026-12-10: OCR/review M3.1-Flash (ocr-reviewers.json, :3458) previously had
+# 2026-12-10: OCR/review M3.1-Flash (reviewers.json, :3458) previously had
 # no MiniMax quota gate. Mirror the background 35% peak / 10% off-peak
 # interval floors (with bypassOnDirect=False) and cap peak reasoning effort
 # at medium (high off-peak) so background reviews cannot starve foreground M4.
@@ -371,7 +371,7 @@ _M31_OCR_TIER_GATE: dict[str, Any] = {
         }
     ],
 }
-# 2026-12-10: direct-route M4 pins on glm-workers.json remain capped at 100K
+# 2026-12-10: direct-route M4 pins on workers.json remain capped at 100K
 # prompt tokens and 50% interval / 20% weekly (bypassOnDirect=False,
 # bypassOnStrict=True, no promoteToFront) so background workers cannot bypass
 # foreground M4 reserves unless an operator passes X-CCR-Strict.
@@ -471,20 +471,20 @@ MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
 # Every gate here keys a route the consumer actually reaches through its
 # primary, additional, or direct routes; gates for unrouted tiers (the two
 # Strata routes and gemini-api,gemini-4-hydrogen) were removed 2026-12-14.
-# Main/auth carry the full M4 + M3.1-Flash gates, glm-workers.json carries
+# Main/auth carry the full M4 + M3.1-Flash gates, workers.json carries
 # its priority-stratified M3.1-Flash gate plus _M4_WORKER_DIRECT_TIER_GATE
-# (bypassOnDirect=False) for its direct-only M4 seat, and ocr-reviewers.json
+# (bypassOnDirect=False) for its direct-only M4 seat, and reviewers.json
 # carries M3.1-Flash only (no M4 gate). All four consumers carry
 # reasoningPolicy-only gates for Z.AI glm-5.4 and glm-5.3-flash.
 MACHINE_CONSUMER_TIER_GATES.update(
     {
-        "glm-workers.json": {
+        "workers.json": {
             "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_WORKER_TIER_GATE),
             "minimax,MiniMax-M4": copy.deepcopy(_M4_WORKER_DIRECT_TIER_GATE),
             "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_WORKER_TIER_GATE),
             "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_WORKER_TIER_GATE),
         },
-        "ocr-reviewers.json": {
+        "reviewers.json": {
             "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_OCR_TIER_GATE),
             "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_WORKER_TIER_GATE),
             "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_WORKER_TIER_GATE),
@@ -495,7 +495,7 @@ MACHINE_CONSUMER_TIER_GATES.update(
 # Router.tiers. CCR serves an explicit provider,model pin as a one-tier request
 # while normal failures continue through the shared chain.
 MACHINE_CONSUMER_DIRECT_ROUTES: dict[str, tuple[str, ...]] = {
-    # 2026-12-04 user direction: on glm-workers.json, MiniMax M4 stays a
+    # 2026-12-04 user direction: on workers.json, MiniMax M4 stays a
     # direct-only first judgment seat (never in worker Router.tiers) so
     # parallelizable workers cannot drain the ~$3.20/5h Token Plan M4 budget.
     # 2026-12-10: direct worker M4 pins are gated by _M4_WORKER_DIRECT_TIER_GATE
@@ -509,14 +509,14 @@ MACHINE_CONSUMER_DIRECT_ROUTES: dict[str, tuple[str, ...]] = {
     # the deleted model; the LM Studio endpoint on 127.0.0.1:1234 is gone.
     "config.json": (),
     "config-auth.json": (),
-    "glm-workers.json": (
+    "workers.json": (
         "minimax,MiniMax-M4",
         "sensenova-vision,sensenova-6.8-flash-lite",
     ),
     # 2026-11-23 user direction: the OCR lane's former primary keeps a
     # direct-only seat so an explicit OpenRouter pin still resolves as a
     # one-tier request after the lane default moved to GLM-5.4.
-    "ocr-reviewers.json": ("openrouter,nvidia/nemotron-3-ultra-550b-a55b:free",),
+    "reviewers.json": ("openrouter,nvidia/nemotron-3-ultra-550b-a55b:free",),
 }
 MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
     "zai": {
@@ -844,7 +844,7 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # 100K prompt ceiling, 50% 5h / 20% weekly reserve floor, and
     # promoteToFront enabled so friendly-alias main traffic consumes the idle
     # MiniMax bar while reserving headroom for M3.1-Flash workers) in the
-    # shared policy while keeping glm-workers.json and ocr-reviewers.json
+    # shared policy while keeping workers.json and reviewers.json
     # ungated.
     # 2026-12-04: register a second named Z.AI key option ("zai-alt",
     # ${CCR_ZAI_ALT_API_KEY}) and route it behind the primary coding-plan
@@ -878,7 +878,10 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # gemini-api as registered-not-routed. Provider definitions are
     # unchanged. Recomputed with the same hashing load_policy applies,
     # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "be31d708569889d9d275462c0d9244c0f34ccd4fce6ef4b37d0ae093bb9dc26d"
+    # 2026-12-15: rename consumer keys glm-workers.json -> workers.json and
+    # ocr-reviewers.json -> reviewers.json with GLM-first tiers and gates
+    # unchanged. Recomputed with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "b6059a377744610d4a5db3f6663da2eab451b60d38fe0ca830403f943a76987e"
 )
 
 

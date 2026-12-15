@@ -22,7 +22,7 @@ import ccr_anomaly
 
 class ListenerPredicateTests(unittest.TestCase):
     def test_down_listener_is_critical(self):
-        listeners = {"ocr": {"port": 3458, "health_status": None, "healthy": False}}
+        listeners = {"reviewers": {"port": 3458, "health_status": None, "healthy": False}}
         findings = ccr_anomaly.evaluate_listeners(listeners)
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["id"], "listener_down")
@@ -30,7 +30,7 @@ class ListenerPredicateTests(unittest.TestCase):
         self.assertEqual(findings[0]["fix"], "restart-wedged-listener")
 
     def test_healthy_listeners_are_quiet(self):
-        listeners = {"ocr": {"port": 3458, "health_status": 200, "healthy": True}}
+        listeners = {"reviewers": {"port": 3458, "health_status": 200, "healthy": True}}
         self.assertEqual(ccr_anomaly.evaluate_listeners(listeners), [])
 
 
@@ -87,19 +87,19 @@ class GuardAndQuotaTests(unittest.TestCase):
 
 class OutOfDistributionTests(unittest.TestCase):
     def test_lane_above_recorded_maximum_is_flagged(self):
-        baseline = {"ocr": {4: 418, 5: 224}}
-        findings = ccr_anomaly.evaluate_lane_ood({"ocr": 500}, baseline, hour=4)
+        baseline = {"reviewers": {4: 418, 5: 224}}
+        findings = ccr_anomaly.evaluate_lane_ood({"reviewers": 500}, baseline, hour=4)
         self.assertEqual([f["id"] for f in findings], ["lane_rate_out_of_distribution"])
         self.assertIn("recorded maximum of 418", findings[0]["detail"])
 
     def test_lane_within_recorded_maximum_is_quiet(self):
-        baseline = {"ocr": {4: 418}}
+        baseline = {"reviewers": {4: 418}}
         self.assertEqual(
-            ccr_anomaly.evaluate_lane_ood({"ocr": 300}, baseline, hour=4), []
+            ccr_anomaly.evaluate_lane_ood({"reviewers": 300}, baseline, hour=4), []
         )
 
     def test_lane_without_history_is_not_judged(self):
-        self.assertEqual(ccr_anomaly.evaluate_lane_ood({"ocr": 9000}, {}, hour=4), [])
+        self.assertEqual(ccr_anomaly.evaluate_lane_ood({"reviewers": 9000}, {}, hour=4), [])
 
     def test_quota_burn_above_recorded_maximum_is_flagged(self):
         baseline = {4: [12.0, 18.0, 25.0]}
@@ -438,7 +438,7 @@ class LaneRateAndTriageTests(unittest.TestCase):
             ccr_anomaly.urllib.request, "urlopen", side_effect=fake_urlopen
         ):
             rates = ccr_anomaly.collect_lane_rates()
-        self.assertEqual(rates, {"ocr": 2, "auth": 1})
+        self.assertEqual(rates, {"reviewers": 2, "auth": 1})
 
     def test_launch_triage_uses_documented_entrypoint_and_audits_failures(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -483,19 +483,19 @@ class LaneRateAndTriageTests(unittest.TestCase):
 
 
 class OpenRabbitRegistrationTests(unittest.TestCase):
-    """OpenRabbit is registered without disturbing the ocr lanes."""
+    """OpenRabbit is registered without disturbing the reviewers lanes."""
 
     def test_openrabbit_listener_is_registered_with_its_health_path(self):
         self.assertEqual(ccr_anomaly.LISTENERS["openrabbit"], 8791)
         self.assertEqual(ccr_anomaly.HEALTH_PATHS[8791], "/healthz")
 
-    def test_ocr_stays_registered_and_ocr_webhook_is_removed(self):
-        self.assertEqual(ccr_anomaly.LISTENERS["ocr"], 3458)
+    def test_reviewers_stays_registered_and_reviewers_webhook_is_removed(self):
+        self.assertEqual(ccr_anomaly.LISTENERS["reviewers"], 3458)
         self.assertEqual(ccr_anomaly.HEALTH_PATHS[3458], "/health")
         self.assertNotIn(8787, ccr_anomaly.HEALTH_PATHS)
         self.assertNotIn("ocr-webhook", ccr_anomaly.LISTENERS)
 
-    def test_openrabbit_is_allowlisted_and_ocr_webhook_is_refused(self):
+    def test_openrabbit_is_allowlisted_and_reviewers_webhook_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with (
@@ -516,7 +516,7 @@ class OpenRabbitRegistrationTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             ccr_anomaly.restart_listener("not-a-service", yes=True)
 
-    def test_collect_listeners_reports_openrabbit_without_ocr_webhook(self):
+    def test_collect_listeners_reports_openrabbit_without_reviewers_webhook(self):
         def fake_status(url: str, timeout: float = 3.0) -> int | None:
             if ":8791/healthz" in url:
                 return 200
@@ -528,12 +528,12 @@ class OpenRabbitRegistrationTests(unittest.TestCase):
             listeners = ccr_anomaly.collect_listeners()
         self.assertTrue(listeners["openrabbit"]["healthy"])
         self.assertEqual(listeners["openrabbit"]["port"], 8791)
-        self.assertTrue(listeners["ocr"]["healthy"])
+        self.assertTrue(listeners["reviewers"]["healthy"])
         self.assertNotIn("ocr-webhook", listeners)
 
     def test_token_audit_probe_skips_the_openrabbit_lane(self):
         self.assertNotIn("openrabbit", ccr_anomaly.TOKEN_AUDIT_LISTENERS)
-        self.assertIn("ocr", ccr_anomaly.TOKEN_AUDIT_LISTENERS)
+        self.assertIn("reviewers", ccr_anomaly.TOKEN_AUDIT_LISTENERS)
 
 
 class OpenRabbitQueueTests(unittest.TestCase):

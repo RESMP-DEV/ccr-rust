@@ -23,7 +23,7 @@ class CodexCatalogTests(unittest.TestCase):
             ],
             "consumers": {
                 "config.json": {"direct_routes": ["holo4,holo4-35b-a3b"]},
-                "glm-workers.json": {
+                "workers.json": {
                     "direct_routes": ["sensenova-vision,sensenova-6.8-flash-lite"]
                 },
             },

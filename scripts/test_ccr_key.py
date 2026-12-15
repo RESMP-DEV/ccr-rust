@@ -268,10 +268,10 @@ class SlotsCommandTests(KeyCliTestCase):
             + "\n",
             encoding="utf-8",
         )
-        (self.root / "glm-workers.json").write_text(
+        (self.root / "workers.json").write_text(
             json.dumps({"c": "${CCR_MINIMAX_API_KEY}"}) + "\n", encoding="utf-8"
         )
-        (self.root / "ocr-reviewers.json").write_text(
+        (self.root / "reviewers.json").write_text(
             json.dumps({"d": "${CCR_OPENROUTER_API_KEY}"}) + "\n", encoding="utf-8"
         )
         (self.root / "fallback-policy.json").write_text(
@@ -280,8 +280,8 @@ class SlotsCommandTests(KeyCliTestCase):
                     "consumers": {
                         "config.json": {},
                         "config-auth.json": {},
-                        "glm-workers.json": {},
-                        "ocr-reviewers.json": {},
+                        "workers.json": {},
+                        "reviewers.json": {},
                     },
                     "providers": [{"name": "zai", "api_key": "${CCR_ZAI_API_KEY}"}],
                 }

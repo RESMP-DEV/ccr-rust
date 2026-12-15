@@ -172,7 +172,7 @@ class RecoveryTests(unittest.TestCase):
             (self.config_root / name).write_text("# launcher\n")
         result = recovery.snapshot(label="test", root=self.snapshots)
         self.assertIn("config-root/serve.py", result["captured"])
-        self.assertIn("config-root/serve-glm-workers.py", result["captured"])
+        self.assertIn("config-root/serve-workers.py", result["captured"])
         self.assertIn("config-root/shape_probe_auth.py", result["captured"])
 
     def test_snapshot_captures_both_tool_registration_copies(self) -> None:
@@ -567,7 +567,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertTrue(all(item["ok"] for item in result["restarted"]))
         self.assertIn(
-            "com.kearm.ccr-ocr", [item["label"] for item in result["restarted"]]
+            "com.kearm.ccr-reviewers", [item["label"] for item in result["restarted"]]
         )
 
     def test_restore_does_not_restart_when_a_listener_is_busy(self) -> None:
@@ -697,13 +697,13 @@ class RecoveryTests(unittest.TestCase):
             mock.patch.object(
                 recovery,
                 "runtime_listener_check",
-                return_value={"ok": True, "name": "ocr", "tiers": []},
+                return_value={"ok": True, "name": "reviewers", "tiers": []},
             ),
         ):
-            result = recovery.activate_listener("ocr")
+            result = recovery.activate_listener("reviewers")
         self.assertTrue(result["ok"])
         self.assertEqual(result["port"], 3458)
-        restart.assert_called_once_with("com.kearm.ccr-ocr", 3458, 60, 900)
+        restart.assert_called_once_with("com.kearm.ccr-reviewers", 3458, 60, 900)
         self.assertTrue(result["snapshot"]["verified"]["ok"])
 
     def test_activate_snapshots_before_restart_and_blocks_on_bad_snapshot(self) -> None:
