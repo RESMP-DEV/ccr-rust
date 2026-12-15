@@ -95,6 +95,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retired queue as absent rather than as a scan failure. The ocr listener on
   `:3458` and the ocr-webhook listener on `:8787` are unchanged, and
   `openrabbit` is allowlisted for `restart-wedged-listener`.
+- Addressed two review findings from the 2026-12-15 audit:
+  - The `ccr_rejected_streams_total` metric help text now reads
+    "Reserved: no concurrent stream cap is enforced; 0 unless restored from a
+    legacy snapshot", because metric persistence restores the counter from
+    stored snapshots.
+  - `Router.webSearch` tag stripping no longer trims the whitespace that
+    separates adjacent Anthropic text content blocks, so `[search] latest `
+    followed by `news` stays `latest news` instead of `latestnews`. String
+    content is still trimmed as before.
+
 
 - Fixed three Kilo review findings on the local delegation docs:
   `docs/worker-inspection.md` now requires a non-zero `--print-timeout` for

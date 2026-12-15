@@ -179,7 +179,7 @@ lazy_static! {
 
     static ref REJECTED_STREAMS: Counter = register_counter!(
         "ccr_rejected_streams_total",
-        "Reserved: no concurrent stream cap is enforced; always 0"
+        "Reserved: no concurrent stream cap is enforced; 0 unless restored from a legacy snapshot"
     )
     .unwrap();
 
@@ -1149,7 +1149,8 @@ mod tests {
         );
     }
 
-    /// `ccr_rejected_streams_total` stays exported as reserved/0 (no cap enforced).
+    /// `ccr_rejected_streams_total` stays exported as reserved (no cap enforced);
+    /// it only becomes non-zero if a legacy snapshot restores it.
     #[test]
     fn rejected_streams_metric_is_reserved_and_zero() {
         let _registered = REJECTED_STREAMS.get();
@@ -1163,7 +1164,10 @@ mod tests {
             .get_metric()
             .iter()
             .all(|m| m.get_counter().as_ref().map(|c| c.value()) == Some(0.0));
-        assert!(all_zero, "reserved metric must stay at 0");
+        assert!(
+            all_zero,
+            "reserved metric must stay at 0 until restored from a snapshot"
+        );
     }
 
     /// Reasoning tokens are a labeled subset of the output tokens, so a

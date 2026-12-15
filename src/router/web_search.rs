@@ -50,6 +50,37 @@ fn strip_tags_from_text(text: &str) -> String {
         .to_string()
 }
 
+/// Remove `[search]`/`[web]` tags from an Anthropic text content block
+/// without discarding the whitespace that separates adjacent blocks.
+///
+/// Only the whitespace that directly follows a removed tag is dropped, so a
+/// block such as `[search] latest ` keeps its trailing space and does not
+/// glue itself onto the next block (`latest` + `news` -> `latest news`).
+fn strip_tags_from_block_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let search = rest.find("[search]");
+        let web = rest.find("[web]");
+        let index = match (search, web) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let tail = &rest[index..];
+        let tag_len = if tail.starts_with("[search]") {
+            "[search]".len()
+        } else {
+            "[web]".len()
+        };
+        out.push_str(&rest[..index]);
+        rest = tail[tag_len..].trim_start_matches([' ', '\t', '\n', '\r']);
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Check if request contains [search] or [web] tags in string content or
 /// Anthropic text content blocks.
 pub(super) fn needs_web_search(request: &AnthropicRequest) -> bool {
@@ -83,7 +114,7 @@ pub(super) fn strip_search_tags(request: &mut AnthropicRequest) {
             for block in blocks {
                 if block.get("type").and_then(|value| value.as_str()) == Some("text") {
                     if let Some(text) = block.get("text").and_then(|value| value.as_str()) {
-                        let cleaned = strip_tags_from_text(text);
+                        let cleaned = strip_tags_from_block_text(text);
                         if let Some(block_text) = block
                             .as_object_mut()
                             .and_then(|object| object.get_mut("text"))
@@ -163,9 +194,35 @@ mod web_search_tests {
         assert_eq!(
             request.messages[0].content,
             serde_json::json!([
-                {"type": "text", "text": "latest"},
+                {"type": "text", "text": "latest "},
                 {"type": "text", "text": "news"}
             ])
+        );
+    }
+
+    #[test]
+    fn adjacent_text_blocks_keep_separating_whitespace() {
+        let mut request = request_with_content(serde_json::json!([
+            {"type": "text", "text": "[search] latest "},
+            {"type": "text", "text": "news"}
+        ]));
+        strip_search_tags(&mut request);
+
+        let blocks = request.messages[0].content.as_array().unwrap();
+        let first = blocks[0]["text"].as_str().unwrap();
+        let second = blocks[1]["text"].as_str().unwrap();
+        assert_eq!(first, "latest ");
+        assert_eq!(second, "news");
+        assert_eq!(format!("{first}{second}"), "latest news");
+    }
+
+    #[test]
+    fn string_content_still_trims_after_stripping_tags() {
+        let mut request = request_with_content(serde_json::json!("  [search] latest news  "));
+        strip_search_tags(&mut request);
+        assert_eq!(
+            request.messages[0].content,
+            serde_json::json!("latest news")
         );
     }
 
