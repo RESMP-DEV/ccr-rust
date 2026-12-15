@@ -31,6 +31,19 @@ pub(super) struct ReasoningContext<'a> {
     pub(super) compaction: CompactionKind,
 }
 
+/// Tightest applicable cap for this attempt, with the policy field that set it.
+///
+/// `compaction_max_effort` is applied only on compaction requests and only
+/// when it is `Some`. `None` (JSON `"inherit"` or `null`) means no compaction
+/// cap: a compaction request keeps the session's requested effort (still
+/// bounded by `max_effort` and the other workload caps). This is an explicit
+/// tier-gate decision, not derived from `Provider::effort_in_cache_key`: that
+/// flag only describes cache pricing for `x-ccr-cache-economics`, and the
+/// default `Some(Low)` is right for most providers. Effort-keyed tiers such as
+/// `zai,glm-5.4` opt out with `"compactionMaxEffort": "inherit"` in the tier
+/// gate (see `scripts/ccr_fallback_policy.py`), because clamping a compaction
+/// request from `medium` to `low` changes the KV-cache key and busts the
+/// session's cached prefix.
 fn tightest_cap(ctx: &ReasoningContext<'_>) -> Option<(ReasoningEffort, &'static str)> {
     let policy = ctx.policy;
     let candidates = [

@@ -585,3 +585,148 @@ fn reasoning_policy_serde_overrides_and_validation_rules() {
         );
     }
 }
+
+#[test]
+fn compaction_max_effort_inherit_disables_cap_in_base_and_overrides() {
+    // Omitted field keeps the Some(Low) default.
+    let omitted = load_config_from_router(router_with_gate(serde_json::json!({
+        "reasoningPolicy": {"maxEffort": "medium"}
+    })))
+    .unwrap();
+    let gate = &omitted.router().tier_gates["minimax,MiniMax-M4"];
+    let base = gate.effective_at_utc_hour(10);
+    assert_eq!(
+        base.reasoning_policy.unwrap().compaction_max_effort,
+        Some(ReasoningEffort::Low)
+    );
+
+    for inherit in [serde_json::json!("inherit"), serde_json::json!(null)] {
+        let cfg = load_config_from_router(router_with_gate(serde_json::json!({
+            "reasoningPolicy": {
+                "maxEffort": "medium",
+                "compactionMaxEffort": inherit.clone()
+            },
+            // An override can raise the cap explicitly (15:00-01:00 UTC) ...
+            "windowOverrides": [
+                {
+                    "startHourUtc": 15,
+                    "endHourUtc": 1,
+                    "reasoningPolicy": {"compactionMaxEffort": "high"}
+                },
+                // ... or clear a base cap with "inherit" / null (02:00-04:00).
+                {
+                    "startHourUtc": 2,
+                    "endHourUtc": 4,
+                    "reasoningPolicy": {"compactionMaxEffort": inherit.clone()}
+                },
+                // An omitted field in an override preserves the base value.
+                {
+                    "startHourUtc": 5,
+                    "endHourUtc": 7,
+                    "reasoningPolicy": {"maxEffort": "high"}
+                }
+            ]
+        })))
+        .unwrap_or_else(|e| panic!("inherit spelling {inherit} must load: {e}"));
+        let gate = &cfg.router().tier_gates["minimax,MiniMax-M4"];
+
+        let base = gate.effective_at_utc_hour(10).reasoning_policy.unwrap();
+        assert_eq!(base.compaction_max_effort, None, "base {inherit}");
+        assert_eq!(base.max_effort, Some(ReasoningEffort::Medium));
+
+        let raised = gate.effective_at_utc_hour(16).reasoning_policy.unwrap();
+        assert_eq!(raised.compaction_max_effort, Some(ReasoningEffort::High));
+
+        let cleared = gate.effective_at_utc_hour(3).reasoning_policy.unwrap();
+        assert_eq!(cleared.compaction_max_effort, None, "override {inherit}");
+
+        let preserved = gate.effective_at_utc_hour(6).reasoning_policy.unwrap();
+        // The base here is `inherit`, so an omitted override field preserves
+        // the disabled cap rather than the neighbouring override's `high`.
+        assert_eq!(
+            preserved.compaction_max_effort, None,
+            "omitted override field preserves the base cap"
+        );
+        assert_eq!(preserved.max_effort, Some(ReasoningEffort::High));
+    }
+
+    // Base Some(Low) cleared by an override, and `apply_over` directly.
+    let cfg = load_config_from_router(router_with_gate(serde_json::json!({
+        "reasoningPolicy": {"compactionMaxEffort": "low"},
+        "windowOverrides": [
+            {
+                "startHourUtc": 15,
+                "endHourUtc": 1,
+                "reasoningPolicy": {"compactionMaxEffort": "inherit"}
+            }
+        ]
+    })))
+    .unwrap();
+    let gate = &cfg.router().tier_gates["minimax,MiniMax-M4"];
+    assert_eq!(
+        gate.effective_at_utc_hour(10)
+            .reasoning_policy
+            .unwrap()
+            .compaction_max_effort,
+        Some(ReasoningEffort::Low)
+    );
+    assert_eq!(
+        gate.effective_at_utc_hour(20)
+            .reasoning_policy
+            .unwrap()
+            .compaction_max_effort,
+        None
+    );
+    let base = ReasoningPolicyConfig::default();
+    let unchanged = ReasoningPolicyOverride::default().apply_over(Some(&base));
+    assert_eq!(unchanged.compaction_max_effort, Some(ReasoningEffort::Low));
+    let cleared = ReasoningPolicyOverride {
+        compaction_max_effort: Some(None),
+        ..Default::default()
+    }
+    .apply_over(Some(&base));
+    assert_eq!(cleared.compaction_max_effort, None);
+    assert_eq!(
+        cleared,
+        ReasoningPolicyConfig {
+            compaction_max_effort: None,
+            ..ReasoningPolicyConfig::default()
+        }
+    );
+
+    // A disabled cap round-trips as "inherit" rather than re-enabling Low.
+    let policy = ReasoningPolicyConfig {
+        compaction_max_effort: None,
+        ..ReasoningPolicyConfig::default()
+    };
+    let wire = serde_json::to_value(&policy).unwrap();
+    assert_eq!(wire["compactionMaxEffort"], "inherit");
+    let back: ReasoningPolicyConfig = serde_json::from_value(wire).unwrap();
+    assert_eq!(back.compaction_max_effort, None);
+    assert_eq!(
+        serde_json::to_value(ReasoningPolicyConfig::default()).unwrap()["compactionMaxEffort"],
+        "low"
+    );
+
+    // Override round-trip: omitted stays None, Some(None) serializes as "inherit".
+    let omitted_ov = ReasoningPolicyOverride::default();
+    let omitted_wire = serde_json::to_value(&omitted_ov).unwrap();
+    assert!(omitted_wire.get("compactionMaxEffort").is_none());
+    let omitted_back: ReasoningPolicyOverride = serde_json::from_value(omitted_wire).unwrap();
+    assert_eq!(omitted_back.compaction_max_effort, None);
+
+    let inherit_ov = ReasoningPolicyOverride {
+        compaction_max_effort: Some(None),
+        ..Default::default()
+    };
+    let inherit_wire = serde_json::to_value(&inherit_ov).unwrap();
+    assert_eq!(inherit_wire["compactionMaxEffort"], "inherit");
+    let inherit_back: ReasoningPolicyOverride = serde_json::from_value(inherit_wire).unwrap();
+    assert_eq!(inherit_back.compaction_max_effort, Some(None));
+
+    // Unknown spellings are rejected rather than silently disabling the cap.
+    assert!(load_config_from_router(router_with_gate(serde_json::json!({
+        "reasoningPolicy": {"compactionMaxEffort": "inhert"}
+    })))
+    .is_err());
+}
