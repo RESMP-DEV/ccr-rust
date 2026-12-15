@@ -3,7 +3,8 @@
 
 Worker launch attribution counts every supported launcher that appears at a
 command position in a recorded shell call: ``codex-ccr-worker``,
-``ccr-worker``, ``ccr-worker-lease``, ``pi-worker``, ``summon``, and ``agy``.
+``agy-ccr-worker``, ``ccr-worker``, ``ccr-worker-lease``, ``pi-worker``,
+``summon``, and ``agy``.
 A launcher name inside a quoted string, or in any other non-command position,
 is not counted as a launch.
 """
@@ -33,6 +34,7 @@ SHELL_TOOL_NAMES = frozenset({"shell", "exec_command", "container.exec", "local_
 WORKER_COMMAND = "codex-ccr-worker"
 LAUNCHER_COMMANDS = (
     "codex-ccr-worker",
+    "agy-ccr-worker",
     "ccr-worker-lease",
     "ccr-worker",
     "pi-worker",

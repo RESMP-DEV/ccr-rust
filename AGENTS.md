@@ -20,16 +20,10 @@ defaults as well as its main model. Kimi's Anthropic endpoint requires an
 output limit: keep the documented `maxtoken` transformer for Codex requests
 that omit one. Check actual client tool round trips after changing a plan.
 
-On the configured workstation, check `command -v ccr-local claude-ccr codex-ccr`
-before using these local helpers. They are not installed by Cargo. Where
-`claude-ccr` is still installed, use it, or `codex-ccr`, for routed sessions.
-Other machines should follow the client setup guides linked from the
-documentation index.
-
-On the maintainer's Mac, `claude-ccr` is retired (October 19, 2026): run native
-`claude` there instead, so Claude Code uses the native Anthropic subscription
-login rather than a CCR route. The retired helper exits 2 with a routing map.
-Keep CCR opt-in for Claude Code on every other machine, and never re-point a
+`claude-ccr` is retired (October 19, 2026) and exits 2 with a routing map. Use
+`codex-ccr` for routed Codex sessions and native `claude` on the maintainer's
+Mac. Keep CCR opt-in for Claude Code on other machines, follow the client
+setup guides linked from the documentation index, and never re-point a
 client's global settings at a local listener.
 
 For personal/corporate API plans, use disjoint router configs, credentials,
@@ -82,7 +76,10 @@ Important files and areas:
 Keep these invariants intact:
 
 - Standard OpenAI- or Anthropic-compatible upstreams should be added through config first; only add code when a provider truly needs normalization or a new protocol.
-- If you add a transformer, register it in both registry construction paths.
+- If you add a transformer, register it in `TransformerRegistry::new` in
+  `src/transformer/mod.rs` (the sole built-in registry construction path);
+  option-only built-ins such as `maxtoken` are handled through
+  `OPTION_ONLY_BUILTINS` and `create_with_options`.
 - Keep frontend detection and serialization aligned when adding client-specific behavior.
 - Use environment-backed config placeholders instead of embedding secrets.
 - Preserve the existing rate-limit and retry model unless the change is explicitly about routing semantics.
@@ -121,15 +118,16 @@ file read for orientation, or broad shell discovery is a delegated piece that
 was not delegated. Source audit, patch authoring, test running, log and
 evidence collection, and drafting findings are worker work even when the
 parent could do them faster. Route judgment-heavy pieces to the judgment tier
-below; send the remaining bounded pieces to `codex-ccr-worker`. Parent-only
+below; send the remaining bounded pieces to `codex-ccr-worker` or Antigravity
+`agy-ccr-worker`. Parent-only
 work is a closed list: live conversation, credentials or other irreversible
 action, live-service coordination, parent-harness-only capability, final
 accept/reject/commit/merge, and cross-piece conflict resolution. Size, file
 count, elapsed time, and effort already spent are not the criterion.
 
 `create_thread` and native Codex child tasks are never a delegation
-mechanism; `Workers:` means a `codex-ccr-worker` run or the named judgment
-tier.
+mechanism; `Workers:` means a `codex-ccr-worker` or Antigravity
+`agy-ccr-worker` run, or the named judgment tier.
 
 State the split before launching: which pieces are workers, which remain with
 the parent, and under which condition. Launch the workers before doing parent
@@ -178,8 +176,9 @@ consolidated result in the project receipt.
 
 Delegation runs every worker on the governed MiniMax-first CCR chain; there is
 no separate launcher-level primary. A read-only brief runs the Codex engine
-under the `:read-only` permission profile: no filesystem writes, and no network
-unless the parent and the invocation both authorize `--allow-network`. A brief
+under the `:read-only` permission profile: no filesystem writes, and worker
+network access is on by default, so an offline read-only brief passes
+`--no-network` explicitly. A brief
 launched with `--write-workspace` and one or more `--owned-path` declarations
 names the exact files a scoped write may touch; the declaration is validated
 against `--cwd`, recorded in the receipt, and reported back as
@@ -214,7 +213,7 @@ model per call without a conflicting `--effort` flag (`gemini-4-neon-high` or
 treat the structured report as evidence; the parent keeps the decision and
 final integration.
 
-The code-review bot's Gemini 3.8 Flash (`gemini-3-8-flash`) profile is being
+The code-review bot's Gemini 3.8 Flash (`gemini-3-8-flash`) profile is
 retired; neither Gemini 4 nor Opus 5.5 is a substitute for that bulk review
 volume.
 
@@ -265,8 +264,11 @@ service activation, and mechanism changes. When synthesizing, cite the worker
 run ID and state the parent verification beside it; never restate a worker
 verdict as the parent's finding.
 
-### Worker inspection commands Use `ccr-rust workers list --limit 5` and
-`ccr-rust workers show RUN --json` to inspect native `codex-ccr-worker`
+### Worker inspection commands
+
+Use `ccr-rust workers list --limit 5` and
+`ccr-rust workers show RUN --json` to inspect native `codex-ccr-worker` or
+Antigravity `agy-ccr-worker`
 artifacts without loading full JSONL transcripts, then summarize adoption with
 `ccr-worker-usage --days 7` (source: `scripts/ccr_worker_usage.py`). It reports
 per-run outcomes, timeout profiles, requested routes, and read-only or network
@@ -295,7 +297,8 @@ Never install by copying over the live binary (`cp target/release/ccr-rust ~/.ca
 Watch out for these recurring mistakes:
 
 - forgetting the post-build `cargo install --path . --force`,
-- registering a transformer in only one registry path,
+- adding a transformer without registering it in `TransformerRegistry::new`
+  or the `OPTION_ONLY_BUILTINS` / `create_with_options` path,
 - relying on the wrong transformer order,
 - and changing streaming behavior without checking both streaming and non-streaming call paths.
 

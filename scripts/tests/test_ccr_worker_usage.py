@@ -91,6 +91,7 @@ class LauncherAttributionTests(unittest.TestCase):
                     ),
                     shell_call(stamp, 'rg "codex-ccr-worker" scripts/', "call-10"),
                     shell_call(stamp, "echo ccr-worker-lease", "call-11"),
+                    shell_call(stamp, "agy-ccr-worker --cwd /repo 'i'", "call-12"),
                 ],
             )
 
@@ -99,13 +100,14 @@ class LauncherAttributionTests(unittest.TestCase):
         self.assertEqual(result.sessions, 1)
         self.assertEqual(result.root_parent_sessions, 1)
         self.assertEqual(result.sessions_with_no_worker_launch, 0)
-        self.assertEqual(result.worker_launches, 8)
-        self.assertEqual(result.items[0].worker_launches, 8)
+        self.assertEqual(result.worker_launches, 9)
+        self.assertEqual(result.items[0].worker_launches, 9)
         self.assertEqual(result.codex_ccr_worker_launches, 1)
         self.assertEqual(
             result.launcher_launches,
             {
                 "agy": 2,
+                "agy-ccr-worker": 1,
                 "ccr-worker": 2,
                 "ccr-worker-lease": 1,
                 "codex-ccr-worker": 1,

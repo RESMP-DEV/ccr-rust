@@ -22,7 +22,7 @@ src/
 ├── config/          # Config parsing, pricing, provider protocol definitions
 ├── router/          # HTTP handlers, dispatch, request/response translation, streaming
 ├── frontend/        # Client-format normalization (Claude Code, Codex, detection)
-├── transform/       # Provider-specific transformers + factory registry
+├── transform/       # Provider-specific transformer implementations
 ├── transformer/     # Transformer trait, chain, and built-in impls
 ├── routing.rs       # EWMA latency tracking
 ├── gp_router.rs     # Request-aware GP reranking (feature = "gp")

@@ -24,6 +24,24 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                 return block
         self.fail(f"{relative_path} has no paragraph starting with {prefix!r}")
 
+    def paragraph_containing(self, relative_path: str, needle: str) -> str:
+        for block in self.paragraphs(relative_path):
+            if needle in block:
+                return block
+        self.fail(f"{relative_path} has no paragraph containing {needle!r}")
+
+    def workers_definition_sentences(self, relative_path: str) -> list[str]:
+        marker = "`create_thread` and native Codex child tasks"
+        end_marker = "the named judgment tier."
+        found: list[str] = []
+        for block in self.paragraphs(relative_path):
+            if marker not in block:
+                continue
+            start = block.index(marker)
+            end = block.index(end_marker, start) + len(end_marker)
+            found.append(block[start:end])
+        return found
+
     def test_canonical_client_guide_is_a_symlink_to_agents(self) -> None:
         client_guide = ROOT / "CLAUDE.md"
         agents = ROOT / "AGENTS.md"
@@ -71,14 +89,28 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                 self.assertIn(prefix, guide)
                 self.assertIn("never a delegation mechanism", guide)
                 self.assertIn(
-                    "`Workers:` means a `codex-ccr-worker` run or the named"
-                    " judgment tier",
+                    "`Workers:` means a `codex-ccr-worker` or Antigravity"
+                    " `agy-ccr-worker` run, or the named judgment tier",
                     guide,
                 )
         self.assertEqual(
             self.paragraph_starting_with("AGENTS.md", prefix),
             self.paragraph_starting_with("docs/worker-inspection.md", prefix),
         )
+
+    def test_workers_definition_matches_in_every_delegation_guide(self) -> None:
+        expected = self.workers_definition_sentences("AGENTS.md")
+        self.assertEqual(len(expected), 1)
+        self.assertIn("`agy-ccr-worker` run", expected[0])
+        for relative_path in (
+            "docs/worker-inspection.md",
+            "docs/shared-fallback-policy.md",
+        ):
+            with self.subTest(relative_path=relative_path):
+                found = self.workers_definition_sentences(relative_path)
+                self.assertTrue(found)
+                for sentence in found:
+                    self.assertEqual(sentence, expected[0])
 
     def test_repository_guide_defines_a_deterministic_brief_contract(self) -> None:
         guide = self.read("AGENTS.md")
@@ -123,6 +155,9 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                 self.assertIn("the parent keeps the decision", guide)
                 self.assertIn("Gemini 3.8 Flash", guide)
                 self.assertIn("code-review bot", guide)
+                retired = self.paragraph_containing(relative_path, "code-review bot")
+                self.assertIn("profile is retired", retired)
+                self.assertNotIn("is being retired", retired)
         self.assertEqual(
             self.paragraph_starting_with("AGENTS.md", prefix),
             self.paragraph_starting_with("docs/worker-inspection.md", prefix),
@@ -136,7 +171,8 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                 self.assertIn(prefix, guide)
                 self.assertIn("no separate launcher-level primary", guide)
                 self.assertIn("`:read-only` permission profile", guide)
-                self.assertIn("`--allow-network`", guide)
+                self.assertIn("`--no-network`", guide)
+                self.assertNotIn("`--allow-network`", guide)
                 self.assertIn("`--owned-path`", guide)
                 self.assertIn("`owned_changed_paths`", guide)
                 self.assertIn("receipt contract and not a sandbox", guide)
@@ -350,6 +386,20 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                     self.paragraph_starting_with("AGENTS.md", prefix),
                     self.paragraph_starting_with("docs/worker-inspection.md", prefix),
                 )
+
+    def test_offline_briefs_pass_no_network_explicitly(self) -> None:
+        for relative_path in ("AGENTS.md", "docs/worker-inspection.md"):
+            with self.subTest(relative_path=relative_path):
+                guide = self.read(relative_path)
+                self.assertIn("network access is on by default", guide)
+                self.assertIn("passes `--no-network` explicitly", guide)
+        guide = self.read("docs/worker-inspection.md")
+        self.assertIn("--read-only --no-network", guide)
+        self.assertIn("--write-workspace --no-network", guide)
+        policy = self.read("docs/shared-fallback-policy.md")
+        self.assertIn("offline read-only worker launched with `--no-network`", policy)
+        self.assertIn("`--write-workspace` brief with `--no-network`", policy)
+        self.assertIn("write worker with `--no-network`", policy)
 
     def test_worker_guide_launcher_example_is_a_complete_brief(self) -> None:
         guide = self.read("docs/worker-inspection.md")
