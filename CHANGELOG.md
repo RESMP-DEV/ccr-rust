@@ -21,6 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `:3458` and the ocr-webhook listener on `:8787` are unchanged, and
   `openrabbit` is allowlisted for `restart-wedged-listener`.
 
+- Fixed three Kilo review findings on the local delegation docs:
+  `docs/worker-inspection.md` now requires a non-zero `--print-timeout` for
+  judgment-tier `agy` calls (never `0`/`0s`, which waits indefinitely) and the
+  judgment-tier test asserts it, the `--parent-sessions` description again names
+  `agy-ccr-worker` and the full `LAUNCHER_COMMANDS` launcher set that
+  `scripts/ccr_worker_usage.py` counts, and the delegation-policy pointer test
+  is scoped to the `## Delegation policy` section and checks the linked
+  `[AGENTS.md](../AGENTS.md)` form instead of a bare substring match.
+
 - Kept the in-repo delegation contract after deduplicating the generic policy
   text: `AGENTS.md` now summarizes the bounded brief contract, the untrusted
   worker-report authority boundary, and parent-only diff and acceptance

@@ -116,7 +116,9 @@ selected session is classified from its first `event_msg` payload of type
 equals `user`, and a native child when that trigger is absent or null, so
 `create_thread`-launched child rollouts are not mistaken for roots. It
 reports per-session cwd, turn count, tool calls, shell calls,
-`codex-ccr-worker` launches, `create_thread` launches, legacy ledger-bearing
+`codex-ccr-worker` launches plus a per-launcher breakdown that also
+covers `agy-ccr-worker` and the other launchers in `LAUNCHER_COMMANDS`,
+`create_thread` launches, legacy ledger-bearing
 assistant messages, and a `native_child` boolean, plus aggregates for
 `root_parent_sessions`, `native_child_sessions`, `native_child_tool_calls`
 (tool calls in native-child sessions), sessions with native child delegation,
@@ -127,7 +129,9 @@ local metadata-only: it does not contact the listener or a provider, and it
 never stores or prints user prompt text. A turn is a `turn_context` record, a
 shell call is a `shell`, `exec_command`, `container.exec`, or `local_shell`
 tool call (including a `local_shell_call` item), a worker launch is a shell
-command containing `codex-ccr-worker`, a native child launch is a
+command invoking a launcher from `LAUNCHER_COMMANDS` (`codex-ccr-worker`,
+`agy-ccr-worker`, `ccr-worker-lease`, `ccr-worker`, `pi-worker`, `summon`,
+`agy`), a native child launch is a
 `create_thread` tool call, and an assistant message is legacy ledger-bearing
 only when it contains `Workers:`, `Parent-only:`, and `Terminal budget:`;
 current turns keep the split in briefs and receipts instead. Mirrored
@@ -148,8 +152,8 @@ Pin the model per call to `gemini-4-neon-high` or `claude-opus-5-5-high`;
 Argon is not a routing target. The two models draw from separate quota
 buckets, so choose by task fit and live `agy usage` headroom. Never pass a
 conflicting `--effort` flag, always pass `--disable-slash-commands`, always
-set an explicit `--print-timeout` with a unit, and never pass
-`--dangerously-skip-permissions`:
+set an explicit non-zero `--print-timeout` with a unit (never `0` or `0s`,
+which waits indefinitely), and never pass `--dangerously-skip-permissions`:
 
 ```bash
 agy --model gemini-4-neon-high --disable-slash-commands --print-timeout 600s "<bounded question>"

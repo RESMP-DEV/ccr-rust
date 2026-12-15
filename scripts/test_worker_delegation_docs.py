@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ccr_worker_usage as worker_usage
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -198,9 +202,9 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
         )
 
     def test_worker_inspection_guide_points_to_the_delegation_policy(self) -> None:
-        guide = self.read("docs/worker-inspection.md")
-        self.assertIn("~/.agent-core.d/delegation-and-workflow.md", guide)
-        self.assertIn("AGENTS.md", guide)
+        policy = self.section("docs/worker-inspection.md", "## Delegation policy")
+        self.assertIn("~/.agent-core.d/delegation-and-workflow.md", policy)
+        self.assertIn("[AGENTS.md](../AGENTS.md)", policy)
 
     def test_both_guides_ban_native_codex_child_tasks(self) -> None:
         prefix = "`create_thread` and native Codex child tasks"
@@ -252,6 +256,9 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
             "--disable-slash-commands",
             "--print-timeout",
             "with a unit",
+            "non-zero `--print-timeout`",
+            "never `0` or `0s`",
+            "waits indefinitely",
             "--dangerously-skip-permissions",
             "disposable worktree",
             "hydrogen-foreman",
@@ -260,6 +267,15 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                 self.assertIn(needle, section)
         self.assertIn("never pass `--dangerously-skip-permissions`", section)
         self.assertIn("the parent keeps the decision", section)
+
+    def test_parent_sessions_description_covers_every_launcher_command(self) -> None:
+        launchers = sorted(worker_usage.LAUNCHER_COMMANDS)
+        self.assertIn("agy-ccr-worker", launchers)
+        guide = self.section("docs/worker-inspection.md", "## Worker invocation and usage")
+        self.assertIn("LAUNCHER_COMMANDS", guide)
+        for launcher in launchers:
+            with self.subTest(launcher=launcher):
+                self.assertIn(f"`{launcher}`", guide)
 
     def test_judgment_tier_anchor_is_reachable_from_the_inbound_documents(
         self,
