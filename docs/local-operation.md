@@ -46,7 +46,7 @@ default auth listener).
 Per live `ccr-fallback-policy check --json` (2026-12-15), the active chain for
 `config.json` and `config-auth.json` is `zai,glm-5.4` → `zai,glm-5.3-flash` →
 `minimax,MiniMax-M4` (tier-gated: `tierGates` with `promoteToFront` move it to
-the front for headroom-gated main requests while the MiniMax reserve floors
+the front for headroom-gated main requests while the MiniMax promote thresholds
 hold) → `minimax,MiniMax-M3.1-Flash` → `gemini-api,gemini-4-hydrogen` (last
 cloud fallback, paid per query). The keyed B550 Strata Coder left the automatic
 chain on 2026-12-04 to uplift the sub-agent floor; it and the `local27` model

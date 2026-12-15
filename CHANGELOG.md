@@ -110,6 +110,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run. `scripts/ccr_worker_usage.py` recognizes `agy-ccr-worker` as a launcher
   for `--parent-sessions` attribution. The worker consumer's
   `sensenova-vision,sensenova-6.8-flash-lite` direct-only seat is documented.
+  `docs/local-operation.md` now says the MiniMax promote thresholds hold, and
+  the `scripts/ccr_worker_usage.py` module docstring enumerates
+  `agy-ccr-worker` alongside the other launchers it recognizes.
 
 - Added observability and a compaction default to dynamic reasoning
   modulation. Every per-attempt policy evaluation now increments
