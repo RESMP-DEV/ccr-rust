@@ -92,7 +92,28 @@ pub(super) async fn send_sse_payload(
     payload: Bytes,
     pump: &mut SsePump,
 ) -> bool {
-    if tx.capacity() == 0 {
+    send_sse_payload_with_backpressure(tx, payload, pump, true).await
+}
+
+/// Send one SSE payload without recording stream backpressure.
+///
+/// Used for passthrough frames, which historically went out through a bare
+/// `tx.send(...)` and never counted toward the backpressure metric.
+pub(super) async fn send_sse_payload_passthrough(
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    payload: Bytes,
+    pump: &mut SsePump,
+) -> bool {
+    send_sse_payload_with_backpressure(tx, payload, pump, false).await
+}
+
+async fn send_sse_payload_with_backpressure(
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    payload: Bytes,
+    pump: &mut SsePump,
+    record_backpressure: bool,
+) -> bool {
+    if record_backpressure && tx.capacity() == 0 {
         record_stream_backpressure();
     }
     if tx.send(Ok(payload)).await.is_err() {
@@ -108,9 +129,20 @@ pub(super) async fn send_sse_payload(
 /// The pump owns the select loop every streaming handler runs: the idle
 /// timeout, the upstream read, the client disconnect, and the decoder drain
 /// that recovers a newline-terminated tail. The caller supplies the
-/// per-protocol frame handling in `handle_frame`; `continue` and `break`
-/// inside that block apply to the frame loop, exactly as they did in the
-/// per-protocol macros this replaces.
+/// per-protocol frame handling in `handle_frame`.
+///
+/// `continue` and `break` inside the `handle_frame` block apply to the
+/// innermost enclosing loop, which is not always the frame loop: a `continue`
+/// or `break` written inside a nested `for` loop within the block exits that
+/// inner loop, not the outer pump loop. Callers that need to leave the whole
+/// pump must do so through the helper calls (for example, a failed
+/// `send_sse_payload` returning `false`).
+///
+/// The caller must have `futures::StreamExt` in scope, because the macro
+/// calls `$stream.next()`.
+///
+/// The `handle_frame` block must reference the caller-supplied `frame` and
+/// `forwarded` identifiers; the macro binds them around each decoded frame.
 macro_rules! pump_sse_stream {
     (
         pump: $pump:ident,

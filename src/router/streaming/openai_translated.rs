@@ -4,7 +4,10 @@ use super::super::translate_response::{
     translate_stream_chunk_to_anthropic, StreamTranslationState,
 };
 use super::super::types::*;
-use super::{pump_sse_stream, send_sse_payload, send_stream_timeout_error, BoxByteStream, SsePump};
+use super::{
+    pump_sse_stream, send_sse_payload, send_sse_payload_passthrough, send_stream_timeout_error,
+    BoxByteStream, SsePump,
+};
 use crate::metrics::{
     record_cost, record_throughput, record_ttft, record_usage, verify_token_usage,
     ActiveStreamGuard,
@@ -229,7 +232,7 @@ pub async fn stream_response_translated(
                 } else {
                     // Pass through frames that don't parse as OpenAI chunks.
                     let sse_data = frame.to_sse_string();
-                    if !send_sse_payload(&tx, Bytes::from(sse_data), &mut pump).await {
+                    if !send_sse_payload_passthrough(&tx, Bytes::from(sse_data), &mut pump).await {
                         break;
                     }
                     forwarded = true;
