@@ -227,7 +227,7 @@ ccr-rust start --host 0.0.0.0 --port 8080
 # Use an alternate config file (global flag, works with any command)
 ccr-rust --config /etc/ccr/config.json start
 
-# Unlimited concurrent streams
+# GP stream-capacity scale (no enforced stream cap)
 ccr-rust start --max-streams 0
 
 # Check a router running somewhere else

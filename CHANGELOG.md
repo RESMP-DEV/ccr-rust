@@ -273,6 +273,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is part of the stream key, and a response without a usable `id` uses an
   explicit unkeyed slot instead of colliding with a keyed stream.
 
+- Fixed configuration loading, CLI reporting, and `Router.webSearch` routing
+  found during the 2026-12-15 code audit:
+  - Fixed `config.example.json` by moving `_comment` annotations out of the
+    `Router.quotaSources` and `Router.tierGates` maps onto `Router`-level keys,
+    and extended `example_config_tests` to validate the root
+    `config.example.json` alongside `examples/*.json`.
+  - Fixed `Router.webSearch`: `WebSearchConfig` now uses `camelCase`
+    deserialization (with a `search_provider` alias), `[search]`/`[web]` tag
+    detection and stripping support Anthropic text content-block arrays, and
+    tags are stripped only when an enabled search provider routes the request.
+  - Added Clap `#[command(version)]` so `ccr-rust --version` and `-V` succeed,
+    and updated `ccr-rust version` feature output to reflect the compiled
+    `Cargo.toml` feature flags (`dashboard`, `gp`, `memory-graph`, `sindexer`,
+    `telemetry`).
+  - Updated `--max-streams` / `CCR_MAX_STREAMS` CLI help, startup log,
+    `README.md`, and `docs/cli.md` to state accurately that `max_streams` is a
+    GP router feature normalization scale rather than an enforced concurrent
+    stream cap; documented `ccr_rejected_streams_total` as reserved/always-0
+    for persistence compatibility and removed dead `record_rejected`,
+    `record_request`, `record_request_duration`, and `mod frontend`.
+
 - Added observability and a compaction default to dynamic reasoning
   modulation. Every per-attempt policy evaluation now increments
   `ccr_reasoning_policy_evaluations_total` with bounded `tier`, `protocol`,

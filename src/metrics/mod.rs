@@ -179,7 +179,7 @@ lazy_static! {
 
     static ref REJECTED_STREAMS: Counter = register_counter!(
         "ccr_rejected_streams_total",
-        "Number of streams rejected due to concurrency limit"
+        "Reserved: no concurrent stream cap is enforced; always 0"
     )
     .unwrap();
 
@@ -444,12 +444,6 @@ fn frontend_label(frontend: FrontendType) -> &'static str {
     }
 }
 
-pub fn record_request(tier: &str) {
-    REQUESTS_TOTAL.with_label_values(&[tier]).inc();
-    TOTAL_REQUESTS.fetch_add(1, Ordering::Relaxed);
-    persist_counter_inc(METRIC_REQUESTS_TOTAL, &[("tier", tier)], 1.0);
-}
-
 pub fn record_request_with_frontend(tier: &str, frontend: FrontendType) {
     REQUESTS_TOTAL.with_label_values(&[tier]).inc();
     TOTAL_REQUESTS.fetch_add(1, Ordering::Relaxed);
@@ -462,15 +456,6 @@ pub fn record_request_with_frontend(tier: &str, frontend: FrontendType) {
         &[("frontend", frontend_label(frontend))],
         1.0,
     );
-}
-
-/// Record request duration in the Prometheus histogram. EWMA tracking is handled
-/// by `routing::EwmaTracker` directly; this only updates the histogram.
-pub fn record_request_duration(tier: &str, duration: f64) {
-    REQUEST_DURATION
-        .with_label_values(&[tier])
-        .observe(duration);
-    persist_histogram_observe(METRIC_REQUEST_DURATION_SECONDS, &[("tier", tier)], duration);
 }
 
 /// Record request duration with frontend information.
@@ -664,13 +649,6 @@ impl Drop for ActiveStreamGuard {
 pub fn record_stream_backpressure() {
     STREAM_BACKPRESSURE.inc();
     persist_counter_inc(METRIC_STREAM_BACKPRESSURE_TOTAL, &[], 1.0);
-}
-
-/// Record that a stream request was rejected due to concurrency limit.
-#[allow(dead_code)]
-pub fn record_rejected() {
-    REJECTED_STREAMS.inc();
-    persist_counter_inc(METRIC_REJECTED_STREAMS_TOTAL, &[], 1.0);
 }
 
 /// Record a 429 rate limit response from a backend tier.
@@ -1141,7 +1119,8 @@ mod tests {
         estimate_request_tokens, key_matches_persistence_prefix, record_pre_request_tokens,
         record_reasoning_policy_change, record_reasoning_policy_evaluation, record_usage,
         ActiveStreamGuard, Arc, AtomicUsize, Ordering, AUDIT_LOG, REASONING_POLICY_CHANGES_TOTAL,
-        REASONING_POLICY_EVALUATIONS_TOTAL, REASONING_TOKENS_TOTAL, SERVED_MODEL_REQUESTS_TOTAL,
+        REASONING_POLICY_EVALUATIONS_TOTAL, REASONING_TOKENS_TOTAL, REJECTED_STREAMS,
+        SERVED_MODEL_REQUESTS_TOTAL,
     };
 
     /// The router can fall back to another tier, so the served model is
@@ -1168,6 +1147,23 @@ mod tests {
                 - served_before,
             1.0
         );
+    }
+
+    /// `ccr_rejected_streams_total` stays exported as reserved/0 (no cap enforced).
+    #[test]
+    fn rejected_streams_metric_is_reserved_and_zero() {
+        let _registered = REJECTED_STREAMS.get();
+        let families = prometheus::gather();
+        let family = families
+            .iter()
+            .find(|f| f.name() == "ccr_rejected_streams_total")
+            .expect("ccr_rejected_streams_total must stay exported");
+        assert!(family.help().contains("no concurrent stream cap"));
+        let all_zero = family
+            .get_metric()
+            .iter()
+            .all(|m| m.get_counter().as_ref().map(|c| c.value()) == Some(0.0));
+        assert!(all_zero, "reserved metric must stay at 0");
     }
 
     /// Reasoning tokens are a labeled subset of the output tokens, so a

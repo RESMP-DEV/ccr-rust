@@ -472,13 +472,13 @@ impl ProviderProtocol {
     }
 }
 
-/// Configuration for web search routing.
+/// Web search routing (`enabled`: `[search]`/`[web]` detection; `search_provider`: target `provider,model`, accepting legacy snake_case).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct WebSearchConfig {
-    /// Enable [search] tag detection
     #[serde(default)]
     pub enabled: bool,
-    /// Provider,model for search-enabled requests
+    #[serde(default, alias = "search_provider")]
     pub search_provider: Option<String>,
 }
 
