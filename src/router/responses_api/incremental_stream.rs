@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use super::content_part_events::{append_content_part_added, append_content_part_done};
+use super::content_part_events::{
+    anthropic_usage_to_responses_usage, append_content_part_added, append_content_part_done,
+    append_output_item_done, merge_anthropic_usage,
+};
 use super::{
     add_reasoning_output_item, append_response_delta, initial_responses_output_item,
     map_openai_usage_to_responses_usage, response_output_item_identity,
@@ -209,7 +212,9 @@ impl ResponsesStreamConverter {
             .get("response_status")
             .and_then(|value| value.as_str())
         {
-            self.response_status = status.to_string();
+            if self.response_status != "incomplete" || status != "completed" {
+                self.response_status = status.to_string();
+            }
         }
         if let Some(details) = chunk
             .get("incomplete_details")
@@ -246,16 +251,53 @@ impl ResponsesStreamConverter {
         }) {
             self.usage = map_openai_usage_to_responses_usage(usage);
         }
+        let has_error =
+            event_type == Some("error") || chunk.get("error").is_some_and(is_stream_error_payload);
         if let Some(choices) = chunk.get("choices").and_then(|value| value.as_array()) {
             if let Some(choice) = choices.first() {
                 self.push_openai_choice(choice, &mut output);
             }
+            if has_error {
+                self.emit_upstream_error_frame(&chunk, &mut output);
+            }
+            return output;
+        }
+        if has_error {
+            self.emit_upstream_error_frame(&chunk, &mut output);
             return output;
         }
 
         let event_type = event_type.or_else(|| chunk.get("type").and_then(|value| value.as_str()));
         self.push_anthropic_event(event_type, &chunk, &mut output);
         output
+    }
+
+    fn emit_upstream_error_frame(&mut self, chunk: &serde_json::Value, output: &mut String) {
+        let message = chunk
+            .pointer("/error/message")
+            .or_else(|| chunk.get("message"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("upstream stream error")
+            .to_string();
+        let code = chunk
+            .pointer("/error/code")
+            .or_else(|| chunk.pointer("/error/type"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("upstream_error")
+            .to_string();
+        let failed = serde_json::json!({
+            "type": "response.failed",
+            "response": {
+                "id": self.response_id,
+                "object": "response",
+                "status": "failed",
+                "error": {"message": message, "code": code}
+            }
+        });
+        output.push_str("event: response.failed\ndata: ");
+        output.push_str(&failed.to_string());
+        output.push_str("\n\n");
+        self.finished = true;
     }
 
     fn ensure_created(&mut self, output: &mut String) {
@@ -497,6 +539,7 @@ impl ResponsesStreamConverter {
 
     fn push_openai_choice(&mut self, choice: &serde_json::Value, output: &mut String) {
         let delta = choice.get("delta").cloned().unwrap_or_default();
+        self.note_openai_finish_reason(choice);
 
         if let Some(block_index) = delta
             .get("reasoning_block_index")
@@ -592,6 +635,22 @@ impl ResponsesStreamConverter {
                 self.ensure_tool_item(index, output);
             }
             self.emit_pending_tool_arguments(index, output);
+        }
+    }
+
+    fn set_incomplete_reason(&mut self, reason: &str) {
+        if self.response_status != "completed" {
+            return;
+        }
+        self.response_status = "incomplete".to_string();
+        self.incomplete_details = Some(serde_json::json!({"reason": reason}));
+    }
+
+    fn note_openai_finish_reason(&mut self, choice: &serde_json::Value) {
+        match choice.get("finish_reason").and_then(|value| value.as_str()) {
+            Some("length") => self.set_incomplete_reason("max_output_tokens"),
+            Some("content_filter") => self.set_incomplete_reason("content_filter"),
+            _ => {}
         }
     }
 
@@ -911,7 +970,16 @@ impl ResponsesStreamConverter {
                 if let Some(usage) = chunk.get("usage") {
                     self.usage = merge_anthropic_usage(&self.usage, usage);
                 }
+                match chunk
+                    .pointer("/delta/stop_reason")
+                    .and_then(|value| value.as_str())
+                {
+                    Some("max_tokens") => self.set_incomplete_reason("max_output_tokens"),
+                    Some("refusal") => self.set_incomplete_reason("content_filter"),
+                    _ => {}
+                }
             }
+            Some("error") => self.emit_upstream_error_frame(chunk, output),
             _ => {}
         }
     }
@@ -1158,85 +1226,13 @@ impl ResponsesStreamConverter {
     }
 }
 
-fn anthropic_usage_to_responses_usage(usage: &serde_json::Value) -> serde_json::Value {
-    let input_tokens = usage
-        .get("input_tokens")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
-    let output_tokens = usage
-        .get("output_tokens")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
-    let cached_tokens = usage
-        .get("cache_read_input_tokens")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
-    let reasoning_tokens = usage
-        .get("reasoning_tokens")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
-    map_openai_usage_to_responses_usage(&serde_json::json!({
-        "prompt_tokens": input_tokens,
-        "completion_tokens": output_tokens,
-        "total_tokens": input_tokens + output_tokens,
-        "prompt_tokens_details": {"cached_tokens": cached_tokens},
-        "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}
-    }))
-}
-
-fn merge_anthropic_usage(
-    current: &serde_json::Value,
-    update: &serde_json::Value,
-) -> serde_json::Value {
-    let input_tokens = update
-        .get("input_tokens")
-        .and_then(|value| value.as_u64())
-        .or_else(|| current.get("input_tokens").and_then(|value| value.as_u64()))
-        .unwrap_or(0);
-    let output_tokens = update
-        .get("output_tokens")
-        .and_then(|value| value.as_u64())
-        .or_else(|| {
-            current
-                .get("output_tokens")
-                .and_then(|value| value.as_u64())
-        })
-        .unwrap_or(0);
-    let cached_tokens = update
-        .get("cache_read_input_tokens")
-        .and_then(|value| value.as_u64())
-        .or_else(|| {
-            current
-                .get("input_tokens_details")
-                .and_then(|details| details.get("cached_tokens"))
-                .and_then(|value| value.as_u64())
-        })
-        .unwrap_or(0);
-    let reasoning_tokens = update
-        .get("reasoning_tokens")
-        .and_then(|value| value.as_u64())
-        .or_else(|| {
-            current
-                .get("output_tokens_details")
-                .and_then(|details| details.get("reasoning_tokens"))
-                .and_then(|value| value.as_u64())
-        })
-        .unwrap_or(0);
-    anthropic_usage_to_responses_usage(&serde_json::json!({
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "cache_read_input_tokens": cached_tokens,
-        "reasoning_tokens": reasoning_tokens
-    }))
-}
-
-fn append_output_item_done(output: &mut String, output_index: usize, item: &serde_json::Value) {
-    let done = serde_json::json!({
-        "type": "response.output_item.done",
-        "output_index": output_index,
-        "item": item
-    });
-    output.push_str("event: response.output_item.done\ndata: ");
-    output.push_str(&done.to_string());
-    output.push_str("\n\n");
+/// True when an inline `error` JSON value represents an actual error payload
+/// rather than a placeholder such as `null`, `false`, `{}` or `""`.
+fn is_stream_error_payload(error: &serde_json::Value) -> bool {
+    match error {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => false,
+        serde_json::Value::Object(map) => !map.is_empty(),
+        serde_json::Value::String(s) => !s.is_empty(),
+        _ => true,
+    }
 }

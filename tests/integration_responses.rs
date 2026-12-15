@@ -1086,8 +1086,9 @@ async fn test_responses_stream_complex_mixed_content_and_tools() {
 }
 
 #[tokio::test]
-async fn test_responses_stream_maps_errors_to_response_failed() {
-    if skip_if_localhost_bind_unavailable("test_responses_stream_maps_errors_to_response_failed") {
+async fn test_responses_stream_preserves_pre_stream_error_status() {
+    if skip_if_localhost_bind_unavailable("test_responses_stream_preserves_pre_stream_error_status")
+    {
         return;
     }
     let mock_server = MockServer::start().await;
@@ -1129,23 +1130,20 @@ async fn test_responses_stream_maps_errors_to_response_failed() {
         .await
         .unwrap();
 
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
+        "application/json"
+    );
 
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    let text = String::from_utf8_lossy(&bytes);
-    assert!(text.contains("event: response.failed"));
-
-    let events = parse_sse_events(&text);
-    let failed = events
-        .iter()
-        .find(|event| event.event == "response.failed")
-        .expect("stream should include response.failed");
-    assert!(failed.data["response"]["error"]["message"]
-        .as_str()
-        .is_some());
-    assert_eq!(failed.data["response"]["error"]["code"], "upstream_error");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body["error"]["message"].as_str().is_some());
+    assert_eq!(body["error"]["code"], "service_unavailable");
 }
 
 #[tokio::test]

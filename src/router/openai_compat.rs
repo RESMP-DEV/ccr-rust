@@ -457,7 +457,7 @@ async fn convert_anthropic_stream_response_to_openai(response: Response) -> Resp
         let mut response_model = None;
         let mut pending_frames = VecDeque::new();
         let mut upstream_ended = false;
-        let mut transport_error: Option<String> = None;
+        let mut transport_error = false;
 
         loop {
             if pending_frames.is_empty() {
@@ -482,9 +482,15 @@ async fn convert_anthropic_stream_response_to_openai(response: Response) -> Resp
                                 // newline-terminated frame whose blank-line
                                 // separator never arrived. Flush it before the
                                 // stream ends so the tail is not lost, then
-                                // surface the failure instead of [DONE].
+                                // emit a structured SSE error frame and a
+                                // clean terminal instead of tearing down the
+                                // chunked body.
                                 pending_frames.extend(decoder.finish());
-                                transport_error = Some(e.to_string());
+                                // The full error is logged above; it is never
+                                // echoed to the client because the display
+                                // text of an `std::io::Error` can carry
+                                // internal upstream URL or host details.
+                                transport_error = true;
                                 upstream_ended = true;
                                 continue;
                             }
@@ -626,12 +632,26 @@ async fn convert_anthropic_stream_response_to_openai(response: Response) -> Resp
             }
         }
 
-        if let Some(message) = transport_error {
+        if transport_error {
+            let error_frame = serde_json::json!({
+                "type": "error",
+                "error": {
+                    // Fixed generic text: the underlying transport error is
+                    // logged server-side and can disclose internal upstream
+                    // details if echoed to the client.
+                    "message": "upstream stream read error",
+                    "type": "server_error",
+                    "code": "upstream_stream_error",
+                },
+            });
             let _ = tx
-                .send(Err(std::io::Error::other(format!(
-                    "upstream stream read error: {message}"
+                .send(Ok(Bytes::from(format!(
+                    "event: error\ndata: {}\n\n",
+                    serde_json::to_string(&error_frame).unwrap_or_default()
                 ))))
                 .await;
+            // No `data: [DONE]` terminal: the stream ended in an error, and
+            // OpenAI-compatible clients treat `[DONE]` as a normal completion.
             return;
         }
 
@@ -876,11 +896,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_error_after_newline_terminated_tail_forwards_tail_then_fails() {
+    async fn read_error_after_newline_terminated_tail_forwards_tail_then_cleanly_errors() {
         let body = tool_stream_body("\n");
         let stream = futures::stream::iter([
             Ok::<Bytes, std::io::Error>(Bytes::from(body)),
-            Err(std::io::Error::other("upstream read failed")),
+            Err(std::io::Error::other("connection reset")),
         ]);
         let response = Response::builder()
             .status(StatusCode::OK)
@@ -888,27 +908,23 @@ mod tests {
             .unwrap();
 
         let converted = convert_anthropic_stream_response_to_openai(response).await;
-        let mut data = converted.into_body().into_data_stream();
-        let mut output = String::new();
-        let mut failed = false;
-        while let Some(item) = data.next().await {
-            match item {
-                Ok(bytes) => output.push_str(&String::from_utf8_lossy(&bytes)),
-                Err(error) => {
-                    assert!(
-                        error.to_string().contains("upstream read failed"),
-                        "unexpected error: {error}"
-                    );
-                    failed = true;
-                }
-            }
-        }
+        let bytes = to_bytes(converted.into_body(), usize::MAX)
+            .await
+            .expect("a mid-stream transport error must not tear down the body");
+        let output = String::from_utf8(bytes.to_vec()).unwrap();
 
-        assert!(failed, "a transport error must reach the client");
         assert_eq!(tool_call_arguments(&output), "{\"blob\":\"alpha-42\"}");
+        assert!(output.contains("event: error\n"));
+        // The client-visible message is fixed and generic: the raw transport
+        // error text may disclose internal upstream URL or host details.
+        assert!(output.contains("\"message\":\"upstream stream read error\""));
+        assert!(!output.contains("connection reset"));
+        assert!(output.contains("\"code\":\"upstream_stream_error\""));
+        // The errored stream must not be closed with a `[DONE]` terminal,
+        // which OpenAI-compatible clients read as a normal completion.
         assert!(
             !output.contains("data: [DONE]"),
-            "no clean terminal after a transport error: {output}"
+            "an errored stream must not emit `data: [DONE]`: {output}"
         );
     }
 

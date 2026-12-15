@@ -102,3 +102,71 @@ fn chat_refusal_serializes_as_responses_refusal_block() {
         json!({"reason": "content_filter"})
     );
 }
+
+#[tokio::test]
+async fn stream_adapter_preserves_pre_stream_503_status_body_and_headers() {
+    let error_body = serde_json::json!({
+        "error": {
+            "type": "server_error",
+            "message": "all tiers failed",
+            "code": "service_unavailable"
+        }
+    });
+    let upstream = Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header("x-ccr-tier", "mock")
+        .body(Body::from(error_body.to_string()))
+        .unwrap();
+
+    let adapted = convert_openai_stream_response_to_responses(upstream).await;
+
+    assert_eq!(adapted.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        adapted
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
+        "application/json"
+    );
+    assert_eq!(adapted.headers().get("x-ccr-tier").unwrap(), "mock");
+    let bytes = axum::body::to_bytes(adapted.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body, error_body);
+}
+
+#[tokio::test]
+async fn stream_adapter_preserves_other_non_200_pre_stream_statuses() {
+    let cases = [
+        (StatusCode::BAD_GATEWAY, "bad gateway"),
+        (StatusCode::GATEWAY_TIMEOUT, "gateway timeout"),
+        (StatusCode::BAD_REQUEST, "bad request"),
+        (StatusCode::TOO_MANY_REQUESTS, "rate limited"),
+    ];
+    for (status, message) in cases {
+        let error_body = serde_json::json!({"error": {"message": message}});
+        let upstream = Response::builder()
+            .status(status)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(error_body.to_string()))
+            .unwrap();
+
+        let adapted = convert_openai_stream_response_to_responses(upstream).await;
+
+        assert_eq!(
+            adapted.status(),
+            status,
+            "status {status} was not preserved"
+        );
+        let bytes = axum::body::to_bytes(adapted.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body, error_body,
+            "body for status {status} was not preserved"
+        );
+    }
+}

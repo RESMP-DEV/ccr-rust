@@ -64,25 +64,154 @@ fn is_m2_model(model: &str) -> bool {
     M2_MODELS.iter().any(|m| model.eq_ignore_ascii_case(m))
 }
 
+/// The four observed spellings of the MiniMax provider delimiter.
+///
+/// The provider emits the delimiter with its zero-width marker (`U+200B`) or
+/// without it, and either in the full `]<]...minimax[>[` form or truncated
+/// to the `<]...minimax[>[` head. The two marker-less spellings are
+/// legitimate text an assistant can write in prose, so presence alone must
+/// not decide corruption; see `has_minimax_control_marker`.
+const MINIMAX_DELIMITERS: [&str; 4] = [
+    "]<]\u{200b}minimax[>[",
+    "]<]minimax[>[",
+    "<]\u{200b}minimax[>[",
+    "<]minimax[>[",
+];
+
+/// Tool tags that only count when they carry the zero-width transport marker.
+const MINIMAX_TOOL_TAGS: [&str; 2] = ["<\u{200b}tool_call", "<\u{200b}invoke"];
+
+/// Characters that surround a transport artifact rather than prose.
+fn is_transport_artifact_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\''
+            | '\u{201c}'
+            | '\u{201d}'
+            | '\u{2018}'
+            | '\u{2019}'
+            | '['
+            | ']'
+            | '<'
+            | '>'
+            | '{'
+            | '}'
+            | '('
+            | ')'
+            | '\u{0}'
+    )
+}
+
+/// True when a marker occurrence at `start..end` is transport-shaped rather
+/// than prose that merely mentions the marker.
+///
+/// The marker-less spellings of the provider delimiter are ordinary text an
+/// assistant can write ("the delimiter `<]minimax[>[` marks the end of a
+/// turn"), so a bare substring match would discard legitimate prose. An
+/// occurrence counts as corruption only when the transport shape gives it
+/// away: the whole frame is the artifact, the marker carries its zero-width
+/// marker, or the occurrence is glued to transport-artifact characters
+/// (quotes, brackets, NUL) instead of sitting in prose context. An
+/// occurrence inside a backtick code span is documentation, never
+/// corruption.
+fn occurrence_is_transport_shaped(
+    text: &str,
+    start: usize,
+    end: usize,
+    marker: &str,
+    all_spans: &[(usize, usize, &str)],
+) -> bool {
+    // Inside a backtick code span the marker is documentation, not transport.
+    if text[..start].matches('`').count() % 2 == 1 {
+        return false;
+    }
+    // The zero-width marker is never produced by ordinary prose.
+    if marker.contains('\u{200b}') {
+        return true;
+    }
+    let before = text[..start].chars().next_back();
+    let after = text[end..].chars().next();
+    // The whole frame is the artifact.
+    if before.is_none() && after.is_none() {
+        return true;
+    }
+    // Glued to transport-artifact characters (quotes, brackets, NUL) when no
+    // alphanumeric prose appears outside any kept marker span (so `"The
+    // delimiter is '<]minimax[>['."` survives as prose, whereas two glued
+    // artifacts `"\"]<]minimax[>[\" \"]<]minimax[>[\""` still count as
+    // transport corruption).
+    let glued = before.is_some_and(is_transport_artifact_char)
+        || after.is_some_and(is_transport_artifact_char);
+    if !glued {
+        return false;
+    }
+    let outside_has_prose = text.char_indices().any(|(idx, ch)| {
+        ch.is_alphanumeric() && !all_spans.iter().any(|(s, e, _)| idx >= *s && idx < *e)
+    });
+    !outside_has_prose
+}
+
+/// True when any occurrence of one of `needles` in `text` is
+/// transport-shaped.
+///
+/// Occurrences nested inside a longer occurrence of the same marker (the
+/// truncated head inside the full delimiter) are not counted separately: the
+/// outer occurrence decides the shape of the artifact.
+fn has_transport_shaped_marker(text: &str, needles: &[&str]) -> bool {
+    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    for needle in needles {
+        let mut offset = 0usize;
+        while let Some(found) = text[offset..].find(needle) {
+            let start = offset + found;
+            let end = start + needle.len();
+            spans.push((start, end, needle));
+            offset = end;
+        }
+    }
+    // Longest occurrence first, so nested spans can be dropped.
+    spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut kept: Vec<(usize, usize, &str)> = Vec::new();
+    for span in spans {
+        let nested = kept
+            .iter()
+            .any(|(start, end, _)| span.0 >= *start && span.1 <= *end);
+        if !nested {
+            kept.push(span);
+        }
+    }
+    kept.iter().any(|(start, end, needle)| {
+        occurrence_is_transport_shaped(text, *start, *end, needle, &kept)
+    })
+}
+
 /// Detect MiniMax transport corruption in visible text.
 ///
 /// The observed corruption is a *transport* signature, not ordinary prose: a
 /// quote-only fragment, an embedded NUL, the provider delimiter
-/// `]<]\u{200b}minimax[>[`, and tool tags that MiniMax leaks into visible text
-/// with its zero-width marker (`<\u{200b}tool_call>`) or with injected
-/// attributes (`<invoke name="write">`). Detection deliberately requires one of
+/// `]<]minimax[>[` with or without its zero-width marker, and tool tags
+/// that MiniMax leaks into visible text with its zero-width marker
+/// (`<\u{200b}tool_call>`) or with injected attributes
+/// (`<invoke name="write">`). Detection deliberately requires one of
 /// those exact shapes so a legitimate answer that merely documents
 /// `<invoke name="write">` or shows a plain `<tool_call>` example is not
-/// discarded; an exact-string match alone cannot express that, so each pattern
-/// below is checked for the zero-width marker or attribute form.
+/// discarded; an exact-string match alone cannot express that, so the tool-tag
+/// patterns below are matched with the zero-width marker or the attribute
+/// form, while the provider delimiter is matched in all four observed
+/// spellings (with and without the zero-width marker, in the full and in the
+/// truncated head form) and only counts when it is transport-shaped.
 fn has_minimax_control_marker(text: &str) -> bool {
-    // Provider delimiter and binary artifacts are unambiguous.
-    if text.contains('\u{0}') || text.contains("]<]\u{200b}minimax[>[") {
+    // Binary artifacts are unambiguous.
+    if text.contains('\u{0}') {
+        return true;
+    }
+    // Provider delimiter, in every observed spelling. Only transport-shaped
+    // occurrences count; prose that mentions the delimiter is preserved.
+    if has_transport_shaped_marker(text, &MINIMAX_DELIMITERS) {
         return true;
     }
     // Tool tags only count when they carry the zero-width transport marker.
     // MiniMax inserts U+200B directly after the opening angle bracket.
-    if text.contains("<\u{200b}tool_call") || text.contains("<\u{200b}invoke") {
+    if has_transport_shaped_marker(text, &MINIMAX_TOOL_TAGS) {
         return true;
     }
     false
@@ -215,9 +344,16 @@ fn sanitize_stream_delta(response: &mut Value) {
     };
     // Individual deltas are fragments of a longer stream, so a whitespace-only
     // or quote-only delta is legitimate. Only strip confirmed transport
-    // corruption here; a truncated artifact span such as `"]<]minimax[>[` still
-    // contains its marker and is cleared, while ordinary spaces and quotation
-    // marks survive untouched.
+    // corruption here; a truncated artifact span such as `"]<]...minimax[>[`
+    // still contains its marker and is cleared, while ordinary spaces and
+    // quotation marks survive untouched.
+    //
+    // Per-frame contract: this transformer is stateless. The `Transformer`
+    // trait hands over one frame at a time and carries no state between
+    // calls, so detection is per frame. A provider delimiter split across
+    // two consecutive deltas is therefore not recognised, and both halves
+    // reach the client as ordinary text. Recognising that case would need
+    // per-stream state that the trait does not offer.
     let clean = if has_minimax_control_marker(text) {
         String::new()
     } else {
@@ -447,577 +583,5 @@ impl Transformer for MinimaxTransformer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn test_transform_request_m3_injects_thinking() {
-        let transformer = MinimaxTransformer;
-        let request = json!({
-            "model": "MiniMax-M3",
-            "messages": [{"role": "user", "content": "Hello"}],
-            "max_tokens": 4096
-        });
-
-        let transformed = transformer.transform_request(request).unwrap();
-        assert_eq!(transformed["thinking"]["type"], "adaptive");
-        assert!(transformed.get("reasoning_split").is_none()); // M3 doesn't need reasoning_split
-    }
-
-    #[test]
-    fn test_transform_request_m31_uses_native_thinking_and_canonical_model() {
-        let transformer = MinimaxTransformer;
-        let request = json!({
-            "model": "MiniMax-M3.1-Flash",
-            "messages": [{"role": "user", "content": "Hello"}],
-            "max_tokens": 4096
-        });
-
-        let transformed = transformer.transform_request(request).unwrap();
-        assert_eq!(transformed["model"], MINIMAX_M3_1_FLASH);
-        assert_eq!(transformed["thinking"]["type"], "adaptive");
-        assert!(transformed.get("reasoning_split").is_none());
-    }
-
-    #[test]
-    fn test_transform_request_sanitizes_malformed_assistant_history() {
-        let transformer = MinimaxTransformer;
-        let user_content = r#"Keep this literal <tool_call> example and quotes: ""."#;
-        let request = json!({
-            "model": "MiniMax-M3.1-Flash-Preview",
-            "messages": [
-                {"role": "user", "content": user_content},
-                {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "text", "text": "\"\"<\u{200b}tool_call>\n<invoke name=\"write\">"},
-                        {
-                            "type": "tool_use",
-                            "id": "toolu_123",
-                            "name": "write",
-                            "input": {"path": "test.txt"}
-                        }
-                    ]
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "tool_result", "tool_use_id": "toolu_123", "content": "ok"}
-                    ]
-                }
-            ]
-        });
-
-        let transformed = transformer.transform_request(request).unwrap();
-        let assistant_content = transformed["messages"][1]["content"].as_array().unwrap();
-
-        assert_eq!(assistant_content.len(), 1);
-        assert_eq!(assistant_content[0]["type"], "tool_use");
-        assert_eq!(assistant_content[0]["id"], "toolu_123");
-        assert_eq!(transformed["messages"][0]["content"], json!(user_content));
-    }
-
-    #[test]
-    fn test_transform_request_replaces_malformed_string_assistant_history() {
-        let transformer = MinimaxTransformer;
-        let request = json!({
-            "model": "MiniMax-M3",
-            "messages": [
-                {"role": "user", "content": "Use the tool."},
-                {"role": "assistant", "content": "\"\""},
-                {"role": "user", "content": "Try again."}
-            ]
-        });
-
-        let transformed = transformer.transform_request(request).unwrap();
-
-        assert_eq!(
-            transformed["messages"][1]["content"],
-            json!(MALFORMED_MINIMAX_PLACEHOLDER)
-        );
-        assert_eq!(
-            transformed["messages"][0]["content"],
-            json!("Use the tool.")
-        );
-    }
-
-    #[test]
-    fn test_valid_text_mentioning_markers_is_preserved() {
-        let transformer = MinimaxTransformer;
-        // An answer that legitimately discusses provider markup must survive.
-        let answer = "The <invoke> tag is documented; see the <tool_call> example.";
-        let response = json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": answer}]
-        });
-
-        let transformed = transformer.transform_response(response).unwrap();
-        let content = transformed["content"].as_array().unwrap();
-
-        assert_eq!(content.len(), 1);
-        assert_eq!(content[0]["text"], json!(answer));
-    }
-
-    #[test]
-    fn test_transport_marker_attributes_are_still_detected() {
-        let transformer = MinimaxTransformer;
-        let response = json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "\"\"<\u{200b}invoke name=\"write\">"}]
-        });
-
-        let transformed = transformer.transform_response(response).unwrap();
-        let content = transformed["content"].as_array().unwrap();
-
-        assert_eq!(content[0]["text"], json!(MALFORMED_MINIMAX_PLACEHOLDER));
-    }
-
-    #[test]
-    fn test_stream_delta_preserves_ordinary_whitespace_and_quotes() {
-        let transformer = MinimaxTransformer;
-        for fragment in [" ", "\"", "\"\"", "\n", "  \" "] {
-            let frame = json!({
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": "text_delta", "text": fragment}
-            });
-            let transformed = transformer.transform_response(frame).unwrap();
-            assert_eq!(
-                transformed["delta"]["text"],
-                json!(fragment),
-                "delta {fragment:?} must pass through unchanged"
-            );
-        }
-    }
-
-    #[test]
-    fn test_stream_delta_still_clears_transport_corruption() {
-        let transformer = MinimaxTransformer;
-        let frame = json!({
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "text_delta", "text": "\"]<]\u{200b}minimax[>["}
-        });
-
-        let transformed = transformer.transform_response(frame).unwrap();
-        assert_eq!(transformed["delta"]["text"], json!(""));
-    }
-
-    #[test]
-    fn test_empty_text_block_is_not_replaced_with_placeholder() {
-        let transformer = MinimaxTransformer;
-        let request = json!({
-            "model": "MiniMax-M3.1-Flash-Preview",
-            "messages": [{"role": "assistant", "content": [{"type": "text", "text": ""}]}]
-        });
-
-        let transformed = transformer.transform_request(request).unwrap();
-        let content = transformed["messages"][0]["content"].as_array().unwrap();
-
-        assert_eq!(content[0]["text"], json!(""));
-        assert_ne!(content[0]["text"], json!(MALFORMED_MINIMAX_PLACEHOLDER));
-    }
-
-    #[test]
-    fn test_placeholder_inserted_when_only_thinking_block_remains() {
-        let transformer = MinimaxTransformer;
-        // Malformed text removed, thinking block kept: the placeholder must
-        // still be present so thinking is never rendered as visible text.
-        let response = json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [
-                {"type": "text", "text": "\"\""},
-                {"type": "thinking", "thinking": "internal", "signature": "sig"}
-            ]
-        });
-
-        let transformed = transformer.transform_response(response).unwrap();
-        let content = transformed["content"].as_array().unwrap();
-
-        assert_eq!(content[0]["type"], "text");
-        assert_eq!(content[0]["text"], json!(MALFORMED_MINIMAX_PLACEHOLDER));
-        assert!(content.iter().any(|b| b["type"] == json!("thinking")));
-    }
-
-    #[test]
-    fn test_transform_request_m2_injects_reasoning_split() {
-        let transformer = MinimaxTransformer;
-        let request = json!({
-            "model": "MiniMax-M2.7",
-            "messages": [{"role": "user", "content": "Hello"}],
-            "max_tokens": 4096
-        });
-
-        let transformed = transformer.transform_request(request).unwrap();
-        assert_eq!(transformed["reasoning_split"], true);
-        assert!(transformed.get("thinking").is_none()); // M2.x doesn't use thinking parameter
-    }
-
-    #[test]
-    fn test_transform_request_strips_anthropic_fields() {
-        let transformer = MinimaxTransformer;
-        let request = json!({
-            "model": "MiniMax-M3",
-            "messages": [{"role": "user", "content": "Hello"}],
-            "metadata": {"user_id": "abc"},
-            "anthropic-beta": "tools-2024-04-04",
-            "anthropic-version": "2023-06-01",
-            "anthropic_version": "2023-06-01"
-        });
-
-        let transformed = transformer.transform_request(request).unwrap();
-        assert_eq!(transformed["thinking"]["type"], "adaptive");
-        assert_eq!(transformed["metadata"], json!({"user_id": "abc"}));
-        assert!(transformed.get("anthropic-beta").is_none());
-        assert!(transformed.get("anthropic-version").is_none());
-        assert!(transformed.get("anthropic_version").is_none());
-    }
-
-    #[test]
-    fn test_transform_request_normalizes_legacy_thinking_for_m3_aliases() {
-        let transformer = MinimaxTransformer;
-        let request = json!({
-            "model": "MiniMax-M3",
-            "messages": [{"role": "user", "content": "Hello"}],
-            "thinking": {"type": "enabled", "budget_tokens": 4096}
-        });
-
-        let transformed = transformer.transform_request(request).unwrap();
-        // Every M3 alias is rewritten to M3.1 Flash, which requires adaptive.
-        assert_eq!(transformed["model"], MINIMAX_M3_1_FLASH);
-        assert_eq!(transformed["thinking"], json!({"type": "adaptive"}));
-    }
-
-    #[test]
-    fn test_m31_normalizes_anthropic_enabled_thinking_controls() {
-        let transformer = MinimaxTransformer;
-        let request = json!({
-            "model": "MiniMax-M3.1-Flash",
-            "messages": [{"role": "user", "content": "Hello"}],
-            "thinking": {
-                "type": "enabled",
-                "budget_tokens": 4096,
-                "display": "summarized"
-            }
-        });
-
-        let transformed = transformer.transform_request(request).unwrap();
-        assert_eq!(transformed["thinking"], json!({"type": "adaptive"}));
-    }
-
-    #[test]
-    fn test_transform_response_maps_reasoning_details() {
-        let transformer = MinimaxTransformer;
-        let response = json!({
-            "choices": [{
-                "message": {
-                    "reasoning_details": "Thinking..."
-                }
-            }]
-        });
-
-        let transformed = transformer.transform_response(response).unwrap();
-        let message = &transformed["choices"][0]["message"];
-        assert!(message.get("reasoning_details").is_none());
-        assert_eq!(message["reasoning_content"], json!("Thinking..."));
-    }
-
-    #[test]
-    fn test_transform_streaming_response_maps_reasoning_details() {
-        let transformer = MinimaxTransformer;
-        let response = json!({
-            "choices": [{
-                "delta": {
-                    "reasoning_details": "Still thinking..."
-                }
-            }]
-        });
-
-        let transformed = transformer.transform_response(response).unwrap();
-        let delta = &transformed["choices"][0]["delta"];
-        assert!(delta.get("reasoning_details").is_none());
-        assert_eq!(delta["reasoning_content"], json!("Still thinking..."));
-    }
-
-    #[test]
-    fn test_transform_response_no_op_if_no_reasoning() {
-        let transformer = MinimaxTransformer;
-        let response = json!({
-            "choices": [{
-                "message": {
-                    "content": "Hello there"
-                }
-            }]
-        });
-        let original_response = response.clone();
-
-        let transformed = transformer.transform_response(response).unwrap();
-        assert_eq!(transformed, original_response);
-    }
-
-    #[test]
-    fn test_transform_anthropic_thinking_only_response() {
-        let transformer = MinimaxTransformer;
-        // MiniMax M3 Anthropic endpoint returning only thinking blocks
-        let response = json!({
-            "id": "msg_123",
-            "type": "message",
-            "role": "assistant",
-            "content": [{
-                "type": "thinking",
-                "thinking": "The user wants me to say hello. I should respond warmly.",
-                "signature": "abc123"
-            }],
-            "stop_reason": "max_tokens"
-        });
-
-        let transformed = transformer.transform_response(response).unwrap();
-        let content = transformed["content"].as_array().unwrap();
-
-        // Thinking remains hidden and structurally replayable; it is never
-        // rewritten into visible assistant text.
-        assert_eq!(content.len(), 1);
-        assert_eq!(content[0]["type"], "thinking");
-        assert_eq!(content[0]["signature"], "abc123");
-    }
-
-    #[test]
-    fn test_signed_thinking_and_tool_use_remain_ordered() {
-        let transformer = MinimaxTransformer;
-        let response = json!({
-            "id": "msg_tool",
-            "type": "message",
-            "role": "assistant",
-            "content": [
-                {"type": "thinking", "thinking": "select the tool", "signature": "sig"},
-                {"type": "tool_use", "id": "call", "name": "get_weather", "input": {}}
-            ],
-            "stop_reason": "tool_use"
-        });
-        let transformed = transformer.transform_response(response).unwrap();
-        let content = transformed["content"].as_array().unwrap();
-
-        assert_eq!(content.len(), 2);
-        assert_eq!(content[0]["type"], "thinking");
-        assert_eq!(content[0]["signature"], "sig");
-        assert_eq!(content[1]["type"], "tool_use");
-    }
-
-    #[test]
-    fn test_transform_anthropic_response_with_text_unchanged() {
-        let transformer = MinimaxTransformer;
-        // Response that already has text content should not be modified
-        let response = json!({
-            "id": "msg_123",
-            "type": "message",
-            "role": "assistant",
-            "content": [
-                {"type": "thinking", "thinking": "Let me think..."},
-                {"type": "text", "text": "Hello!"}
-            ],
-            "stop_reason": "end_turn"
-        });
-        let original_content_len = response["content"].as_array().unwrap().len();
-
-        let transformed = transformer.transform_response(response).unwrap();
-        let content = transformed["content"].as_array().unwrap();
-
-        // Should not insert additional text block
-        assert_eq!(content.len(), original_content_len);
-    }
-
-    #[test]
-    fn test_transform_response_removes_malformed_text_and_preserves_tool_use() {
-        let transformer = MinimaxTransformer;
-        let response = json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [
-                {"type": "text", "text": "\"\"<\u{200b}tool_call>"},
-                {
-                    "type": "tool_use",
-                    "id": "toolu_123",
-                    "name": "write",
-                    "input": {"path": "test.txt"}
-                }
-            ]
-        });
-
-        let transformed = transformer.transform_response(response).unwrap();
-        let content = transformed["content"].as_array().unwrap();
-
-        assert_eq!(content.len(), 1);
-        assert_eq!(content[0]["type"], "tool_use");
-        assert_eq!(content[0]["id"], "toolu_123");
-    }
-
-    #[test]
-    fn test_transform_response_replaces_text_only_malformed_output() {
-        let transformer = MinimaxTransformer;
-        let response = json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [
-                {"type": "text", "text": "\"\""}  ]
-        });
-
-        let transformed = transformer.transform_response(response).unwrap();
-        let content = transformed["content"].as_array().unwrap();
-
-        assert_eq!(content.len(), 1);
-        assert_eq!(content[0]["type"], "text");
-        assert_eq!(content[0]["text"], json!(MALFORMED_MINIMAX_PLACEHOLDER));
-    }
-
-    #[test]
-    fn test_transform_stream_delta_sanitizes_minimax_artifacts() {
-        let transformer = MinimaxTransformer;
-        let quote_only = json!({
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "text_delta", "text": "\"\""}
-        });
-        let control_marker = json!({
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "text_delta", "text": "<\u{200b}tool_call>"}
-        });
-
-        let transformed_quote = transformer.transform_response(quote_only).unwrap();
-        let transformed_marker = transformer.transform_response(control_marker).unwrap();
-
-        // A quote-only fragment is legitimate stream content mid-answer.
-        assert_eq!(transformed_quote["delta"]["text"], json!("\"\""));
-        // The transport marker is corruption and is cleared.
-        assert_eq!(transformed_marker["delta"]["text"], json!(""));
-    }
-
-    #[test]
-    fn test_trailing_quote_artifact_ignores_interleaved_whitespace() {
-        assert_eq!(strip_trailing_quote_artifact("answer \" \""), "answer");
-        assert_eq!(strip_trailing_quote_artifact("answer \""), "answer \"");
-        assert_eq!(strip_trailing_quote_artifact("answer"), "answer");
-    }
-
-    #[test]
-    fn test_transform_usage_preserves_cache_fields_unfolded() {
-        let transformer = MinimaxTransformer;
-        // MiniMax reports cache tokens separately in canonical Anthropic
-        // shape. The transformer must not fold them into input_tokens:
-        // usage recording sums the fields itself, and folding here would
-        // double-count the cached share.
-        let response = json!({
-            "id": "msg_123",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "Hello"}],
-            "usage": {
-                "input_tokens": 1,
-                "output_tokens": 242,
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 40161
-            }
-        });
-
-        let transformed = transformer.transform_response(response).unwrap();
-        let usage = &transformed["usage"];
-
-        assert_eq!(usage["input_tokens"], 1);
-        assert_eq!(usage["output_tokens"], 242);
-        assert_eq!(usage["cache_read_input_tokens"], 40161);
-        assert_eq!(usage["cache_creation_input_tokens"], 0);
-    }
-
-    #[test]
-    fn test_transform_usage_no_cache_unchanged() {
-        let transformer = MinimaxTransformer;
-        // Without cache tokens, input_tokens should stay the same
-        let response = json!({
-            "usage": {
-                "input_tokens": 1000,
-                "output_tokens": 500
-            }
-        });
-
-        let transformed = transformer.transform_response(response).unwrap();
-        assert_eq!(transformed["usage"]["input_tokens"], 1000);
-    }
-
-    #[test]
-    fn test_transform_m3_structured_reasoning_content() {
-        let transformer = MinimaxTransformer;
-        // M3 OpenAI format returns structured reasoning_content array
-        let response = json!({
-            "choices": [{
-                "message": {
-                    "content": "Here is the answer.",
-                    "reasoning_content": [
-                        {
-                            "type": "reasoning.text",
-                            "id": "reasoning-text-1",
-                            "text": "First, I need to understand the question."
-                        },
-                        {
-                            "type": "reasoning.text",
-                            "id": "reasoning-text-2",
-                            "text": "Then, I'll solve it step by step."
-                        }
-                    ]
-                }
-            }]
-        });
-
-        let transformed = transformer.transform_response(response).unwrap();
-        let message = &transformed["choices"][0]["message"];
-
-        // Should extract and join reasoning text
-        let reasoning = message["reasoning_content"].as_str().unwrap();
-        assert!(reasoning.contains("First, I need to understand"));
-        assert!(reasoning.contains("Then, I'll solve"));
-    }
-
-    #[test]
-    fn test_is_m3_model() {
-        assert!(is_m3_model("MiniMax-M3"));
-        assert!(is_m3_model("minimax-m3"));
-        assert!(is_m3_model("MINIMAX-M3"));
-        // Every entry in M3_MODELS must be lowercase, because is_m3_model
-        // lowercases its input before comparing.
-        for entry in M3_MODELS {
-            assert_eq!(*entry, entry.to_ascii_lowercase());
-        }
-        assert!(is_m3_model("MiniMax-M3.1-Flash"));
-        assert!(is_m3_model("minimax-m3.1-flash-preview"));
-        assert!(is_m3_model(" MiniMax-M3.1-Flash-Preview "));
-        assert!(!is_m3_model("MiniMax-M2.7"));
-        assert!(!is_m3_model("MiniMax-M2.5"));
-    }
-
-    #[test]
-    fn test_is_m2_model() {
-        assert!(is_m2_model("MiniMax-M2.7"));
-        assert!(is_m2_model("MiniMax-M2.7-highspeed"));
-        assert!(is_m2_model("MiniMax-M2.5"));
-        assert!(is_m2_model("MiniMax-M2.1"));
-        assert!(is_m2_model("MiniMax-M2"));
-        assert!(!is_m2_model("MiniMax-M3"));
-    }
-
-    #[test]
-    fn test_transform_request_unknown_model_applies_both() {
-        let transformer = MinimaxTransformer;
-        let request = json!({
-            "model": "MiniMax-Unknown",
-            "messages": [{"role": "user", "content": "Hello"}]
-        });
-
-        let transformed = transformer.transform_request(request).unwrap();
-        // Should apply both for unknown models
-        assert_eq!(transformed["thinking"]["type"], "adaptive");
-        assert_eq!(transformed["reasoning_split"], true);
-    }
-}
+#[path = "minimax_tests.rs"]
+mod tests;
