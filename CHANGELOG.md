@@ -13,6 +13,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Fixed dispatch error classification, native `/v1/responses` embedded-429
+  tracking, and non-streaming OpenAI usage fallback:
+  - `CircuitBreaker` (`classify_http_status`) now classifies HTTP `408` as
+    `Timeout` so a single transient timeout counts toward `failure_threshold`
+    instead of immediately opening the route as `EndpointAuthOrMissing`, and
+    removed the dead `408` arm from `embedded_or_stream_failure_kind`.
+  - Native `/v1/responses` passthrough (`preserve_responses_response`) now
+    runs `check_body_for_embedded_error_with_tracker` so HTTP 200 bodies with
+    `status: "failed"` and `rate_limit_exceeded` (or deterministic rejections
+    and non-envelope errors) record 429 backoff/metrics and cascade instead of
+    recording success and returning HTTP 200, while non-rate-limit `failed`
+    tracking envelopes remain preserved; added pre-commit streaming parity in
+    `precommit::evaluate_sse_frame` for `response.failed` events carrying
+    rate-limit or deterministic rejection payloads.
+  - Non-streaming OpenAI dispatch now falls back to `local_estimate` for
+    input tokens and `(content_len / 4).max(1)` for output tokens whenever
+    upstream `usage` is omitted or zeroed, calling `record_usage`,
+    `verify_token_usage` (with raw upstream tokens), and `record_cost` and
+    exposing the fallback estimates on the translated response `usage` object.
+  - Removed the unreachable 429-passthrough arm in `handle_messages_scoped`
+    and the dead `extract_normalized_usage` / `NormalizedUsage` helper.
+
 - Added observability and a compaction default to dynamic reasoning
   modulation. Every per-attempt policy evaluation now increments
   `ccr_reasoning_policy_evaluations_total` with bounded `tier`, `protocol`,
@@ -37,8 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Enabled per-route circuit breaking (`CircuitBreaker`) by default in server
   startup (`src/main.rs`) and hardened stream/request accounting:
   - Routes start `Closed`, open immediately on endpoint auth/missing statuses
-    (`401`/`402`/`404`/`408`) or after 3 consecutive transport, `5xx`, or
-    timeout failures with exponential cooldown (`15s` base, `120s` max), and
+    (`401`/`402`/`404`) or after 3 consecutive transport, `5xx`, or
+    timeout failures (including HTTP `408`) with exponential cooldown (`15s` base, `120s` max), and
     allow a single `HalfOpen` probe once cooldown expires. Caller/policy `4xx`
     (`400`/`403`/`422`) and embedded context-window rejections never trip the
     breaker.
