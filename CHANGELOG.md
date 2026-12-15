@@ -136,6 +136,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `scripts/ccr_worker_usage.py` module docstring enumerates
   `agy-ccr-worker` alongside the other launchers it recognizes.
 
+- Fixed OpenAI-protocol streaming to run the response transformer chain on
+  every frame before translation: each OpenAI chunk, each translated
+  Anthropic event, and passthrough JSON frames are now transformed, and a
+  failing or malformed transform falls back to the original frame with a
+  warning instead of tearing down the stream. The dead end-of-stream
+  synthetic aggregate transform was removed.
+- Extended `ThinkTagTransformer` to strip complete `<think>`, `<thinking>`,
+  and `<reasoning>` blocks from OpenAI `message`/`delta` content and
+  Anthropic SSE `text_delta` text, not only Anthropic `content[].text`.
+- Isolated stateful transformers per stream: `TransformerChain::fresh_for_stream`
+  clones chains with fresh state at stream start and in `TransformerRegistry`
+  lookups, and `GlmTransformer` keys its `<think>` stream state by chunk `id`
+  in a bounded map, so concurrent streams can no longer poison each other's
+  reasoning classification.
+
 - Added observability and a compaction default to dynamic reasoning
   modulation. Every per-attempt policy evaluation now increments
   `ccr_reasoning_policy_evaluations_total` with bounded `tier`, `protocol`,

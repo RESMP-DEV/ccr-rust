@@ -547,28 +547,85 @@ impl Transformer for EnhanceToolTransformer {
 #[derive(Debug, Clone)]
 pub struct ThinkTagTransformer;
 
+/// Strip complete thinking/reasoning tag blocks. `trim` keeps the historical
+/// behavior for whole-document text; streaming deltas never trim so chunk
+/// boundary whitespace survives.
+fn strip_think_tags(text: &str, trim: bool) -> String {
+    lazy_static::lazy_static! {
+        // Regex crate doesn't support backreferences, so use alternation
+        static ref THINK_TAG_RE: Regex = Regex::new(
+            r"(?s)<think>.*?</think>|<thinking>.*?</thinking>|<reasoning>.*?</reasoning>"
+        ).unwrap();
+    }
+    let stripped = THINK_TAG_RE.replace_all(text, "");
+    if trim {
+        stripped.trim().to_string()
+    } else {
+        stripped.into_owned()
+    }
+}
+
+/// Strip tags from one OpenAI `message`/`delta` `content` value, which is
+/// either a string or an array of text blocks.
+fn strip_think_tags_openai(parent: Option<&mut Value>, trim: bool) {
+    let Some(parent) = parent else {
+        return;
+    };
+    let Some(obj) = parent.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::String(s)) = obj.get_mut("content") {
+        *s = strip_think_tags(s, trim);
+    }
+    if let Some(blocks) = obj.get_mut("content").and_then(Value::as_array_mut) {
+        for block in blocks {
+            if let Some(text) = block.get_mut("text") {
+                if let Some(s) = text.as_str() {
+                    *text = Value::String(strip_think_tags(s, trim));
+                }
+            }
+        }
+    }
+}
+
 impl Transformer for ThinkTagTransformer {
     fn name(&self) -> &str {
         "thinktag"
     }
 
     fn transform_response(&self, mut response: Value) -> Result<Value> {
-        lazy_static::lazy_static! {
-            // Regex crate doesn't support backreferences, so use alternation
-            static ref THINK_TAG_RE: Regex = Regex::new(
-                r"(?s)<think>.*?</think>|<thinking>.*?</thinking>|<reasoning>.*?</reasoning>"
-            ).unwrap();
-        }
-
         if let Some(content) = response.get_mut("content") {
             if let Some(arr) = content.as_array_mut() {
                 for block in arr {
                     if let Some(text) = block.get_mut("text") {
                         if let Some(s) = text.as_str() {
-                            let stripped = THINK_TAG_RE.replace_all(s, "");
-                            *text = Value::String(stripped.trim().to_string());
+                            *text = Value::String(strip_think_tags(s, true));
                         }
                     }
+                }
+            }
+        }
+        for choice in response
+            .get_mut("choices")
+            .and_then(|choices| choices.as_array_mut())
+            .into_iter()
+            .flatten()
+        {
+            strip_think_tags_openai(choice.get_mut("message"), true);
+            strip_think_tags_openai(choice.get_mut("delta"), false);
+        }
+        let is_text_delta = response
+            .get("delta")
+            .and_then(|delta| delta.get("type"))
+            .and_then(Value::as_str)
+            == Some("text_delta");
+        if is_text_delta {
+            let Some(delta) = response.get_mut("delta") else {
+                return Ok(response);
+            };
+            if let Some(text) = delta.get_mut("text") {
+                if let Some(s) = text.as_str() {
+                    *text = Value::String(strip_think_tags(s, false));
                 }
             }
         }

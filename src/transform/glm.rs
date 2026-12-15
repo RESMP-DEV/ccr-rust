@@ -17,6 +17,7 @@ use crate::transformer::Transformer;
 use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use tracing::trace;
 
@@ -28,6 +29,9 @@ static THINK_REGEX: LazyLock<Regex> =
 
 /// Models that support the `reasoning_effort` parameter
 const REASONING_EFFORT_MODELS: &[&str] = &["glm-5.2", "glm-5.1", "glm-5-turbo"];
+
+/// Upper bound on streams whose `<think>` parse position is tracked at once.
+const MAX_TRACKED_STREAMS: usize = 1024;
 
 /// Check if a model supports reasoning_effort parameter
 fn supports_reasoning_effort(model: &str) -> bool {
@@ -42,16 +46,51 @@ struct StreamState {
     pending: String,
 }
 
-#[derive(Debug, Clone)]
+/// `<think>` parse position per stream, keyed by the chunk `id`. The oldest
+/// entry is evicted past the bound so a shared instance cannot grow forever.
+#[derive(Debug, Default)]
+struct StreamStates {
+    states: HashMap<String, StreamState>,
+    order: VecDeque<String>,
+}
+
+impl StreamStates {
+    fn entry(&mut self, id: &str) -> &mut StreamState {
+        if !self.states.contains_key(id) {
+            while self.states.len() >= MAX_TRACKED_STREAMS {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.states.remove(&oldest);
+            }
+            self.order.push_back(id.to_string());
+        }
+        self.states.entry(id.to_string()).or_default()
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.states.remove(id);
+        self.order.retain(|key| key != id);
+    }
+}
+
+#[derive(Debug)]
 pub struct GlmTransformer {
-    stream_state: Arc<Mutex<StreamState>>,
+    stream_states: Arc<Mutex<StreamStates>>,
 }
 
 impl Default for GlmTransformer {
     fn default() -> Self {
         Self {
-            stream_state: Arc::new(Mutex::new(StreamState::default())),
+            stream_states: Arc::new(Mutex::new(StreamStates::default())),
         }
+    }
+}
+
+impl Clone for GlmTransformer {
+    /// A clone never shares parse position with its source.
+    fn clone(&self) -> Self {
+        Self::default()
     }
 }
 
@@ -73,11 +112,10 @@ impl GlmTransformer {
         0
     }
 
-    fn extract_thinking_streaming(&self, chunk: &str) -> (String, Option<String>) {
-        let mut state = self
-            .stream_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn extract_thinking_streaming(
+        state: &mut StreamState,
+        chunk: &str,
+    ) -> (String, Option<String>) {
         let mut input = std::mem::take(&mut state.pending);
         input.push_str(chunk);
 
@@ -127,7 +165,7 @@ impl GlmTransformer {
         (clean, reasoning_opt)
     }
 
-    fn process_parent(&self, parent: &mut Value, is_streaming_delta: bool) {
+    fn process_parent(&self, parent: &mut Value, is_streaming_delta: bool, stream_key: &str) {
         let Some(obj) = parent.as_object_mut() else {
             return;
         };
@@ -146,7 +184,11 @@ impl GlmTransformer {
         let (new_content, reasoning) = match content_val {
             Value::String(s) => {
                 let (clean_text, reasoning_opt) = if is_streaming_delta {
-                    self.extract_thinking_streaming(&s)
+                    let mut states = self
+                        .stream_states
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Self::extract_thinking_streaming(states.entry(stream_key), &s)
                 } else {
                     Self::extract_thinking(&s)
                 };
@@ -202,6 +244,10 @@ impl Transformer for GlmTransformer {
         "glm"
     }
 
+    fn fresh_for_stream(&self) -> Option<Arc<dyn Transformer>> {
+        Some(Arc::new(Self::default()))
+    }
+
     fn transform_request(&self, mut request: Value) -> Result<Value> {
         let model = if let Some(obj) = request.as_object_mut() {
             let model = obj
@@ -241,17 +287,35 @@ impl Transformer for GlmTransformer {
     fn transform_response(&self, mut response: Value) -> Result<Value> {
         trace!(response = ?response, "Starting GLM transform");
 
+        // Chunks of one stream share an `id`; an absent id keeps the
+        // single shared slot so id-less streams behave as before.
+        let stream_key = response
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if let Some(choices) = response.get_mut("choices").and_then(|c| c.as_array_mut()) {
             for choice in choices {
                 if let Some(message) = choice.get_mut("message") {
-                    self.process_parent(message, false);
+                    self.process_parent(message, false, &stream_key);
                 }
                 if let Some(delta) = choice.get_mut("delta") {
-                    self.process_parent(delta, true);
+                    self.process_parent(delta, true, &stream_key);
+                }
+                // A finished stream releases its slot, so an unterminated
+                // `<think>` cannot leak into a later response with this id.
+                if choice
+                    .get("finish_reason")
+                    .is_some_and(|reason| !reason.is_null())
+                {
+                    self.stream_states
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&stream_key);
                 }
             }
         } else {
-            self.process_parent(&mut response, false);
+            self.process_parent(&mut response, false, &stream_key);
         }
 
         trace!(response = ?response, "Finished GLM transform");
@@ -474,5 +538,80 @@ Then, I recall the answer from my knowledge base.</think>";
         let message = &transformed["choices"][0]["message"];
         assert_eq!(message["content"], "");
         assert_eq!(message["reasoning_content"], "This is the reasoning.");
+    }
+
+    #[test]
+    fn interleaved_stream_ids_keep_think_state_separate() {
+        let transformer = GlmTransformer::default();
+
+        let secret = json!({
+            "id": "stream-1",
+            "choices": [{"delta": {"content": "<think>secret"}}]
+        });
+        let transformed_secret = transformer.transform_response(secret).unwrap();
+        let secret_delta = &transformed_secret["choices"][0]["delta"];
+        assert_eq!(secret_delta["reasoning_content"], "secret");
+        assert_eq!(secret_delta["content"], "");
+
+        let hello = json!({
+            "id": "stream-2",
+            "choices": [{"delta": {"content": "hello"}}]
+        });
+        let transformed_hello = transformer.transform_response(hello).unwrap();
+        let hello_delta = &transformed_hello["choices"][0]["delta"];
+        assert_eq!(hello_delta["content"], "hello");
+        assert!(hello_delta.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn finished_stream_inside_think_does_not_poison_next_stream() {
+        let transformer = GlmTransformer::default();
+
+        let truncated = json!({
+            "id": "stream-1",
+            "choices": [{
+                "delta": {"content": "<think>secret"},
+                "finish_reason": "stop"
+            }]
+        });
+        transformer.transform_response(truncated).unwrap();
+
+        let next = json!({
+            "id": "stream-1",
+            "choices": [{"delta": {"content": "hello"}}]
+        });
+        let transformed = transformer.transform_response(next).unwrap();
+        let delta = &transformed["choices"][0]["delta"];
+        assert_eq!(delta["content"], "hello");
+        assert!(delta.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn fresh_for_stream_and_clone_start_empty() {
+        let transformer = GlmTransformer::default();
+        let in_think = json!({
+            "id": "stream-1",
+            "choices": [{"delta": {"content": "<think>secret"}}]
+        });
+        transformer.transform_response(in_think).unwrap();
+
+        let fresh: Arc<dyn Transformer> = transformer.fresh_for_stream().expect("glm is stateful");
+        let hello = json!({
+            "id": "stream-1",
+            "choices": [{"delta": {"content": "hello"}}]
+        });
+        let transformed = fresh.transform_response(hello).unwrap();
+        let delta = &transformed["choices"][0]["delta"];
+        assert_eq!(delta["content"], "hello");
+        assert!(delta.get("reasoning_content").is_none());
+
+        let cloned = transformer.clone();
+        let transformed = cloned
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [{"delta": {"content": "hello"}}]
+            }))
+            .unwrap();
+        assert_eq!(transformed["choices"][0]["delta"]["content"], "hello");
     }
 }

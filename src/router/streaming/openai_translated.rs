@@ -12,7 +12,7 @@ use crate::metrics::{
     record_cost, record_throughput, record_ttft, record_usage, verify_token_usage,
     ActiveStreamGuard,
 };
-use crate::sse::StreamVerifyCtx;
+use crate::sse::{SseFrame, StreamVerifyCtx};
 use crate::transformer::TransformerChain;
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -20,7 +20,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::trace;
+use tracing::warn;
 
 // ============================================================================
 // Streaming Response Translation
@@ -94,6 +94,7 @@ pub async fn stream_response_translated(
     chain: TransformerChain,
 ) -> Response {
     let _model_name = model_name.to_string();
+    let chain = chain.fresh_for_stream();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(buffer_size);
     let active_stream_guard = ActiveStreamGuard::from_current_scope();
     let completion = crate::sse::take_stream_completion(
@@ -108,8 +109,6 @@ pub async fn stream_response_translated(
         let mut translation_state = StreamTranslationState::new();
         let mut accumulated_content = String::new();
         let mut accumulated_reasoning = String::new();
-        let mut trace_tool_slots = OpenAiToolSlotTracker::default();
-        let mut accumulated_tool_calls: Vec<(String, String, String)> = Vec::new();
         let mut input_tokens: u64 = 0;
         let mut output_tokens: u64 = 0;
         let mut cache_read_input_tokens: Option<u64> = None;
@@ -149,17 +148,32 @@ pub async fn stream_response_translated(
                 transport_error = true;
             },
             handle_frame: {
-                let json_str = frame.data.trim();
-                if json_str == "[DONE]" {
+                let original = frame.data.trim();
+                if original == "[DONE]" {
                     saw_openai_terminal = true;
                     continue;
                 }
-                if json_str.is_empty() {
+                if original.is_empty() {
                     continue;
                 }
+                // Transformers run before any frame reaches the client.
+                let transformed = chain.apply_frame_str(original, serde_json::Value::is_object);
+                let json_str = transformed.as_str();
 
                 // Try to parse as OpenAI stream chunk
-                if let Ok(chunk) = serde_json::from_str::<OpenAIStreamChunk>(json_str) {
+                let parsed = match serde_json::from_str::<OpenAIStreamChunk>(json_str) {
+                    Ok(chunk) => Some(chunk),
+                    Err(_) if json_str == original => None,
+                    // A transformer produced something that is no longer a
+                    // valid chunk: fall back to the untransformed frame.
+                    Err(_) => serde_json::from_str::<OpenAIStreamChunk>(original)
+                        .map(|chunk| {
+                            warn!("transformed streaming frame is not an OpenAI chunk; forwarding original frame");
+                            chunk
+                        })
+                        .ok(),
+                };
+                if let Some(chunk) = parsed {
                     // Accumulate usage info
                     if let Some(ref usage) = chunk.usage {
                         input_tokens = usage.prompt_tokens;
@@ -188,7 +202,11 @@ pub async fn stream_response_translated(
                     last_token_time = Some(std::time::Instant::now());
 
                     for event in events {
-                        let event_json = serde_json::to_string(&event).unwrap_or_default();
+                        let original_event = serde_json::to_string(&event).unwrap_or_default();
+                        let event_json =
+                            chain.apply_frame_str(&original_event, |frame| {
+                                frame.get("type").is_some_and(serde_json::Value::is_string)
+                            });
                         let sse_data =
                             format!("event: {}\ndata: {}\n\n", event.event_type, event_json);
 
@@ -205,33 +223,23 @@ pub async fn stream_response_translated(
                         if let Some(ref reasoning) = choice.delta.reasoning_content {
                             accumulated_reasoning.push_str(reasoning);
                         }
-                        if let Some(ref tool_calls) = choice.delta.tool_calls {
-                            for tc in tool_calls {
-                                let idx = trace_tool_slots.resolve(tc.index, tc.id.as_deref());
-                                while accumulated_tool_calls.len() <= idx {
-                                    accumulated_tool_calls.push((
-                                        String::new(),
-                                        String::new(),
-                                        String::new(),
-                                    ));
-                                }
-                                if let Some(ref id) = tc.id {
-                                    accumulated_tool_calls[idx].0.clone_from(id);
-                                }
-                                if let Some(ref func) = tc.function {
-                                    if let Some(ref name) = func.name {
-                                        accumulated_tool_calls[idx].1.clone_from(name);
-                                    }
-                                    if let Some(ref args) = func.arguments {
-                                        accumulated_tool_calls[idx].2.push_str(args);
-                                    }
-                                }
-                            }
-                        }
                     }
                 } else {
-                    // Pass through frames that don't parse as OpenAI chunks.
-                    let sse_data = frame.to_sse_string();
+                    // Pass through frames that don't parse as OpenAI chunks,
+                    // keeping the transformed JSON when a transformer
+                    // produced one.
+                    let sse_data =
+                        if json_str != original
+                            && serde_json::from_str::<serde_json::Value>(json_str).is_ok()
+                        {
+                            SseFrame {
+                                event: frame.event.clone(),
+                                data: json_str.to_string(),
+                            }
+                            .to_sse_string()
+                        } else {
+                            frame.to_sse_string()
+                        };
                     if !send_sse_payload_passthrough(&tx, Bytes::from(sse_data), &mut pump).await {
                         break;
                     }
@@ -259,42 +267,6 @@ pub async fn stream_response_translated(
             cache_creation_input_tokens: None,
             reasoning_tokens,
         });
-
-        if !chain.is_empty() {
-            let mut content_blocks = Vec::new();
-            if !accumulated_content.is_empty() {
-                content_blocks.push(serde_json::json!({
-                    "type": "text",
-                    "text": accumulated_content
-                }));
-            }
-            for (id, name, arguments) in &accumulated_tool_calls {
-                let input = serde_json::from_str::<serde_json::Value>(arguments)
-                    .unwrap_or_else(|_| serde_json::json!({"raw_arguments": arguments}));
-                content_blocks.push(serde_json::json!({
-                    "type": "tool_use",
-                    "id": id,
-                    "name": name,
-                    "input": input
-                }));
-            }
-
-            let resp_value = serde_json::json!({
-                "content": content_blocks,
-                "usage": {
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens
-                }
-            });
-
-            // This aggregate exists only for tracing, so external plugins are
-            // skipped: spawning a process to produce a discarded result costs
-            // latency and the plugin never sees an aggregated stream document.
-            if let Ok(transformed) = chain.apply_response_frame(resp_value) {
-                trace!(transformed_response = %serde_json::to_string(&transformed).unwrap_or_default(),
-                       "streaming response transformed");
-            }
-        }
 
         // OpenAI-compatible streams may omit the final usage chunk, leaving
         // input_tokens == 0 (translated Anthropic→OpenAI requests do not set

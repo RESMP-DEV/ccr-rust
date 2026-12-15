@@ -25,6 +25,7 @@ pub async fn stream_anthropic_response_with_tracking(
     mut verify_ctx: StreamVerifyCtx,
     chain: TransformerChain,
 ) -> Response {
+    let chain = chain.fresh_for_stream();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(buffer_size);
     let tier_name = verify_ctx.tier_name.clone();
     let local_estimate = verify_ctx.local_estimate;
@@ -141,23 +142,15 @@ pub async fn stream_anthropic_response_with_tracking(
                     }
                 }
 
-                // Apply in-process response transformers if the
-                // chain is not empty. External plugins are
-                // skipped per frame; see `apply_response_frame`.
-                let output_frame = if !chain.is_empty() {
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) {
-                        if let Ok(transformed) = chain.apply_response_frame(value) {
-                            serde_json::to_string(&transformed)
-                                .unwrap_or_else(|_| json_str.to_string())
-                        } else {
-                            json_str.to_string()
-                        }
-                    } else {
-                        json_str.to_string()
-                    }
-                } else {
-                    json_str.to_string()
-                };
+                // Apply in-process response transformers if the chain is
+                // not empty. External plugins are skipped per frame; see
+                // `apply_frame_str` for the on_error fallback semantics.
+                let output_frame = chain.apply_frame_str(json_str, |frame| {
+                    frame
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                });
 
                 // Reconstruct SSE frame. `to_sse_string` prefixes every line
                 // of a multi-line payload with `data: `, so a recovered

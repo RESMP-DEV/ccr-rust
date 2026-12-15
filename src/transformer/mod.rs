@@ -13,6 +13,9 @@ pub use external::{ExternalTransformer, PluginStageError};
 mod plugin_catalog;
 pub use plugin_catalog::{resolve_plugins, PluginSource, ResolvedPlugin};
 
+#[cfg(test)]
+mod tests;
+
 use crate::config::{PluginsConfig, TransformerEntry};
 use crate::transform::glm::GlmTransformer;
 use crate::transform::kimi::KimiTransformer;
@@ -24,7 +27,7 @@ use anyhow::Result;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 // ============================================================================
 // Transformer Trait
@@ -68,6 +71,12 @@ pub trait Transformer: Send + Sync {
     /// spawning a process per frame would multiply latency by the frame count.
     fn is_external(&self) -> bool {
         false
+    }
+
+    /// Return a copy with empty per-stream state, or `None` when this
+    /// transformer is stateless and safe to share between concurrent streams.
+    fn fresh_for_stream(&self) -> Option<Arc<dyn Transformer>> {
+        None
     }
 
     /// Whether a failure rejects the whole request (`on_error: "fail"`).
@@ -295,6 +304,48 @@ impl TransformerChain {
         Ok(response)
     }
 
+    /// Apply in-process response transformers to one serialized streaming
+    /// frame. External plugins are skipped (`apply_response_frame`); a failing
+    /// transformer, or a transformed frame `valid` rejects, only logs a
+    /// warning and the original frame is forwarded, so an in-flight stream is
+    /// never torn down (`on_error` semantics).
+    pub fn apply_frame_str(&self, original: &str, valid: impl Fn(&Value) -> bool) -> String {
+        if self.is_empty() {
+            return original.to_string();
+        }
+        let transformed = serde_json::from_str::<Value>(original)
+            .ok()
+            .and_then(|value| self.apply_response_frame(value).ok())
+            .filter(|frame| valid(frame));
+        match transformed {
+            Some(transformed) => {
+                serde_json::to_string(&transformed).unwrap_or_else(|_| original.to_string())
+            }
+            None => {
+                warn!(
+                    "transformer failed or malformed a streaming frame; forwarding original frame"
+                );
+                original.to_string()
+            }
+        }
+    }
+
+    /// Copy the chain with fresh per-stream state, so streams sharing one
+    /// registry never share a transformer's parse position.
+    pub fn fresh_for_stream(&self) -> Self {
+        Self {
+            transformers: self
+                .transformers
+                .iter()
+                .map(|transformer| {
+                    transformer
+                        .fresh_for_stream()
+                        .unwrap_or_else(|| transformer.clone())
+                })
+                .collect(),
+        }
+    }
+
     /// Whether any transformer in the chain rejects the whole request on
     /// failure. Callers use this to refuse fallbacks that would return
     /// untransformed content.
@@ -437,9 +488,15 @@ impl TransformerRegistry {
         self.transformers.insert(name.to_string(), transformer);
     }
 
-    /// Look up a transformer by name.
+    /// Look up a transformer by name. A stateful transformer is returned
+    /// with fresh stream state rather than the registry's shared instance.
     pub fn get(&self, name: &str) -> Option<Arc<dyn Transformer>> {
-        self.transformers.get(name).cloned()
+        let transformer = self.transformers.get(name)?;
+        Some(
+            transformer
+                .fresh_for_stream()
+                .unwrap_or_else(|| transformer.clone()),
+        )
     }
 
     /// Create a transformer with options.
@@ -499,6 +556,7 @@ impl TransformerRegistry {
                     }
                 });
             if let Some(transformer) = transformer {
+                let transformer = transformer.fresh_for_stream().unwrap_or(transformer);
                 chain = chain.with_transformer(transformer);
             } else {
                 tracing::warn!(name = entry.name(), "transformer not found, skipping");
@@ -548,10 +606,3 @@ pub(crate) mod uuid_nopanic {
         COUNTER.fetch_add(1, Ordering::Relaxed)
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
-
-#[cfg(test)]
-mod tests;
