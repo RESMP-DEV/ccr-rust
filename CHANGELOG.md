@@ -65,6 +65,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refreshed `docs/dependency-security.md` and `docs/quality-matrix.md`
   accordingly.
 
+- Fixed `maxtoken` transformer option handling and bare-entry defaults:
+  `TransformerRegistry::create_with_options("maxtoken", ...)` now honors
+  `only_if_missing` (preserving any existing `max_tokens` instead of clamping
+  higher client limits down) and `override_if_higher` (`true` raises only when
+  configured is higher; `false` always sets the configured value; omitted
+  preserves legacy capping), and bare `"maxtoken"` entries in `build_chain`
+  instantiate with the 65536-token default instead of being skipped.
+- Fixed `openai-to-anthropic` non-streaming response handling so already
+  Anthropic-shaped responses (lacking `choices` and carrying a `content` array)
+  pass through unchanged rather than failing.
+- Wired `TransformerRegistry::validate_entries` into `Config::from_file`
+  validation (`ccr-rust validate`, `start`, and `doctor`) across provider and
+  model-override transformer lists (including configured/drop-in plugins), so
+  unknown transformer names fail configuration validation instead of silently
+  skipping at runtime.
+- Removed the unwired duplicate `src/transform/deepseek.rs` and
+  `src/transform/maxtoken.rs` implementations and repointed tests at the
+  registered `ccr_rust::transformer` implementations.
+
 - Added observability and a compaction default to dynamic reasoning
   modulation. Every per-attempt policy evaluation now increments
   `ccr_reasoning_policy_evaluations_total` with bounded `tier`, `protocol`,

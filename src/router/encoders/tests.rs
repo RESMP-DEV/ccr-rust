@@ -3,11 +3,11 @@
 use super::*;
 use crate::config::{Provider, ProviderProtocol};
 use crate::router::types::{AnthropicRequest, InboundPassthrough, Message, ThoughtSignatureCache};
-use crate::transform::deepseek::DeepSeekTransformer;
 use crate::transform::glm::GlmTransformer;
-use crate::transform::maxtoken::MaxTokenTransformer;
 use crate::transform::toolcompress::{CompressionLevel, ToolCompressTransformer};
-use crate::transformer::{PluginStageError, Transformer, TransformerChain};
+use crate::transformer::{
+    DeepSeekTransformer, MaxTokenTransformer, PluginStageError, Transformer, TransformerChain,
+};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
@@ -77,8 +77,7 @@ async fn openai_chat_maxtoken_preserves_openai_fields_and_caps_limits() {
         ProviderProtocol::Openai,
     );
     let cache = ThoughtSignatureCache::new();
-    let chain =
-        TransformerChain::new().with_transformer(Arc::new(MaxTokenTransformer::new(1024, false)));
+    let chain = TransformerChain::new().with_transformer(Arc::new(MaxTokenTransformer::new(1024)));
 
     let mut request = base_anthropic_request(
         "openai,gpt-5.4",
@@ -635,8 +634,7 @@ async fn responses_encoder_rejects_native_payload_with_nonempty_chain() {
         ProviderProtocol::Responses,
     );
     let cache = ThoughtSignatureCache::new();
-    let chain =
-        TransformerChain::new().with_transformer(Arc::new(MaxTokenTransformer::new(512, false)));
+    let chain = TransformerChain::new().with_transformer(Arc::new(MaxTokenTransformer::new(512)));
     let request = base_anthropic_request(
         "meta,muse-spark",
         vec![Message {

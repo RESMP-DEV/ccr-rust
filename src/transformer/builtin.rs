@@ -311,11 +311,53 @@ impl Transformer for ToolUseTransformer {
 #[derive(Debug, Clone)]
 pub struct MaxTokenTransformer {
     max_tokens: u32,
+    only_if_missing: bool,
+    override_if_higher: Option<bool>,
 }
 
 impl MaxTokenTransformer {
+    /// Create a transformer with the legacy capping behavior: lower an
+    /// existing value down to the configured limit, fill in a missing value.
     pub fn new(max_tokens: u32) -> Self {
-        Self { max_tokens }
+        Self {
+            max_tokens,
+            only_if_missing: false,
+            override_if_higher: None,
+        }
+    }
+
+    /// Create an option-configured transformer.
+    ///
+    /// - `only_if_missing`: never touch an existing `max_tokens`.
+    /// - `override_if_higher`: `Some(true)` replaces only lower values,
+    ///   `Some(false)` always sets the configured value, and omission keeps
+    ///   the legacy capping behavior.
+    pub fn with_options(
+        max_tokens: u32,
+        only_if_missing: bool,
+        override_if_higher: Option<bool>,
+    ) -> Self {
+        Self {
+            max_tokens,
+            only_if_missing,
+            override_if_higher,
+        }
+    }
+
+    /// Build from the config options object, defaulting to 65536 tokens.
+    pub fn from_options(options: &serde_json::Value) -> Self {
+        Self::with_options(
+            options
+                .get("max_tokens")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(u64::from(u32::MAX)) as u32)
+                .unwrap_or(65536),
+            options
+                .get("only_if_missing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            options.get("override_if_higher").and_then(|v| v.as_bool()),
+        )
     }
 }
 
@@ -325,18 +367,26 @@ impl Transformer for MaxTokenTransformer {
     }
 
     fn transform_request(&self, mut request: Value) -> Result<Value> {
-        // Cap max_tokens if present
-        if let Some(max_tokens) = request.get_mut("max_tokens") {
-            if let Some(current) = max_tokens.as_u64() {
-                if current > self.max_tokens as u64 {
+        match request.get_mut("max_tokens") {
+            None | Some(Value::Null) => {
+                request
+                    .as_object_mut()
+                    .map(|obj| obj.insert("max_tokens".to_string(), self.max_tokens.into()));
+            }
+            Some(_max_tokens) if self.only_if_missing => {}
+            Some(max_tokens) => {
+                let configured = u64::from(self.max_tokens);
+                let should_set = match self.override_if_higher {
+                    Some(true) => {
+                        !matches!(max_tokens.as_u64(), Some(current) if current >= configured)
+                    }
+                    Some(false) => true,
+                    None => matches!(max_tokens.as_u64(), Some(current) if current > configured),
+                };
+                if should_set {
                     *max_tokens = Value::Number(serde_json::Number::from(self.max_tokens));
                 }
             }
-        } else {
-            // Add max_tokens if not present
-            request
-                .as_object_mut()
-                .map(|obj| obj.insert("max_tokens".to_string(), self.max_tokens.into()));
         }
         Ok(request)
     }

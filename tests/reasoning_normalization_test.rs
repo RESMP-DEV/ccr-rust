@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Integration tests for unified reasoning normalization.
 
-use ccr_rust::transform::{
-    DeepSeekTransformer, GlmTransformer, KimiTransformer, MinimaxTransformer,
-};
+use ccr_rust::transform::{GlmTransformer, KimiTransformer, MinimaxTransformer};
+use ccr_rust::transformer::DeepSeekTransformer;
 use serde_json::json;
 
 mod common {

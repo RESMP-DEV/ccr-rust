@@ -382,16 +382,7 @@ impl Config {
         validate_client_credentials(&value, &expansion_failures, allow_unexpanded_credentials)?;
         let file: ConfigFile =
             serde_json::from_value(value).context("Failed to parse config JSON")?;
-        validate_client_listener(&file)?;
-        validate_provider_contracts(&file.providers)?;
-        validate_model_aliases(&file.router, &file.providers)?;
-        validate_retry_sweeps(&file.router)?;
-        validate_retry_budget(&file.router)?;
-        validate_request_deadline(&file.router, &file.providers)?;
-        validate_hedging(&file.router, &file.plugins)?;
-        validate_tier_order_conflicts(&file.router)?;
-        validate_direct_routing_conflicts(&file.router)?;
-        file.plugins.validate()?;
+        validate_parsed_config(&file)?;
 
         let http_client = match existing_client {
             Some(client) => client,
