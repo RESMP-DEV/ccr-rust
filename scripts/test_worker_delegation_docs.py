@@ -3,14 +3,22 @@
 
 from __future__ import annotations
 
-import sys
+import importlib.util
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ccr_worker_usage as worker_usage
-
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_launcher_commands() -> frozenset[str]:
+    """Load LAUNCHER_COMMANDS directly from scripts/ccr_worker_usage.py."""
+    module_path = Path(__file__).resolve().with_name("ccr_worker_usage.py")
+    spec = importlib.util.spec_from_file_location("ccr_worker_usage", module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return frozenset(getattr(module, "LAUNCHER_COMMANDS"))
 
 
 class WorkerDelegationDocumentationTests(unittest.TestCase):
@@ -269,7 +277,7 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
         self.assertIn("the parent keeps the decision", section)
 
     def test_parent_sessions_description_covers_every_launcher_command(self) -> None:
-        launchers = sorted(worker_usage.LAUNCHER_COMMANDS)
+        launchers = sorted(_load_launcher_commands())
         self.assertIn("agy-ccr-worker", launchers)
         guide = self.section("docs/worker-inspection.md", "## Worker invocation and usage")
         self.assertIn("LAUNCHER_COMMANDS", guide)
