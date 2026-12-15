@@ -13,6 +13,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Fixed the streaming think-tag parse position, the fallback of a rejected
+  streaming frame, and the per-stream state snapshots:
+  - `ThinkTagTransformer` now emits the visible text that precedes a `<`
+    before it handles the tag, the partial tag, or the literal `<` branch,
+    so text such as `before <think>x</think>after` or `a < b` is no longer
+    dropped.
+  - The held-back text of a stream is flushed on the terminal frames
+    (`finish_reason`, `content_block_stop`, `message_stop`) when the stream
+    is not inside a thinking block; text held inside a thinking block stays
+    dropped.
+  - The parse position of an Anthropic content block is keyed by the content
+    block index and released on `content_block_stop`, so two blocks of one
+    message no longer share the held-back text or the thinking state.
+  - The OpenAI and GLM stream state is keyed by the `index` of the choice
+    (with the array position as the fallback for a chunk without an index),
+    so reordered or sparse choice indexes no longer mix the state of two
+    choices.
+  - The OpenAI-protocol stream falls back to the untransformed frame when a
+    transformed frame no longer parses as an OpenAI chunk, and rolls the
+    mutated transformer state back with it, so a frame the client never
+    receives cannot advance the parse position of a stateful transformer.
+  - A frame snapshot now covers only the stream keys the frame touches
+    instead of cloning and replacing the whole per-stream state map.
+
 - Added OpenRabbit to the local anomaly scan. The scanner now probes the
   OpenRabbit listener on `127.0.0.1:8791` at `/healthz`, reads the OpenRabbit
   job queue from `~/.local/state/openrabbit/openrabbit.sqlite3` in

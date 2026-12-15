@@ -157,25 +157,33 @@ pub async fn stream_response_translated(
                     continue;
                 }
                 // Transformers run before any frame reaches the client.
-                let transformed = chain.apply_frame_str(original, serde_json::Value::is_object);
-                let json_str = transformed.as_str();
+                // The rollback handle keeps the mutated transformer state
+                // uncommitted until the frame is known to be usable.
+                let (mut transformed, rollback) = chain.apply_frame_str_tracked(original);
 
                 // Try to parse as OpenAI stream chunk
-                let parsed = match serde_json::from_str::<OpenAIStreamChunk>(json_str) {
+                let parsed = match serde_json::from_str::<OpenAIStreamChunk>(&transformed) {
                     Ok(chunk) => Some(chunk),
-                    Err(_) if json_str == original => None,
+                    Err(_) if transformed == original => None,
                     // A transformer produced something that is no longer a
-                    // valid chunk: fall back to the untransformed frame.
-                    Err(_) => serde_json::from_str::<OpenAIStreamChunk>(original)
-                        .map(|chunk| {
+                    // valid chunk: roll the mutated transformer state back
+                    // and fall back to the untransformed frame, so a frame
+                    // the client never sees cannot advance the parse
+                    // position of a stateful transformer.
+                    Err(_) => match serde_json::from_str::<OpenAIStreamChunk>(original) {
+                        Ok(chunk) => {
+                            rollback.rollback();
+                            transformed = original.to_string();
                             debug!(
                                 "transformed streaming frame is not an OpenAI chunk; \
                                  forwarding original frame"
                             );
-                            chunk
-                        })
-                        .ok(),
+                            Some(chunk)
+                        }
+                        Err(_) => None,
+                    },
                 };
+                let json_str = transformed.as_str();
                 if let Some(chunk) = parsed {
                     // Accumulate usage info
                     if let Some(ref usage) = chunk.usage {

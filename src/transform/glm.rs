@@ -79,6 +79,35 @@ impl StreamStates {
         self.states.remove(id);
         self.order.retain(|key| key != id);
     }
+
+    /// Snapshot the state of the given keys only.
+    ///
+    /// A key that has no state yet is remembered as absent, so restoring the
+    /// snapshot removes the state the frame created.
+    fn snapshot_keys(&self, keys: &[String]) -> Vec<(String, Option<StreamState>)> {
+        keys.iter()
+            .map(|key| (key.clone(), self.states.get(key).cloned()))
+            .collect()
+    }
+
+    /// Restore the state of the given keys, leaving every other stream
+    /// untouched.
+    fn restore_keys(&mut self, entries: Vec<(String, Option<StreamState>)>) {
+        for (key, state) in entries {
+            match state {
+                Some(state) => {
+                    self.states.insert(key.clone(), state);
+                    if !self.order.contains(&key) {
+                        self.order.push_back(key);
+                    }
+                }
+                None => {
+                    self.states.remove(&key);
+                    self.order.retain(|entry| entry != &key);
+                }
+            }
+        }
+    }
 }
 
 /// Namespace used for responses whose `id` is missing, empty, or not a
@@ -177,6 +206,32 @@ impl GlmTransformer {
         (clean, reasoning_opt)
     }
 
+    /// Keys of the streams a frame touches.
+    ///
+    /// Only these keys are snapshotted for a frame, so a rollback never
+    /// clones or replaces the state of unrelated streams.
+    fn frame_keys(frame: &Value) -> Vec<String> {
+        let stream_id = frame
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(UNKEYED_STREAM);
+        let Some(choices) = frame.get("choices").and_then(Value::as_array) else {
+            return vec![format!("{stream_id}:0")];
+        };
+        choices
+            .iter()
+            .enumerate()
+            .map(|(position, choice)| {
+                let index = choice
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(position as u64);
+                format!("{stream_id}:{index}")
+            })
+            .collect()
+    }
+
     fn process_parent(&self, parent: &mut Value, is_streaming_delta: bool, stream_key: &str) {
         let Some(obj) = parent.as_object_mut() else {
             return;
@@ -260,23 +315,27 @@ impl Transformer for GlmTransformer {
         Some(Arc::new(Self::default()))
     }
 
-    fn snapshot_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+    fn snapshot_state(&self, frame: &Value) -> Option<Box<dyn std::any::Any + Send>> {
+        let keys = Self::frame_keys(frame);
+        if keys.is_empty() {
+            return None;
+        }
         let states = self
             .stream_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(Box::new(states.clone()))
+        Some(Box::new(states.snapshot_keys(&keys)))
     }
 
     fn restore_state(&self, snapshot: Box<dyn std::any::Any + Send>) {
-        let Ok(states) = snapshot.downcast::<StreamStates>() else {
+        let Ok(entries) = snapshot.downcast::<Vec<(String, Option<StreamState>)>>() else {
             return;
         };
         let mut guard = self
             .stream_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = *states;
+        guard.restore_keys(*entries);
     }
 
     fn transform_request(&self, mut request: Value) -> Result<Value> {
@@ -327,7 +386,14 @@ impl Transformer for GlmTransformer {
             .unwrap_or(UNKEYED_STREAM)
             .to_string();
         if let Some(choices) = response.get_mut("choices").and_then(|c| c.as_array_mut()) {
-            for (index, choice) in choices.iter_mut().enumerate() {
+            for (position, choice) in choices.iter_mut().enumerate() {
+                // The choice index identifies the stream of that choice; the
+                // array position is only the fallback for a chunk that
+                // carries no index.
+                let index = choice
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(position as u64);
                 let stream_key = format!("{stream_id}:{index}");
                 if let Some(message) = choice.get_mut("message") {
                     self.process_parent(message, false, &stream_key);
@@ -732,5 +798,78 @@ Then, I recall the answer from my knowledge base.</think>";
             }))
             .unwrap();
         assert_eq!(transformed["choices"][0]["delta"]["content"], "hello");
+    }
+
+    #[test]
+    fn glm_keys_the_stream_state_by_the_choice_index() {
+        let transformer = GlmTransformer::default();
+
+        // The choices of the first frame are reordered: the choice with index
+        // 0 is the second entry of the array.
+        let first = transformer
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [
+                    {"index": 1, "delta": {"content": "<think>hidden"}},
+                    {"index": 0, "delta": {"content": "visible"}}
+                ]
+            }))
+            .unwrap();
+        assert_eq!(first["choices"][1]["delta"]["content"], "visible");
+        assert!(first["choices"][1]["delta"]
+            .get("reasoning_content")
+            .is_none());
+
+        // The next frame continues choice 0, which never entered a thinking
+        // block.
+        let second = transformer
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [{"index": 0, "delta": {"content": "tail"}}]
+            }))
+            .unwrap();
+        assert_eq!(
+            second["choices"][0]["delta"]["content"], "tail",
+            "the choice index was ignored and the states of two choices were mixed"
+        );
+        assert!(second["choices"][0]["delta"]
+            .get("reasoning_content")
+            .is_none());
+    }
+
+    #[test]
+    fn glm_snapshot_covers_only_the_touched_stream() {
+        let transformer = GlmTransformer::default();
+
+        // The first stream enters a thinking block.
+        transformer
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [{"index": 0, "delta": {"content": "<think>hidden"}}]
+            }))
+            .unwrap();
+
+        // A snapshot of another stream must not carry the state of the first
+        // one.
+        let snapshot = transformer
+            .snapshot_state(&json!({
+                "id": "stream-2",
+                "choices": [{"index": 0, "delta": {"content": "other"}}]
+            }))
+            .expect("the transformer snapshots its state");
+        transformer.restore_state(snapshot);
+
+        // The state of the first stream survived the restore, so its text is
+        // still treated as reasoning content.
+        let observed = transformer
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [{"index": 0, "delta": {"content": "tail"}}]
+            }))
+            .unwrap();
+        assert_eq!(
+            observed["choices"][0]["delta"]["content"], "",
+            "the state of an untouched stream was replaced by the snapshot"
+        );
     }
 }

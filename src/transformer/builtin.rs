@@ -620,6 +620,64 @@ impl ThinkTagStates {
         }
         self.states.entry(key.to_string()).or_default()
     }
+
+    /// Release the held-back text of one stream.
+    ///
+    /// Text held inside a thinking block is dropped together with the block.
+    /// The state of the stream is released either way, so a finished block
+    /// cannot leak its parse position into the next one.
+    fn take_pending(&mut self, key: &str) -> Option<String> {
+        let state = self.states.remove(key)?;
+        self.order.retain(|entry| entry != key);
+        if state.in_think {
+            None
+        } else {
+            Some(state.pending)
+        }
+    }
+
+    /// Release the held-back text of every stream whose key starts with
+    /// `prefix`.
+    fn take_pending_with_prefix(&mut self, prefix: &str) -> Vec<String> {
+        let keys: Vec<String> = self
+            .states
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect();
+        keys.iter()
+            .filter_map(|key| self.take_pending(key))
+            .collect()
+    }
+
+    /// Snapshot the state of the given keys only.
+    ///
+    /// A key that has no state yet is remembered as absent, so restoring the
+    /// snapshot removes the state the frame created.
+    fn snapshot_keys(&self, keys: &[String]) -> Vec<(String, Option<ThinkTagState>)> {
+        keys.iter()
+            .map(|key| (key.clone(), self.states.get(key).cloned()))
+            .collect()
+    }
+
+    /// Restore the state of the given keys, leaving every other stream
+    /// untouched.
+    fn restore_keys(&mut self, entries: Vec<(String, Option<ThinkTagState>)>) {
+        for (key, state) in entries {
+            match state {
+                Some(state) => {
+                    self.states.insert(key.clone(), state);
+                    if !self.order.contains(&key) {
+                        self.order.push_back(key);
+                    }
+                }
+                None => {
+                    self.states.remove(&key);
+                    self.order.retain(|entry| entry != &key);
+                }
+            }
+        }
+    }
 }
 
 /// Longest suffix of `text` that is a prefix of `token`.
@@ -679,6 +737,10 @@ fn strip_think_tags_streaming(state: &mut ThinkTagState, chunk: &str) -> String 
         };
         let open_at = cursor + rel_open;
         let tail = &input[open_at..];
+
+        // Text before the `<` is visible content: it is never held back and
+        // never dropped, no matter which branch handles the `<` below.
+        out.push_str(&input[cursor..open_at]);
 
         if let Some((open, close)) = THINK_TAG_PAIRS
             .iter()
@@ -757,23 +819,27 @@ impl Transformer for ThinkTagTransformer {
         Some(Arc::new(Self::default()))
     }
 
-    fn snapshot_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+    fn snapshot_state(&self, frame: &Value) -> Option<Box<dyn std::any::Any + Send>> {
+        let keys = self.frame_keys(frame);
+        if keys.is_empty() {
+            return None;
+        }
         let states = self
             .states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(Box::new(states.clone()))
+        Some(Box::new(states.snapshot_keys(&keys)))
     }
 
     fn restore_state(&self, snapshot: Box<dyn std::any::Any + Send>) {
-        let Ok(states) = snapshot.downcast::<ThinkTagStates>() else {
+        let Ok(entries) = snapshot.downcast::<Vec<(String, Option<ThinkTagState>)>>() else {
             return;
         };
         let mut guard = self
             .states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = *states;
+        guard.restore_keys(*entries);
     }
 
     fn transform_response(&self, mut response: Value) -> Result<Value> {
@@ -806,7 +872,7 @@ impl Transformer for ThinkTagTransformer {
             == Some("text_delta");
 
         if is_text_delta || frame_type == "content_block_start" {
-            let key = self.anthropic_key();
+            let key = self.anthropic_key(response.get("index").and_then(Value::as_u64));
             let mut states = self
                 .states
                 .lock()
@@ -815,6 +881,30 @@ impl Transformer for ThinkTagTransformer {
                 strip_anthropic_delta_streaming(&mut response, &key, &mut states);
             } else {
                 strip_anthropic_block_start(&mut response, &key, &mut states);
+            }
+            return Ok(response);
+        }
+
+        // A finished block or message ends the stream of that block: the
+        // held-back text is flushed (unless it is inside a thinking block,
+        // which stays dropped) and the parse position is released.
+        if frame_type == "content_block_stop" || frame_type == "message_stop" {
+            let flushed = {
+                let mut states = self
+                    .states
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let prefix = self.anthropic_prefix();
+                if frame_type == "content_block_stop" {
+                    let key = self.anthropic_key(response.get("index").and_then(Value::as_u64));
+                    states.take_pending(&key).into_iter().collect::<Vec<_>>()
+                } else {
+                    states.take_pending_with_prefix(&prefix)
+                }
+            };
+            let text = flushed.concat();
+            if !text.is_empty() {
+                response["text"] = Value::String(text);
             }
             return Ok(response);
         }
@@ -830,10 +920,28 @@ impl Transformer for ThinkTagTransformer {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(choices) = response.get_mut("choices").and_then(Value::as_array_mut) {
-                for (index, choice) in choices.iter_mut().enumerate() {
+                for (position, choice) in choices.iter_mut().enumerate() {
+                    // The choice index identifies the stream of that choice;
+                    // the array position is only the fallback for a chunk
+                    // that carries no index.
+                    let index = choice
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(position as u64);
                     strip_think_tags_openai(choice.get_mut("message"), true);
                     let key = format!("openai:{id}:{index}");
                     strip_openai_delta_streaming(choice.get_mut("delta"), &key, &mut states);
+                    // A finished choice ends its stream: the held-back text
+                    // is flushed into the terminal frame unless it is inside
+                    // a thinking block, which stays dropped.
+                    if choice
+                        .get("finish_reason")
+                        .is_some_and(|reason| !reason.is_null())
+                    {
+                        if let Some(text) = states.take_pending(&key) {
+                            append_choice_content(choice, &text);
+                        }
+                    }
                 }
             }
             return Ok(response);
@@ -857,8 +965,8 @@ impl Transformer for ThinkTagTransformer {
 }
 
 impl ThinkTagTransformer {
-    /// Key of the Anthropic event stream currently being processed.
-    fn anthropic_key(&self) -> String {
+    /// Prefix of the Anthropic event stream currently being processed.
+    fn anthropic_prefix(&self) -> String {
         let guard = self
             .anthropic_stream_id
             .lock()
@@ -866,6 +974,81 @@ impl ThinkTagTransformer {
         match guard.as_deref() {
             Some(id) => format!("anthropic:{id}"),
             None => "anthropic:default".to_string(),
+        }
+    }
+
+    /// Key of the Anthropic event stream and content block.
+    ///
+    /// Every content block of a message has its own parse position, so two
+    /// blocks of one message never share the held-back text or the thinking
+    /// state.
+    fn anthropic_key(&self, index: Option<u64>) -> String {
+        let prefix = self.anthropic_prefix();
+        match index {
+            Some(index) => format!("{prefix}:{index}"),
+            None => prefix,
+        }
+    }
+
+    /// Keys of the streams a frame touches.
+    ///
+    /// Only these keys are snapshotted for a frame, so a rollback never
+    /// clones or replaces the state of unrelated streams.
+    fn frame_keys(&self, frame: &Value) -> Vec<String> {
+        let frame_type = frame
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(
+            frame_type,
+            "text_delta" | "content_block_start" | "content_block_stop"
+        ) {
+            return vec![self.anthropic_key(frame.get("index").and_then(Value::as_u64))];
+        }
+        if frame_type == "message_stop" {
+            let prefix = self.anthropic_prefix();
+            let states = self
+                .states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return states
+                .states
+                .keys()
+                .filter(|key| key.starts_with(&prefix))
+                .cloned()
+                .collect();
+        }
+        let id = frame.get("id").and_then(Value::as_str).unwrap_or_default();
+        let Some(choices) = frame.get("choices").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        choices
+            .iter()
+            .enumerate()
+            .map(|(position, choice)| {
+                let index = choice
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(position as u64);
+                format!("openai:{id}:{index}")
+            })
+            .collect()
+    }
+}
+
+/// Append flushed text to the delta content of one OpenAI choice.
+fn append_choice_content(choice: &mut Value, text: &str) {
+    let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut) else {
+        return;
+    };
+    match delta.get("content") {
+        Some(Value::String(existing)) => {
+            let mut merged = existing.clone();
+            merged.push_str(text);
+            delta.insert("content".to_string(), Value::String(merged));
+        }
+        _ => {
+            delta.insert("content".to_string(), Value::String(text.to_string()));
         }
     }
 }

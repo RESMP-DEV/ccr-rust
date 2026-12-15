@@ -819,3 +819,244 @@ fn deepseek_returns_request_without_messages_unchanged() {
     let result = transformer.transform_request(non_array_messages).unwrap();
     assert_eq!(result, serde_json::json!({"messages": "not-an-array"}));
 }
+
+// ---------------------------------------------------------------------------
+// Streaming parse position: visible text, per-block state, end-of-stream
+// flush, and per-key snapshots.
+// ---------------------------------------------------------------------------
+
+/// Collect the delta content of every OpenAI streaming frame.
+fn collect_openai_delta(transformer: &ThinkTagTransformer, frames: &[Value]) -> String {
+    let mut output = String::new();
+    for frame in frames {
+        let transformed = transformer.transform_response(frame.clone()).unwrap();
+        if let Some(content) = transformed["choices"][0]["delta"]["content"].as_str() {
+            output.push_str(content);
+        }
+    }
+    output
+}
+
+#[test]
+fn thinktag_keeps_visible_text_before_a_tag() {
+    let transformer = ThinkTagTransformer::default();
+    let output = collect_openai_delta(
+        &transformer,
+        &[serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": "before <think>x</think>after"}}]
+        })],
+    );
+
+    assert_eq!(output, "before after", "visible text was dropped: {output}");
+}
+
+#[test]
+fn thinktag_keeps_a_literal_less_than_sign() {
+    let transformer = ThinkTagTransformer::default();
+    let output = collect_openai_delta(
+        &transformer,
+        &[serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": "a < b"}}]
+        })],
+    );
+
+    assert_eq!(output, "a < b", "literal `<` was dropped: {output}");
+}
+
+#[test]
+fn thinktag_keeps_text_before_a_partial_tag() {
+    let transformer = ThinkTagTransformer::default();
+    let output = collect_openai_delta(
+        &transformer,
+        &[
+            serde_json::json!({
+                "id": "chatcmpl-1",
+                "choices": [{"index": 0, "delta": {"content": "hello <thi"}}]
+            }),
+            serde_json::json!({
+                "id": "chatcmpl-1",
+                "choices": [{"index": 0, "delta": {"content": "x"}}]
+            }),
+        ],
+    );
+
+    assert_eq!(
+        output, "hello <thix",
+        "text before the partial tag was dropped or the partial tag was lost: {output}"
+    );
+}
+
+#[test]
+fn thinktag_anthropic_blocks_do_not_share_state() {
+    let transformer = ThinkTagTransformer::default();
+
+    // The first block opens a thinking block that is never closed.
+    let first = transformer
+        .transform_response(serde_json::json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": "<think>secret"}
+        }))
+        .unwrap();
+    assert_eq!(first["content_block"]["text"], "");
+
+    // The second block of the same message has its own parse position, so
+    // its text is not swallowed by the thinking block of the first one.
+    let second = transformer
+        .transform_response(serde_json::json!({
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "text_delta", "text": "visible"}
+        }))
+        .unwrap();
+    assert_eq!(
+        second["delta"]["text"], "visible",
+        "the second content block shared the state of the first one"
+    );
+}
+
+#[test]
+fn thinktag_flushes_pending_text_at_the_end_of_the_stream() {
+    let transformer = ThinkTagTransformer::default();
+
+    let first = transformer
+        .transform_response(serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": "hello <thi"}}]
+        }))
+        .unwrap();
+    assert_eq!(first["choices"][0]["delta"]["content"], "hello ");
+
+    // The terminal frame releases the held-back text.
+    let last = transformer
+        .transform_response(serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        }))
+        .unwrap();
+    assert_eq!(
+        last["choices"][0]["delta"]["content"], "<thi",
+        "the held-back text was dropped at the end of the stream"
+    );
+}
+
+#[test]
+fn thinktag_flushes_pending_text_at_an_anthropic_block_stop() {
+    let transformer = ThinkTagTransformer::default();
+
+    let first = transformer
+        .transform_response(serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "hello <thi"}
+        }))
+        .unwrap();
+    assert_eq!(first["delta"]["text"], "hello ");
+
+    let stop = transformer
+        .transform_response(serde_json::json!({
+            "type": "content_block_stop",
+            "index": 0
+        }))
+        .unwrap();
+    assert_eq!(
+        stop["text"], "<thi",
+        "the held-back text was dropped at the end of the block"
+    );
+}
+
+#[test]
+fn thinktag_drops_pending_text_inside_a_thinking_block() {
+    let transformer = ThinkTagTransformer::default();
+
+    let first = transformer
+        .transform_response(serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": "<think>hidden <thi"}}]
+        }))
+        .unwrap();
+    assert_eq!(first["choices"][0]["delta"]["content"], "");
+
+    let last = transformer
+        .transform_response(serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        }))
+        .unwrap();
+    assert_eq!(
+        last["choices"][0]["delta"]["content"]
+            .as_str()
+            .unwrap_or_default(),
+        "",
+        "reasoning content leaked at the end of the stream"
+    );
+}
+
+#[test]
+fn thinktag_uses_the_choice_index_for_the_stream_state() {
+    let transformer = ThinkTagTransformer::default();
+
+    // The choices of the first frame are reordered: the choice with index 0
+    // is the second entry of the array.
+    let first = transformer
+        .transform_response(serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [
+                {"index": 1, "delta": {"content": "<think>hidden"}},
+                {"index": 0, "delta": {"content": "visible"}}
+            ]
+        }))
+        .unwrap();
+    assert_eq!(first["choices"][1]["delta"]["content"], "visible");
+
+    // The next frame continues choice 0, which never entered a thinking
+    // block.
+    let second = transformer
+        .transform_response(serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": "tail"}}]
+        }))
+        .unwrap();
+    assert_eq!(
+        second["choices"][0]["delta"]["content"], "tail",
+        "the choice index was ignored and the states of two choices were mixed"
+    );
+}
+
+#[test]
+fn thinktag_snapshot_covers_only_the_touched_stream() {
+    let transformer = ThinkTagTransformer::default();
+
+    // The first stream enters a thinking block.
+    transformer
+        .transform_response(serde_json::json!({
+            "id": "stream-1",
+            "choices": [{"index": 0, "delta": {"content": "<think>hidden"}}]
+        }))
+        .unwrap();
+
+    // A snapshot of another stream must not carry the state of the first
+    // one.
+    let snapshot = transformer
+        .snapshot_state(&serde_json::json!({
+            "id": "stream-2",
+            "choices": [{"index": 0, "delta": {"content": "other"}}]
+        }))
+        .expect("the transformer snapshots its state");
+    transformer.restore_state(snapshot);
+
+    // The state of the first stream survived the restore, so its text is
+    // still treated as reasoning content.
+    let observed = transformer
+        .transform_response(serde_json::json!({
+            "id": "stream-1",
+            "choices": [{"index": 0, "delta": {"content": "tail"}}]
+        }))
+        .unwrap();
+    assert_eq!(
+        observed["choices"][0]["delta"]["content"], "",
+        "the state of an untouched stream was replaced by the snapshot"
+    );
+}

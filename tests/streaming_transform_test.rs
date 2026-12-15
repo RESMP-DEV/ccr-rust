@@ -365,3 +365,54 @@ async fn concurrent_glm_streams_do_not_share_think_state() {
     assert!(!subsequent.contains("secret"));
     assert!(subsequent.contains(r#""text":"hello""#));
 }
+
+/// A stateful transformer that rewrites a frame into a non-chunk object.
+#[derive(Clone)]
+struct StateCorruptingTransformer {
+    parse_position: Arc<AtomicUsize>,
+}
+
+impl Transformer for StateCorruptingTransformer {
+    fn name(&self) -> &str {
+        "state-corrupting"
+    }
+
+    fn transform_response(&self, _response: Value) -> anyhow::Result<Value> {
+        // A stateful transformer advances its parse position before it
+        // produces a frame the router cannot use.
+        self.parse_position.fetch_add(1, Ordering::SeqCst);
+        // `id` must be a string, so this no longer deserializes as a chunk.
+        Ok(json!({"id": 123, "choices": []}))
+    }
+
+    fn snapshot_state(&self, _frame: &Value) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new(self.parse_position.load(Ordering::SeqCst)))
+    }
+
+    fn restore_state(&self, snapshot: Box<dyn std::any::Any + Send>) {
+        if let Ok(position) = snapshot.downcast::<usize>() {
+            self.parse_position.store(*position, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tokio::test]
+async fn fallback_to_the_original_chunk_does_not_commit_the_transformer_state() {
+    let parse_position = Arc::new(AtomicUsize::new(0));
+    let chain = TransformerChain::new().with_transformer(Arc::new(StateCorruptingTransformer {
+        parse_position: parse_position.clone(),
+    }));
+
+    let body = payload(vec![
+        chunk(json!({"content": "hello"})),
+        chunk_with_finish(json!({"content": ""}), Some("stop")),
+    ]);
+    let sse = run_stream(chain, body).await;
+
+    assert!(sse.contains(r#""text":"hello""#), "no fallback: {sse}");
+    assert_eq!(
+        parse_position.load(Ordering::SeqCst),
+        0,
+        "the state of the rejected frame was committed"
+    );
+}

@@ -95,7 +95,10 @@ pub trait Transformer: Send + Sync {
     /// and restored when the frame fails or is rejected, so a stateful
     /// transformer never commits a frame the client did not receive.
     /// Transformers without mutable state return `None`.
-    fn snapshot_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+    ///
+    /// The frame is passed in so a transformer can snapshot only the state
+    /// that this frame touches instead of its whole per-stream state.
+    fn snapshot_state(&self, _frame: &Value) -> Option<Box<dyn std::any::Any + Send>> {
         None
     }
 
@@ -378,7 +381,7 @@ impl TransformerChain {
                 continue;
             }
             debug!(name = %transformer.name(), "applying response transformer to a frame");
-            let snapshot = transformer.snapshot_state();
+            let snapshot = transformer.snapshot_state(&frame);
             // The transformer receives a copy so a failure cannot leave the
             // chain with a half-transformed frame.
             let candidate = frame.clone();
@@ -444,6 +447,51 @@ impl TransformerChain {
                     "transformer chain failed on a streaming frame; forwarding original frame"
                 );
                 original.to_string()
+            }
+        }
+    }
+
+    /// Apply in-process response transformers to one serialized streaming
+    /// frame and return the transformed frame next to its rollback handle.
+    ///
+    /// The caller decides whether the frame is committed: dropping the
+    /// returned [`FrameRollback`] keeps the mutated state, calling
+    /// [`FrameRollback::rollback`] restores the state as it was before the
+    /// frame was applied. A frame that is not valid JSON, a transformer that
+    /// fails, and a transformed frame that is not a JSON object are rolled
+    /// back and the original frame is returned.
+    pub fn apply_frame_str_tracked(&self, original: &str) -> (String, FrameRollback) {
+        let parsed = match serde_json::from_str::<Value>(original) {
+            Ok(value) => value,
+            Err(error) => {
+                debug!(
+                    error = %error,
+                    "streaming frame is not valid JSON; forwarding original frame"
+                );
+                return (original.to_string(), FrameRollback::default());
+            }
+        };
+        let (result, rollback) = self.apply_response_frame_tracked(parsed);
+        match result {
+            Ok(frame) if frame.is_object() => (
+                serde_json::to_string(&frame).unwrap_or_else(|_| original.to_string()),
+                rollback,
+            ),
+            Ok(_) => {
+                rollback.rollback();
+                debug!(
+                    "transformed streaming frame is not a JSON object; \
+                     forwarding original frame"
+                );
+                (original.to_string(), FrameRollback::default())
+            }
+            Err(error) => {
+                rollback.rollback();
+                debug!(
+                    error = %error,
+                    "transformer chain failed on a streaming frame; forwarding original frame"
+                );
+                (original.to_string(), FrameRollback::default())
             }
         }
     }
