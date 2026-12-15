@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -13,6 +14,8 @@ from datetime import datetime, timezone
 from email.message import Message
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ccr_anomaly
 
@@ -236,6 +239,56 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(findings[0]["provider"], "zai-alt")
         self.assertIn("133 rate limits", findings[0]["detail"])
 
+    def test_all_non_429_failures_on_active_routed_tier_is_flagged(self):
+        outcomes = {
+            "gemini-api": {
+                "attempts": 300,
+                "successes": 0,
+                "rate_limits": 0,
+                "failures": 300,
+                "last_success": None,
+                "outcomes_after_last_success": 300,
+                "all_rate_limited": False,
+            }
+        }
+        findings = ccr_anomaly.evaluate_capacity(
+            [], outcomes, routed_providers={"gemini-api"}
+        )
+        self.assertEqual([f["id"] for f in findings], ["capacity_tier_all_failures"])
+        self.assertEqual(findings[0]["capacity"], "unavailable")
+        self.assertEqual(findings[0]["provider"], "gemini-api")
+        self.assertIn("300 failures", findings[0]["detail"])
+
+    def test_all_non_429_failures_on_unrouted_tier_is_quiet(self):
+        outcomes = {
+            "local35": {
+                "attempts": 300,
+                "successes": 0,
+                "rate_limits": 0,
+                "failures": 300,
+                "last_success": None,
+                "outcomes_after_last_success": 300,
+                "all_rate_limited": False,
+            }
+        }
+        self.assertEqual(
+            ccr_anomaly.evaluate_capacity([], outcomes, routed_providers={"zai"}), []
+        )
+
+    def test_retired_registered_not_routed_local35_is_quiet(self):
+        seats = [
+            {
+                "name": "local35",
+                "api_base_url": "http://127.0.0.1:8082/v1",
+                "restore_condition": (
+                    "retired 2026-12-09 by user direction; do not restore"
+                ),
+                "local": True,
+                "probe": {"reachable": False, "refused": True},
+            }
+        ]
+        self.assertEqual(ccr_anomaly.evaluate_capacity(seats, {}), [])
+
     def test_tier_with_a_recent_success_is_quiet(self):
         outcomes = {
             "zai": {
@@ -365,6 +418,7 @@ class LaneRateAndTriageTests(unittest.TestCase):
             3458: [
                 "not-a-dict",
                 {"tier": "zai", "timestamp": now_iso},
+                {"tier": "gemini-api", "timestamp": now_iso},
                 {"tier": "zai", "timestamp": 123},
             ],
             3461: [{"tier": "zai", "timestamp": now_iso}],
@@ -380,7 +434,7 @@ class LaneRateAndTriageTests(unittest.TestCase):
             ccr_anomaly.urllib.request, "urlopen", side_effect=fake_urlopen
         ):
             rates = ccr_anomaly.collect_lane_rates()
-        self.assertEqual(rates, {"ocr": 1, "auth": 1})
+        self.assertEqual(rates, {"ocr": 2, "auth": 1})
 
     def test_launch_triage_uses_documented_entrypoint_and_audits_failures(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -333,7 +333,7 @@ def collect_guards(now: int | None = None) -> dict[str, dict]:
 
 
 def collect_lane_rates() -> dict[str, int]:
-    """Count zai requests in the last hour per listener from the token-audit ring."""
+    """Count requests in the last hour per listener from the token-audit ring."""
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
     rates = {}
     for name, port in TOKEN_AUDIT_LISTENERS.items():
@@ -350,7 +350,6 @@ def collect_lane_rates() -> dict[str, int]:
             1
             for e in entries
             if isinstance(e, dict)
-            and e.get("tier") == "zai"
             and isinstance(e.get("timestamp"), str)
             and e["timestamp"] >= cutoff
         )
@@ -477,6 +476,17 @@ def probe_endpoint(url: str, timeout: float = CAPACITY_PROBE_TIMEOUT_SECONDS) ->
         }
 
 
+def load_fallback_policy():
+    """Load the shared policy module that owns routes and provider state."""
+    try:
+        script_root = Path(__file__).resolve().parent
+        if str(script_root) not in sys.path:
+            sys.path.insert(0, str(script_root))
+        return __import__("ccr_fallback_policy")
+    except ImportError:
+        return None
+
+
 def collect_capacity_seats() -> list[dict]:
     """Providers the policy quarantined for unavailable capacity.
 
@@ -493,19 +503,13 @@ def collect_capacity_seats() -> list[dict]:
     provider is ordinary network noise and would make the finding flap. A
     cloud seat is judged from the router's own attempt log instead.
     """
-    try:
-        script_root = Path(__file__).resolve().parent
-        if str(script_root) not in sys.path:
-            sys.path.insert(0, str(script_root))
-        import ccr_fallback_policy
-    except ImportError:
+    policy = load_fallback_policy()
+    if policy is None:
         return []
-    restore_conditions = getattr(
-        ccr_fallback_policy, "MACHINE_REGISTERED_NOT_ROUTED", {}
-    )
+    restore_conditions = getattr(policy, "MACHINE_REGISTERED_NOT_ROUTED", {})
     seats = []
     for name, condition in restore_conditions.items():
-        provider = ccr_fallback_policy.MACHINE_SHARED_PROVIDERS.get(name)
+        provider = policy.MACHINE_SHARED_PROVIDERS.get(name)
         if not provider:
             continue
         url = provider.get("api_base_url") or ""
@@ -520,6 +524,20 @@ def collect_capacity_seats() -> list[dict]:
             }
         )
     return seats
+
+
+def collect_active_routed_providers() -> set[str]:
+    """Provider names referenced by any active machine consumer route."""
+    policy = load_fallback_policy()
+    if policy is None:
+        return set()
+    routes: list[str] = list(getattr(policy, "MACHINE_ROUTE_CHAIN", ()))
+    routes.extend(getattr(policy, "MACHINE_CONSUMERS", {}).values())
+    for extra in getattr(policy, "MACHINE_CONSUMER_ADDITIONAL_ROUTES", {}).values():
+        routes.extend(extra)
+    return {
+        entry.split(",", 1)[0] for entry in routes if isinstance(entry, str) and entry
+    }
 
 
 def load_served_baseline(
@@ -566,7 +584,7 @@ def evaluate_lane_ood(
                     "id": "lane_rate_out_of_distribution",
                     "severity": "high",
                     "lane": lane,
-                    "detail": f"{count} zai requests this hour against a recorded maximum of {recorded}",
+                    "detail": f"{count} requests this hour against a recorded maximum of {recorded}",
                     "fix": "launch-triage",
                 }
             )
@@ -755,16 +773,22 @@ def evaluate_quota(quota: dict | None, now: int | None = None) -> list[dict]:
     return []
 
 
-def evaluate_capacity(seats: list[dict], outcomes: dict[str, dict]) -> list[dict]:
+def evaluate_capacity(
+    seats: list[dict],
+    outcomes: dict[str, dict],
+    routed_providers: set[str] | None = None,
+) -> list[dict]:
     """Report seats whose capacity is unavailable instead of silent successes.
 
-    Two shapes of dead seat are covered: a registered provider that no route
-    references and whose endpoint refuses the connection, and a provider
-    whose every recorded outcome since its last success is a rate limit.
-    Both are reported as capacity-unavailable findings so a blocked tier is
+    Three shapes of dead seat are covered: a registered provider that no
+    route references and whose endpoint refuses the connection, a provider
+    whose every recorded outcome since its last success is a rate limit, and
+    an active routed provider whose every outcome is a non-429 failure.
+    They are reported as capacity-unavailable findings so a blocked tier is
     never mistaken for a healthy one.
     """
     findings = []
+    routed = routed_providers if routed_providers is not None else set()
     conditions = {
         seat["name"]: seat.get("restore_condition")
         for seat in seats
@@ -779,6 +803,8 @@ def evaluate_capacity(seats: list[dict], outcomes: dict[str, dict]) -> list[dict
             f" refused the connection: {seat['api_base_url']}"
         )
         condition = conditions.get(seat["name"])
+        if condition and str(condition).lower().startswith("retired"):
+            continue
         if condition:
             detail = f"{detail}. Restore condition: {condition}"
         findings.append(
@@ -793,34 +819,58 @@ def evaluate_capacity(seats: list[dict], outcomes: dict[str, dict]) -> list[dict
             }
         )
     for provider, data in outcomes.items():
-        if not data.get("all_rate_limited"):
-            continue
-        streak = data.get("outcomes_after_last_success", data.get("rate_limits", 0))
-        if streak < CAPACITY_RATE_LIMIT_STREAK_FLOOR:
-            continue
-        if data.get("last_success"):
+        if data.get("all_rate_limited"):
+            streak = data.get("outcomes_after_last_success", data.get("rate_limits", 0))
+            if streak >= CAPACITY_RATE_LIMIT_STREAK_FLOOR:
+                if data.get("last_success"):
+                    detail = (
+                        f"{provider} took {streak} consecutive rate limits with no"
+                        f" success since {data['last_success']}"
+                    )
+                else:
+                    detail = (
+                        f"{provider} took {streak} rate limits with no success"
+                        " in the scanned log window"
+                    )
+                condition = conditions.get(provider)
+                if condition:
+                    detail = f"{detail}. Restore condition: {condition}"
+                findings.append(
+                    {
+                        "id": "capacity_tier_continuously_rate_limited",
+                        "severity": "high",
+                        "capacity": "unavailable",
+                        "provider": provider,
+                        "detail": detail,
+                        "fix": "review-rate-limited-tier",
+                    }
+                )
+        failures = data.get("failures", 0)
+        attempts = data.get("attempts", 0)
+        all_non_429_failures = (
+            failures >= CAPACITY_RATE_LIMIT_STREAK_FLOOR
+            and attempts == failures
+            and data.get("successes", 0) == 0
+            and data.get("rate_limits", 0) == 0
+        )
+        if provider in routed and all_non_429_failures:
             detail = (
-                f"{provider} took {streak} consecutive rate limits with no"
-                f" success since {data['last_success']}"
-            )
-        else:
-            detail = (
-                f"{provider} took {streak} rate limits with no success"
+                f"{provider} took {failures} failures with no success"
                 " in the scanned log window"
             )
-        condition = conditions.get(provider)
-        if condition:
-            detail = f"{detail}. Restore condition: {condition}"
-        findings.append(
-            {
-                "id": "capacity_tier_continuously_rate_limited",
-                "severity": "high",
-                "capacity": "unavailable",
-                "provider": provider,
-                "detail": detail,
-                "fix": "review-rate-limited-tier",
-            }
-        )
+            condition = conditions.get(provider)
+            if condition:
+                detail = f"{detail}. Restore condition: {condition}"
+            findings.append(
+                {
+                    "id": "capacity_tier_all_failures",
+                    "severity": "high",
+                    "capacity": "unavailable",
+                    "provider": provider,
+                    "detail": detail,
+                    "fix": "review-failing-tier",
+                }
+            )
     return findings
 
 
@@ -834,6 +884,7 @@ def scan() -> dict:
     lane_baseline = load_served_baseline()
     quota_baseline = load_quota_baseline()
     seats = collect_capacity_seats()
+    routed_providers = collect_active_routed_providers()
     for seat in seats:
         if seat["local"]:
             seat["probe"] = probe_endpoint(seat["api_base_url"])
@@ -861,7 +912,7 @@ def scan() -> dict:
     findings.extend(
         evaluate_quota_ood(current_hour_quota_delta(), quota_baseline, hour)
     )
-    findings.extend(evaluate_capacity(seats, outcomes))
+    findings.extend(evaluate_capacity(seats, outcomes, routed_providers))
     return {
         "schema_version": 1,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -878,6 +929,7 @@ def scan() -> dict:
                 for lane, hours in lane_baseline.items()
             },
             "capacity_seats": seats,
+            "active_routed_providers": sorted(routed_providers),
             "provider_outcomes": outcomes,
         },
     }

@@ -123,6 +123,19 @@ SLUG_CAPABILITY_OVERRIDES: dict[str, dict[str, Any]] = {
         "strata-b550,qwen4-35b-a3b-strata",
         "qwen4-35b-a3b-strata",
     )
+} | {
+    slug: {
+        # MiniMax serves a 204,800-token context window on these routes;
+        # cloning the glm-5.4 donor's 1M window makes clients build prompts
+        # the upstream rejects with HTTP 400.
+        "context_window": 204800,
+    }
+    for slug in (
+        "minimax,MiniMax-M3.1-Flash",
+        "MiniMax-M3.1-Flash",
+        "minimax,MiniMax-M4",
+        "MiniMax-M4",
+    )
 }
 
 
@@ -159,7 +172,7 @@ def entry_by_slug(document: dict[str, Any], slug: str) -> dict[str, Any] | None:
 
 
 def normalize_source_reasoning_metadata(source: dict[str, Any]) -> bool:
-    """Pin the source entry to GLM-5.3's provider-native effort labels."""
+    """Pin the glm-5.4 source entry to GLM-5.4's provider-native effort labels."""
     before = copy.deepcopy(source)
     source["defaultReasoningEffort"] = "max"
     source["default_reasoning_effort"] = "max"

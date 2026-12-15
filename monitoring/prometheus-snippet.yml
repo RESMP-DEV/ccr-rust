@@ -2,6 +2,10 @@
 scrape_configs:
   - job_name: "ccr-rust"
     static_configs:
-      - targets: ["localhost:3456"]
+      - targets:
+          - "localhost:3456"
+          - "localhost:3457"
+          - "localhost:3458"
+          - "localhost:3461"
     metrics_path: "/metrics"
     scrape_interval: 10s
