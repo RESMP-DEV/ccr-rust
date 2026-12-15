@@ -16,6 +16,11 @@ use super::*;
 /// configs, matching the precedent modules above.
 #[test]
 fn examples_configs_load_with_placeholder_env() {
+    // The example configs expand `${CCR_CLIENT_API_KEY}` and other
+    // placeholders into the process environment, so this test must not run
+    // concurrently with tests that assert an unexpanded placeholder is
+    // rejected (`unexpanded_client_api_key_is_rejected`).
+    let _env_guard = super::env_test_lock();
     let root_config = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.json");
     let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
     let mut paths = vec![root_config];

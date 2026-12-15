@@ -80,7 +80,7 @@ enum Commands {
 Examples:
   ccr-rust start                          Start on 127.0.0.1:3456
   ccr-rust start --host 0.0.0.0 -p 8080   Listen on all interfaces, port 8080
-  ccr-rust start --max-streams 0          GP capacity scale (not a stream cap)")]
+  ccr-rust start --max-streams 0          GP capacity scale (0 = active streams + 1)")]
     Start {
         /// Server host
         #[arg(long, default_value = "127.0.0.1")]
@@ -91,7 +91,9 @@ Examples:
         port: u16,
 
         /// GP feature normalizer scale for stream capacity; NOT an enforced
-        /// concurrent stream cap (0 lets GP treat capacity as unlimited)
+        /// concurrent stream cap (0 sets the normalization capacity to the
+        /// active stream count plus one, so 9 active streams give an idle
+        /// ratio of 0.1)
         #[arg(long, env = "CCR_MAX_STREAMS", default_value = "512")]
         max_streams: usize,
 
@@ -463,7 +465,7 @@ async fn run_server(
     tracing::info!("Loaded config from {}", config_path);
     tracing::info!("Tier order: {:?}", config.backend_tiers());
     tracing::info!(
-        "GP stream-capacity scale: {} (max_streams; not an enforced concurrent stream cap)",
+        "GP stream-capacity scale: {} (max_streams; not an enforced concurrent stream cap; 0 = active stream count + 1)",
         max_streams
     );
     tracing::info!("Shutdown timeout: {}s", shutdown_timeout);

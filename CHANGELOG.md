@@ -88,6 +88,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `apply_frame_str_tracked` returns the original frame for an empty chain,
     matching `apply_frame_str`.
 
+- Resolved the remaining review findings on the config/CLI work:
+  - `config.example.json` now gates the tier that the example actually
+    configures: the `tierGates` key is `minimax,MiniMax-M2.7`, matching the
+    `minimax,MiniMax-M2.7` entry in `Router.tiers`.
+  - `--max-streams` help text and `docs/cli.md` now state that `0` sets the
+    GP normalization capacity to the active stream count plus one (9 active
+    streams give an idle ratio of 0.1) instead of calling it unlimited
+    capacity.
+  - The shipped-example config test and the unexpanded-client-key test now
+    share one environment lock, so the `${CCR_CLIENT_API_KEY}` placeholder
+    expansion in the example configs can no longer race the rejection
+    assertion.
+  - `Router.webSearch` tag stripping now scans the text once instead of
+    rescanning the remaining suffix per tag, and it only removes whitespace
+    after a leading routing marker, so inline or trailing tags keep their
+    separator (`latest[search] ` + `news` stays `latest news`).
+
 - Added OpenRabbit to the local anomaly scan. The scanner now probes the
   OpenRabbit listener on `127.0.0.1:8791` at `/healthz`, reads the OpenRabbit
   job queue from `~/.local/state/openrabbit/openrabbit.sqlite3` in

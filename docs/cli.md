@@ -48,7 +48,7 @@ ccr-rust start [OPTIONS]
 |--------|-------|-------------|---------|-------------|
 | `--host` | - | - | `127.0.0.1` | Server host to bind to |
 | `--port` | `-p` | - | `3456` | Server port |
-| `--max-streams` | - | `CCR_MAX_STREAMS` | `512` | GP feature normalizer scale for stream capacity (not an enforced concurrent stream cap; 0 = GP unlimited) |
+| `--max-streams` | - | `CCR_MAX_STREAMS` | `512` | GP feature normalizer scale for stream capacity (not an enforced concurrent stream cap; `0` sets the normalization capacity to the active stream count plus one, so 9 active streams give an idle ratio of 0.1) |
 | `--shutdown-timeout` | - | - | `30` | Graceful shutdown timeout in seconds |
 
 ### `status`

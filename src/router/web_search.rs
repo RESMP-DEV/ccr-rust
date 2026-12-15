@@ -44,40 +44,63 @@ fn has_search_tag(text: &str) -> bool {
 }
 
 fn strip_tags_from_text(text: &str) -> String {
-    text.replace("[search]", "")
-        .replace("[web]", "")
-        .trim()
-        .to_string()
+    strip_tags_from_block_text(text).trim().to_string()
+}
+
+/// Byte length of the routing tag that starts at `index`, if any.
+fn tag_at(text: &str, index: usize) -> Option<usize> {
+    let tail = &text[index..];
+    if tail.starts_with("[search]") {
+        Some("[search]".len())
+    } else if tail.starts_with("[web]") {
+        Some("[web]".len())
+    } else {
+        None
+    }
+}
+
+/// Find the next `[search]`/`[web]` tag at or after `from`.
+///
+/// The scan walks the text once, so stripping many tags stays linear instead
+/// of rescanning the remaining suffix for every tag.
+fn next_tag(text: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut index = from;
+    while index < bytes.len() {
+        if bytes[index] == b'[' {
+            if let Some(len) = tag_at(text, index) {
+                return Some((index, len));
+            }
+        }
+        index += 1;
+    }
+    None
 }
 
 /// Remove `[search]`/`[web]` tags from an Anthropic text content block
 /// without discarding the whitespace that separates adjacent blocks.
 ///
-/// Only the whitespace that directly follows a removed tag is dropped, so a
-/// block such as `[search] latest ` keeps its trailing space and does not
-/// glue itself onto the next block (`latest` + `news` -> `latest news`).
+/// Whitespace that follows a tag is dropped only for a leading routing
+/// marker (the first tag of the block). An inline or trailing tag keeps the
+/// whitespace after it, so `latest[search] ` stays `latest ` and does not
+/// glue itself onto the next block (`latest ` + `news` -> `latest news`),
+/// while a leading `[search] latest ` still loses its marker and separator.
 fn strip_tags_from_block_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let search = rest.find("[search]");
-        let web = rest.find("[web]");
-        let index = match (search, web) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => break,
-        };
-        let tail = &rest[index..];
-        let tag_len = if tail.starts_with("[search]") {
-            "[search]".len()
-        } else {
-            "[web]".len()
-        };
-        out.push_str(&rest[..index]);
-        rest = tail[tag_len..].trim_start_matches([' ', '\t', '\n', '\r']);
+    let mut cursor = 0usize;
+    while let Some((index, tag_len)) = next_tag(text, cursor) {
+        out.push_str(&text[cursor..index]);
+        let leading_marker = out.trim().is_empty();
+        let mut after = index + tag_len;
+        if leading_marker {
+            let bytes = text.as_bytes();
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                after += 1;
+            }
+        }
+        cursor = after;
     }
-    out.push_str(rest);
+    out.push_str(&text[cursor..]);
     out
 }
 
@@ -224,6 +247,64 @@ mod web_search_tests {
             request.messages[0].content,
             serde_json::json!("latest news")
         );
+    }
+
+    #[test]
+    fn inline_and_trailing_tags_keep_their_trailing_whitespace() {
+        // A trailing tag keeps the whitespace that separates it from the
+        // next block, so the two blocks do not collapse into `latestnews`.
+        let mut request = request_with_content(serde_json::json!([
+            {"type": "text", "text": "latest[search] "},
+            {"type": "text", "text": "news"}
+        ]));
+        strip_search_tags(&mut request);
+
+        let blocks = request.messages[0].content.as_array().unwrap();
+        assert_eq!(blocks[0]["text"].as_str().unwrap(), "latest ");
+        assert_eq!(blocks[1]["text"].as_str().unwrap(), "news");
+        let joined = format!(
+            "{}{}",
+            blocks[0]["text"].as_str().unwrap(),
+            blocks[1]["text"].as_str().unwrap()
+        );
+        assert_eq!(joined, "latest news");
+
+        // An inline tag keeps the separator that follows it.
+        let mut inline = request_with_content(serde_json::json!([
+            {"type": "text", "text": "latest[search] news"}
+        ]));
+        strip_search_tags(&mut inline);
+        assert_eq!(
+            inline.messages[0].content,
+            serde_json::json!([{"type": "text", "text": "latest news"}])
+        );
+
+        // A leading marker still loses the marker and the space after it.
+        let mut leading = request_with_content(serde_json::json!([
+            {"type": "text", "text": "[search] latest "}
+        ]));
+        strip_search_tags(&mut leading);
+        assert_eq!(
+            leading.messages[0].content,
+            serde_json::json!([{"type": "text", "text": "latest "}])
+        );
+    }
+
+    #[test]
+    fn many_tags_are_stripped_in_a_single_pass() {
+        let text = "[search]a ".repeat(500);
+        let mut request = request_with_content(serde_json::json!([
+            {"type": "text", "text": text}
+        ]));
+        strip_search_tags(&mut request);
+
+        let stripped = request.messages[0].content.as_array().unwrap()[0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!stripped.contains("[search]"));
+        assert!(!stripped.contains("[web]"));
+        assert_eq!(stripped, "a ".repeat(500));
     }
 
     #[test]
