@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::super::types::*;
-use super::{send_stream_timeout_error, BoxByteStream};
+use super::{pump_sse_stream, send_sse_payload, send_stream_timeout_error, BoxByteStream, SsePump};
 use crate::metrics::{
-    record_cost, record_failure, record_stream_backpressure, record_throughput, record_ttft,
-    record_usage, verify_token_usage, ActiveStreamGuard,
+    record_cost, record_throughput, record_ttft, record_usage, verify_token_usage,
+    ActiveStreamGuard,
 };
-use crate::sse::{SseFrame, SseFrameDecoder, StreamVerifyCtx};
+use crate::sse::{SseFrame, StreamVerifyCtx};
 use crate::transformer::TransformerChain;
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -31,12 +31,11 @@ pub async fn stream_anthropic_response_with_tracking(
     let pricing = verify_ctx.pricing;
     let served_model = verify_ctx.served_model.clone();
     let active_stream_guard = ActiveStreamGuard::from_current_scope();
-    let mut completion = crate::sse::take_stream_completion(verify_ctx.circuit_attempt.take());
+    let completion = crate::sse::take_stream_completion(verify_ctx.circuit_attempt.take());
 
     tokio::spawn(async move {
         let _active_stream_guard = active_stream_guard;
         let mut stream = byte_stream;
-        let mut decoder = SseFrameDecoder::new();
         let mut input_tokens: u64 = 0;
         let mut output_tokens: u64 = 0;
         let mut cache_read_tokens: u64 = 0;
@@ -46,16 +45,22 @@ pub async fn stream_anthropic_response_with_tracking(
         // TTFT/throughput timing
         let stream_start = verify_ctx.stream_start;
         let idle_timeout = verify_ctx.stream_idle_timeout;
-        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
         let mut first_token_time: Option<std::time::Instant> = None;
         let mut last_token_time: Option<std::time::Instant> = None;
-        let mut ended_with_timeout = false;
         let mut saw_message_stop = false;
-        let mut upstream_completed_cleanly = true;
+        let mut pump = SsePump::new(idle_timeout, completion);
 
-        macro_rules! handle_anthropic_frame {
-            ($frame:expr, $forwarded:ident) => {{
-                let frame = $frame;
+        pump_sse_stream! {
+            pump: pump,
+            stream: stream,
+            tx: tx,
+            tier_name: tier_name,
+            frame: frame,
+            forwarded: forwarded,
+            disconnect_log: "Client disconnected, aborting Anthropic upstream",
+            on_transport_error: {},
+            after_transport_error: {},
+            handle_frame: {
                 let json_str = frame.data.trim();
                 if json_str == "[DONE]" || json_str.is_empty() {
                     continue;
@@ -163,89 +168,22 @@ pub async fn stream_anthropic_response_with_tracking(
                 }
                 .to_sse_string();
 
-                if tx.capacity() == 0 {
-                    record_stream_backpressure();
-                }
-                if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
-                    upstream_completed_cleanly = false;
-                    completion = None;
+                if !send_sse_payload(&tx, Bytes::from(sse_data), &mut pump).await {
                     break;
                 }
-                $forwarded = true;
-            }};
+                forwarded = true;
+            },
         }
 
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(idle_deadline) => {
-                    warn!(
-                        tier = %tier_name,
-                        idle_timeout_ms = idle_timeout.as_millis(),
-                        "CCR stream idle timeout"
-                    );
-                    record_failure(&tier_name, "stream_idle_timeout");
-                    ended_with_timeout = true;
-                    break;
-                }
-                chunk = stream.next() => {
-                    let Some(chunk) = chunk else {
-                        break;
-                    };
-                    match chunk {
-                        Ok(bytes) => {
-                            let mut forwarded = false;
-                            for frame in decoder.push(&bytes) {
-                                handle_anthropic_frame!(frame, forwarded);
-                            }
-                            if forwarded {
-                                idle_deadline = tokio::time::Instant::now() + idle_timeout;
-                            }
-                        }
-                        Err(e) => {
-                            upstream_completed_cleanly = false;
-                            if let Some(c) = completion.take() {
-                                c.finish(false);
-                            }
-                            // Recover the pending final frame before the
-                            // transport error reaches the client, so a
-                            // newline-terminated tail is not dropped.
-                            let mut finish_forwarded;
-                            for frame in decoder.finish() {
-                                handle_anthropic_frame!(frame, finish_forwarded);
-                                let _ = finish_forwarded;
-                            }
-                            let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
-                            break;
-                        }
-                    }
-                }
-                _ = tx.closed() => {
-                    tracing::debug!("Client disconnected, aborting Anthropic upstream");
-                    upstream_completed_cleanly = false;
-                    completion = None;
-                    break;
-                }
-            }
-        }
-
-        // Every end-of-stream branch flushes the decoder: `push` only emits
-        // blank-line-terminated frames, so a newline-terminated tail is
-        // recovered here instead of being dropped.
-        let mut finish_forwarded;
-        for frame in decoder.finish() {
-            handle_anthropic_frame!(frame, finish_forwarded);
-            let _ = finish_forwarded;
-        }
-
-        if ended_with_timeout {
-            if let Some(c) = completion.take() {
+        if pump.ended_with_timeout {
+            if let Some(c) = pump.completion.take() {
                 c.finish_timeout();
             }
             send_stream_timeout_error(&tx, &tier_name, idle_timeout).await;
             return;
         }
 
-        upstream_completed_cleanly &= saw_message_stop;
+        pump.upstream_completed_cleanly &= saw_message_stop;
 
         // Anthropic-style usage reports the uncached prompt slice in
         // input_tokens with cache reads and writes as separate fields.
@@ -323,7 +261,7 @@ pub async fn stream_anthropic_response_with_tracking(
 
         // Update rate limit state; a mid-stream upstream error or client
         // disconnect is not a success signal for the route.
-        if upstream_completed_cleanly {
+        if pump.upstream_completed_cleanly {
             if let Some(permit) = verify_ctx.admission_permit.as_ref() {
                 permit.record_success();
             }
@@ -337,8 +275,8 @@ pub async fn stream_anthropic_response_with_tracking(
                 );
             }
         }
-        if let Some(c) = completion.take() {
-            c.finish(upstream_completed_cleanly);
+        if let Some(c) = pump.completion.take() {
+            c.finish(pump.upstream_completed_cleanly);
         }
     });
 
