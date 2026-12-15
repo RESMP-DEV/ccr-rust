@@ -477,10 +477,10 @@ class PolicyTests(unittest.TestCase):
     ) -> None:
         # 2026-12-04: MiniMax M4 is a direct-only first judgment seat (never in
         # Router.tiers). 2026-12-07: both Strata routes left the automatic
-        # chains, and MiniMax-M3.1-Flash remains the task-worker primary.
+        # chains. 2026-12-15: GLM-5.4 is the task-worker primary (GLM-first).
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "zai,glm-5.4",
         )
         self.assertEqual(
             policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES,
@@ -677,16 +677,16 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "zai,glm-5.4",
         )
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
 
     def test_worker_chain_uses_m31_flash_primary_ahead_of_glm54(
         self,
     ) -> None:
-        # 2026-12-04: MiniMax-M3.1-Flash leads the task-worker lane ahead of
-        # GLM-5.3-Flash and GLM-5.4; paid-per-query Gemini 4 Hydrogen is the
-        # last cloud fallback, and MiniMax M4 is a direct-only judgment seat.
+        # 2026-12-04: MiniMax-M3.1-Flash led the task-worker lane; since
+        # 2026-12-15 GLM-5.4 leads (GLM-first). MiniMax M4 remains a
+        # direct-only judgment seat.
         # 2026-12-07: Strata left the automatic chain. 2026-12-09: zai-alt
         # and local35 left the automatic chain too.
         self.assertEqual(
@@ -702,7 +702,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "zai,glm-5.4",
         )
 
     def test_gemini_hydrogen_is_registered_but_unrouted(self) -> None:
@@ -790,9 +790,9 @@ class PolicyTests(unittest.TestCase):
                 "minimax,MiniMax-M3.1-Flash",
             ],
             "glm-workers.json": [
-                "minimax,MiniMax-M3.1-Flash",
-                "zai,glm-5.3-flash",
                 "zai,glm-5.4",
+                "zai,glm-5.3-flash",
+                "minimax,MiniMax-M3.1-Flash",
             ],
         }
         for consumer, tiers in expected.items():
@@ -1344,7 +1344,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("zai,glm-5.3-flash", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "zai,glm-5.4",
         )
 
     def test_glm53_is_aliased_onto_glm54_but_glm53_flash_is_real(self) -> None:
@@ -1374,7 +1374,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(policy.MACHINE_CONSUMERS[consumer], "zai,glm-5.4")
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "zai,glm-5.4",
         )
 
     def test_glm54_aliases_replace_the_glm53_aliases(self) -> None:

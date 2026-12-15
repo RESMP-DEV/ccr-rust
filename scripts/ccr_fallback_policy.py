@@ -157,10 +157,11 @@ MACHINE_CONSUMERS: dict[str, str] = {
     # stays a direct-only first judgment seat below.
     "config.json": "zai,glm-5.4",
     "config-auth.json": "zai,glm-5.4",
-    # 2026-12-06 user direction: the task-worker lane is local-first. The two
-    # B550 lanes are free, hold 1M context each, and were measured serving
-    # concurrently, so the paid cloud tiers move behind them as overflow.
-    "glm-workers.json": "minimax,MiniMax-M3.1-Flash",
+    # 2026-12-15 user direction: the task-worker lane is GLM-first. GLM-5.4
+    # leads, GLM-5.3-Flash and MiniMax-M3.1-Flash follow as overflow. The
+    # B550 Strata lanes (local-first on 2026-12-06) are registered-not-routed
+    # and are not in the automatic chain.
+    "glm-workers.json": "zai,glm-5.4",
     # OCR keeps its distinct code-review route, but that route is no longer the
     # default: the lane now defaults to GLM-5.4 and the OpenRouter pin moves
     # to a direct-only seat below. SenseNova is not inserted: that consumer is
@@ -877,7 +878,7 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # gemini-api as registered-not-routed. Provider definitions are
     # unchanged. Recomputed with the same hashing load_policy applies,
     # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "dd4b8228e58149e441c4cb43af3b50bb0190d3278af04aa841b45287008b8531"
+    "be31d708569889d9d275462c0d9244c0f34ccd4fce6ef4b37d0ae093bb9dc26d"
 )
 
 
