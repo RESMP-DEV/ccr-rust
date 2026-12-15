@@ -41,7 +41,9 @@ The plugin runs with the same timeout budget regardless of stage. When the
 budget expires the router kills the plugin's entire process group, so shell
 plugins that fork children cannot outlive their budget.
 
-Minimal example plugin (`identity-demo.sh`), which preserves the JSON shape:
+Minimal inline example plugin, which preserves the JSON shape (this
+snippet is not shipped as a file; the shipped examples are
+`examples/plugins/strip-cache-control.sh` and `examples/plugins/log-payload.sh`):
 
 ```sh
 #!/bin/sh

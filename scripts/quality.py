@@ -50,6 +50,30 @@ def git_state() -> tuple[str, list[str]]:
         return "unknown", [f"git metadata unavailable: {error}"]
 
 
+def tracked_shell_scripts() -> tuple[str, ...]:
+    """Every tracked `.sh` file, so a new script cannot skip the lint."""
+
+    try:
+        found = tuple(
+            path for path in git_output("ls-files", "-z", "*.sh").split("\0") if path
+        )
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        found = ()
+    if found:
+        return found
+    # No git metadata (exported tree): lint the known shell entry points.
+    return (
+        "benchmarks/run_stress_test.sh",
+        "examples/smoke-test.sh",
+        "examples/plugins/log-payload.sh",
+        "examples/plugins/strip-cache-control.sh",
+        "scripts/ccr_log_rotate.sh",
+        "scripts/ccr_served_counts.sh",
+        "scripts/strata_b550_tunnel.sh",
+        "scripts/tetra_vllm_tunnel.sh",
+    )
+
+
 def selected_checks(*, fast: bool, coverage: bool, mutation: bool) -> tuple[Check, ...]:
     if fast:
         return (
@@ -94,14 +118,7 @@ def selected_checks(*, fast: bool, coverage: bool, mutation: bool) -> tuple[Chec
             "rust-sloc-ratchet",
             (sys.executable, "scripts/check_sloc.py", "--json"),
         ),
-        Check(
-            "shellcheck",
-            (
-                "shellcheck",
-                "benchmarks/run_stress_test.sh",
-                "examples/smoke-test.sh",
-            ),
-        ),
+        Check("shellcheck", ("shellcheck", *tracked_shell_scripts())),
         Check(
             "clippy",
             (

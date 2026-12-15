@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +19,76 @@ class QualityMatrixTests(unittest.TestCase):
         self.assertEqual(len(checks), 1)
         self.assertEqual(checks[0].name, "property-invariants")
         self.assertIn("property_invariants", checks[0].command)
+
+    def test_shellcheck_covers_every_tracked_shell_script(self) -> None:
+        checks = quality.selected_checks(fast=False, coverage=False, mutation=False)
+        shellcheck = next(check for check in checks if check.name == "shellcheck")
+        tracked = tuple(
+            path
+            for path in subprocess.run(
+                ("git", "ls-files", "-z", "*.sh"),
+                cwd=quality.ROOT,
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stdout.split("\0")
+            if path
+        )
+        self.assertTrue(tracked)
+        self.assertEqual(shellcheck.command[1:], tracked)
+        # Discriminating: the fallback list must never shrink below the
+        # tracked set when git metadata disappears.
+        with mock.patch.object(
+            quality, "git_output", side_effect=RuntimeError("no git")
+        ):
+            fallback = quality.tracked_shell_scripts()
+        self.assertEqual(set(tracked), set(fallback))
+
+    def test_documented_surface_matches_cli_and_repo(self) -> None:
+        # docs/cli.md must document the plugins subcommand that src/main.rs ships.
+        cli_doc = (quality.ROOT / "docs" / "cli.md").read_text()
+        self.assertIn("### `plugins`", cli_doc)
+        main_rs = (quality.ROOT / "src" / "main.rs").read_text()
+        self.assertIn("Plugins {", main_rs)
+        # The architecture doc must not name the nonexistent pytest target or
+        # the :34590 auth-port typo, and plugins.md must not reference the
+        # removed identity-demo.sh example.
+        architecture = (quality.ROOT / "docs" / "architecture.md").read_text()
+        self.assertNotIn("tests/test_ccr_fallback_policy.py", architecture)
+        self.assertIn(
+            "python3 -m unittest scripts/test_ccr_fallback_policy.py", architecture
+        )
+        self.assertNotIn(":34590", architecture)
+        self.assertIn(":3459", architecture)
+        plugins_doc = (quality.ROOT / "docs" / "plugins.md").read_text()
+        self.assertNotIn("identity-demo.sh", plugins_doc)
+
+    def test_security_and_dependency_audit_invariants(self) -> None:
+        osv_text = (quality.ROOT / "osv-scanner.toml").read_text()
+        deny_text = (quality.ROOT / "deny.toml").read_text()
+        cargo_text = (quality.ROOT / "Cargo.toml").read_text()
+
+        self.assertNotIn("ignoreUntil", osv_text)
+        self.assertIn("effectiveUntil", osv_text)
+        for dropped_zip_id in (
+            "RUSTSEC-2026-0367",
+            "RUSTSEC-2026-0368",
+            "RUSTSEC-2026-0369",
+        ):
+            self.assertNotIn(dropped_zip_id, osv_text)
+            self.assertNotIn(dropped_zip_id, deny_text)
+        self.assertNotIn("2026-11-19", osv_text)
+
+        for unused_crate in (
+            "colored",
+            "env_logger",
+            "flate2",
+            "hex",
+            "num_cpus",
+            "once_cell",
+            "smallvec",
+        ):
+            self.assertNotRegex(cargo_text, rf"(?m)^{unused_crate}\s*=")
 
     def test_default_matrix_covers_all_offline_boundaries(self) -> None:
         names = [

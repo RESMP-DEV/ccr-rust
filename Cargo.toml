@@ -18,15 +18,11 @@ base64 = "0.21"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.4", features = ["derive", "env"] }
-colored = "2.1"
 crossterm = "0.29"
 dirs = "6"
-env_logger = "0.11"
-flate2 = "1.0"
 futures = "0.3"
 gp-routing = { version = "0.1.0", path = "vendor/gp-routing", optional = true }
 sindexer = { version = "0.1.0", git = "https://github.com/RESMP-DEV/rust_sindexer.git", rev = "d87cf842c08605e98a9d3df48306640f0e567ca7", default-features = false, optional = true }
-hex = "0.4"
 http-body-util = "0.1"
 http-body = { version = "1", optional = true }
 humantime = "2"
@@ -35,8 +31,6 @@ lazy_static = "1.4"
 # Process-group teardown of timed-out external plugins (transformer/external.rs).
 libc = "0.2"
 log = "0.4"
-num_cpus = "1.16"
-once_cell = "1.19"
 opentelemetry = { version = "=0.32.0", optional = true, default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "=0.32.1", optional = true, default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "=0.32.0", optional = true, default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
@@ -53,7 +47,6 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 shellexpand = "3"
-smallvec = "1.13"
 subtle = "2.6"
 tiktoken-rs = "0.9"
 tokio = { version = "1.35", features = ["full"] }

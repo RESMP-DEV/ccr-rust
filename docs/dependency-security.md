@@ -6,43 +6,47 @@ must expire so the live graph is reviewed again. `cargo audit` and `cargo deny
 check` continue to report the graph, and newly actionable vulnerabilities
 remain release blockers.
 
-## 2026-10-19 review
+## 2026-12-14 review
 
-### `rustls` and QUIC advisories
+### `zip` eliminated
 
-Resolved in `Cargo.lock`. `rustls` is pinned to 0.23.46, clearing
-RUSTSEC-2026-0346 through RUSTSEC-2026-0349. `quinn-proto` is pinned to
-0.11.19, clearing RUSTSEC-2026-0338 through RUSTSEC-2026-0342. The Sindexer
-revision remains unchanged.
+The `vendor/ndarray-npy` vendored copy no longer enables the npz/zip feature,
+so `zip` is gone from both `Cargo.lock` and
+`vendor/gp-routing/Cargo.lock`. The former RUSTSEC-2026-0367 through
+RUSTSEC-2026-0369 exceptions were removed from `osv-scanner.toml` and
+`deny.toml`.
 
-### `zip` RUSTSEC-2026-0367 through RUSTSEC-2026-0369
+### Exception format
 
-Temporarily accepted until 2026-11-19. `zip` 2.4.2 is reached only through
-`ndarray-npy` 0.9.1 in `egobox-gp`; `ndarray-npy` uses `ZipArchive` and
-`ZipWriter` for NPZ I/O but does not call `ZipArchive::extract` or
-`ZipStreamReader::extract`. All three advisories require one of those
-extraction paths, so they are not reachable from CCR-Rust or the vendored GP
-surrogate. A compatible `ndarray-npy` update is still unavailable: 0.10.0 is
-a new semantic-version line and current `egobox-gp` releases, including
-0.37.1, continue to require 0.9.1 with `zip` 2.x.
+OSV Scanner exceptions now use `effectiveUntil` instead of the deprecated
+`ignoreUntil`. The remaining dated exceptions expire 2027-03-15.
 
-Owner: CCR-Rust maintainers. Follow-up: when `egobox-gp` or `ndarray-npy`
-publishes a compatible `zip` 9 graph, update and remove all three OSV
-exceptions. The exception expires immediately if CCR or the vendored GP
-package begins extracting an archive supplied by a request, model artifact,
-or untrusted file.
+### Advisory refresh
 
-### `lru` and `paste` recheck
+Semver-compatible lockfile updates cleared the actionable advisories for
+`quinn-udp`, `rustix`, `rustls-webpki`, `serde_json` (both lockfiles),
+`tokio`, `url`, `webpki-roots`, `zstd`, `zstd-safe`, and `zstd-sys`.
 
-Ratatui Core was updated from 0.1.0 to 0.1.2 and now uses `lru` 0.18.5. The
-older affected `lru` 0.16.4 remains reachable through the pinned Sindexer's
-Tantivy 0.26.1, which requires exactly that release. The panic-safety
-preconditions remain outside CCR's reachable key and unwind behavior, and the
-exception is extended only to 2026-11-19.
+Four advisories remain accepted with no compatible fix: RUSTSEC-2026-0543
+(unmaintained `chrono` 0.4.44), RUSTSEC-2026-0542 (unmaintained `humantime`
+2.3.0), RUSTSEC-2026-0253 (`lru` 0.16.4 through Tantivy), and
+RUSTSEC-2024-0436 (`paste` through `egobox-gp` 0.36.1 in `Cargo.lock` /
+0.36.4 in `vendor/gp-routing/Cargo.lock` and Linfa PLS). The first two are
+unmaintained-crate advisories with no fixed release yet; the last two remain
+constrained by their upstream consumers. All four are dated 2027-03-15 in both
+exception files.
 
-`egobox-gp` 0.37.1 and Linfa PLS still require the unmaintained `paste`
-procedural macro, and no patched `paste` release exists. The build-time-only
-risk decision therefore also expires on 2026-11-19.
+`openssl = "=0.10.80"` is kept as a direct dependency: `reqwest`'s default
+TLS stack (`native-tls`) pulls `openssl-sys` on the supported
+`x86_64-unknown-linux-gnu` target, so the pin covers the CVE set on Linux
+even though macOS uses the Secure Transport backend.
+
+### Historical: 2026-10-19 review
+
+Resolved in `Cargo.lock`: `rustls` 0.23.46 and `quinn-proto` 0.11.19 pins
+cleared RUSTSEC-2026-0346 through RUSTSEC-2026-0349 and RUSTSEC-2026-0338
+through RUSTSEC-2026-0342. The `zip` 2.4.2 exceptions described then are now
+superseded by the elimination above.
 
 ## 2026-09-17 review
 
@@ -69,9 +73,10 @@ cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
 cargo audit --file Cargo.lock \
-  --ignore RUSTSEC-2026-0367 \
-  --ignore RUSTSEC-2026-0368 \
-  --ignore RUSTSEC-2026-0369
+  --ignore RUSTSEC-2026-0543 \
+  --ignore RUSTSEC-2026-0542 \
+  --ignore RUSTSEC-2026-0253 \
+  --ignore RUSTSEC-2024-0436
 cargo deny check
 cargo deny --manifest-path vendor/gp-routing/Cargo.toml check
 osv-scanner scan source --config osv-scanner.toml --lockfile Cargo.lock
@@ -89,9 +94,10 @@ Scanner fails first and names the expired entry.
 
 Historical enforcement note from 2026-09-17: OSV-Scanner 2.6.0 honored
 `IgnoredVulns.ignoreUntil`, and a probe with an already-expired `paste`
-exception failed as intended. That behavior remains the enforcement contract.
-The current expiry dates and reviewed consumers are the 2026-11-19 entries
-above; the original 2026-10-01 dates are no longer current.
+exception failed as intended. That expiry behavior remains the enforcement
+contract; those 2026-10-01 and 2026-11-19 dates are now historical and
+superseded by the `effectiveUntil` (`2027-03-15`) entries in the 2026-12-14
+review above.
 
 ### Historical remaining-migration note
 
