@@ -21,6 +21,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `:3458` and the ocr-webhook listener on `:8787` are unchanged, and
   `openrabbit` is allowlisted for `restart-wedged-listener`.
 
+- Fixed three Kilo review findings on the local delegation docs:
+  `docs/worker-inspection.md` now requires a non-zero `--print-timeout` for
+  judgment-tier `agy` calls (never `0`/`0s`, which waits indefinitely) and the
+  judgment-tier test asserts it, the `--parent-sessions` description again names
+  `agy-ccr-worker` and the full `LAUNCHER_COMMANDS` launcher set that
+  `scripts/ccr_worker_usage.py` counts, and the delegation-policy pointer test
+  is scoped to the `## Delegation policy` section and checks the linked
+  `[AGENTS.md](../AGENTS.md)` form instead of a bare substring match.
+
+- Kept the in-repo delegation contract after deduplicating the generic policy
+  text: `AGENTS.md` now summarizes the bounded brief contract, the untrusted
+  worker-report authority boundary, and parent-only diff and acceptance
+  verification, names `hydrogen-foreman` at
+  `~/.gemini/config/agents/hydrogen-foreman.md`, and keeps the `:3457`,
+  `:read-only`, `--write-workspace`, `--owned-path` (a receipt contract, not a
+  sandbox), `--no-network`, exact run ID, and `next_cursor` contract pinned.
+  `docs/worker-inspection.md` regains the `#judgment-tier-sub-agents` section
+  with the `agy` model pins, `--effort`, `--print-timeout`,
+  `--disable-slash-commands`, worktree, and permission controls, and
+  `scripts/test_worker_delegation_docs.py` asserts those contracts instead of
+  pointer substrings.
+
 - Fixed dispatch error classification, native `/v1/responses` embedded-429
   tracking, and non-streaming OpenAI usage fallback:
   - `CircuitBreaker` (`classify_http_status`) now classifies HTTP `408` as
