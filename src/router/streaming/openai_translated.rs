@@ -4,6 +4,7 @@ use super::super::translate_response::{
     translate_stream_chunk_to_anthropic, StreamTranslationState,
 };
 use super::super::types::*;
+use super::anthropic::flushed_events_from_flush;
 use super::{
     pump_sse_stream, send_sse_payload, send_sse_payload_passthrough, send_stream_timeout_error,
     BoxByteStream, SsePump,
@@ -12,7 +13,7 @@ use crate::metrics::{
     record_cost, record_throughput, record_ttft, record_usage, verify_token_usage,
     ActiveStreamGuard,
 };
-use crate::sse::StreamVerifyCtx;
+use crate::sse::{SseFrame, StreamVerifyCtx};
 use crate::transformer::TransformerChain;
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -20,7 +21,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::trace;
+use tracing::debug;
 
 // ============================================================================
 // Streaming Response Translation
@@ -59,6 +60,102 @@ async fn close_translated_blocks(
     !invalid_arguments.is_empty()
 }
 
+/// Outcome of flushing buffered visible text from the transformer chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushOutcome {
+    Nothing,
+    Sent,
+    SendFailed,
+}
+
+/// Flush the text a stateful transformer held back for a possible tag.
+///
+/// Called when the provider sends `[DONE]` without a `finish_reason` chunk or
+/// closes cleanly at EOF. A synthetic terminal chunk for the stream makes the
+/// chain release the text it held back, and that text is translated through
+/// `StreamTranslationState` before the open blocks are closed. The stop reason
+/// of the stream is left unchanged, and text held inside a thinking block stays
+/// dropped.
+#[allow(clippy::too_many_arguments)]
+async fn flush_translated_pending_text(
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    chain: &TransformerChain,
+    pump: &mut SsePump,
+    translation_state: &mut StreamTranslationState,
+    stream_id: &str,
+    seen_choices: &[u64],
+) -> FlushOutcome {
+    let indices: Vec<u64> = if seen_choices.is_empty() {
+        vec![0]
+    } else {
+        seen_choices.to_vec()
+    };
+    let synthetic_choices: Vec<serde_json::Value> = indices
+        .iter()
+        .map(|&index| serde_json::json!({"index": index, "delta": {}, "finish_reason": "stop"}))
+        .collect();
+    let synthetic = serde_json::json!({
+        "id": stream_id,
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "",
+        "choices": synthetic_choices
+    })
+    .to_string();
+    let (transformed, rollback) = chain.apply_frame_str_tracked(&synthetic);
+    let mut rollback = Some(rollback);
+    let parsed = serde_json::from_str::<OpenAIStreamChunk>(&transformed).ok();
+    let flushed: String = parsed
+        .as_ref()
+        .map(|chunk| {
+            chunk
+                .choices
+                .iter()
+                .filter_map(|choice| choice.delta.content.as_deref())
+                .collect()
+        })
+        .unwrap_or_default();
+    if flushed.is_empty() {
+        // The synthetic frame is never forwarded when no delta text was
+        // produced, so always roll back any state mutations from the probe.
+        if let Some(handle) = rollback.take() {
+            handle.rollback();
+        }
+        return FlushOutcome::Nothing;
+    }
+    let flush_chunk = OpenAIStreamChunk {
+        id: stream_id.to_string(),
+        object: "chat.completion.chunk".to_string(),
+        created: 0,
+        model: String::new(),
+        choices: vec![OpenAIStreamChoice {
+            index: *indices.last().unwrap_or(&0) as u32,
+            delta: OpenAIDelta {
+                role: None,
+                content: Some(flushed),
+                reasoning_content: None,
+                tool_calls: None,
+            },
+            // Leave translation_state.finish_reason untouched.
+            finish_reason: None,
+        }],
+        usage: None,
+    };
+    let events = translate_stream_chunk_to_anthropic(&flush_chunk, translation_state);
+    for event in events {
+        let event_json = serde_json::to_string(&event).unwrap_or_default();
+        let sse_data = format!("event: {}\ndata: {}\n\n", event.event_type, event_json);
+        if !send_sse_payload(tx, Bytes::from(sse_data), pump).await {
+            if let Some(handle) = rollback.take() {
+                handle.rollback();
+            }
+            return FlushOutcome::SendFailed;
+        }
+    }
+    drop(rollback);
+    FlushOutcome::Sent
+}
+
 /// Emit the terminal Anthropic events for a translated OpenAI stream.
 ///
 /// Every content block that is still open is closed exactly once, truncated
@@ -94,6 +191,7 @@ pub async fn stream_response_translated(
     chain: TransformerChain,
 ) -> Response {
     let _model_name = model_name.to_string();
+    let chain = chain.fresh_for_stream();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(buffer_size);
     let active_stream_guard = ActiveStreamGuard::from_current_scope();
     let completion = crate::sse::take_stream_completion(
@@ -108,8 +206,6 @@ pub async fn stream_response_translated(
         let mut translation_state = StreamTranslationState::new();
         let mut accumulated_content = String::new();
         let mut accumulated_reasoning = String::new();
-        let mut trace_tool_slots = OpenAiToolSlotTracker::default();
-        let mut accumulated_tool_calls: Vec<(String, String, String)> = Vec::new();
         let mut input_tokens: u64 = 0;
         let mut output_tokens: u64 = 0;
         let mut cache_read_input_tokens: Option<u64> = None;
@@ -127,6 +223,11 @@ pub async fn stream_response_translated(
         let mut last_token_time: Option<std::time::Instant> = None;
         let mut saw_openai_terminal = false;
         let mut transport_error = false;
+        // Id and choice indices of the upstream chunks, so a synthetic terminal
+        // frame addresses every parse position touched during the stream.
+        let mut last_stream_id: Option<String> = None;
+        let mut seen_choices: Vec<u64> = Vec::new();
+        let mut flushed_pending = false;
         let mut pump = SsePump::new(idle_timeout, completion);
 
         pump_sse_stream! {
@@ -149,17 +250,83 @@ pub async fn stream_response_translated(
                 transport_error = true;
             },
             handle_frame: {
-                let json_str = frame.data.trim();
-                if json_str == "[DONE]" {
+                let original = frame.data.trim();
+                if original == "[DONE]" {
                     saw_openai_terminal = true;
+                    // A provider that ends with `[DONE]` and no
+                    // `finish_reason` chunk leaves the text the chain held
+                    // back for a possible tag undelivered.
+                    if !flushed_pending {
+                        flushed_pending = true;
+                        match flush_translated_pending_text(
+                            &tx,
+                            &chain,
+                            &mut pump,
+                            &mut translation_state,
+                            last_stream_id.as_deref().unwrap_or_default(),
+                            &seen_choices,
+                        )
+                        .await
+                        {
+                            FlushOutcome::Sent => forwarded = true,
+                            FlushOutcome::Nothing => {}
+                            FlushOutcome::SendFailed => break,
+                        }
+                    }
                     continue;
                 }
-                if json_str.is_empty() {
+                if original.is_empty() {
                     continue;
                 }
+                // Transformers run before any frame reaches the client.
+                // The rollback handle keeps the mutated transformer state
+                // uncommitted until the frame is delivered.
+                let event_hint = frame.event.as_deref();
+                let (mut transformed, mut flush, rollback) = chain
+                    .apply_frame_str_tracked_with_validator(
+                        original,
+                        event_hint,
+                        serde_json::Value::is_object,
+                    );
+                // Dropping the handle commits the mutated state, so every early
+                // exit before delivery (fallback, send failure, or client
+                // disconnect) must roll back explicitly.
+                let mut rollback = Some(rollback);
 
                 // Try to parse as OpenAI stream chunk
-                if let Ok(chunk) = serde_json::from_str::<OpenAIStreamChunk>(json_str) {
+                let parsed = match serde_json::from_str::<OpenAIStreamChunk>(&transformed) {
+                    Ok(chunk) => Some(chunk),
+                    Err(_) if transformed == original => None,
+                    // A transformer produced something that is no longer a
+                    // valid chunk: roll the mutated transformer state back
+                    // and fall back to the untransformed frame, so a frame
+                    // the client never sees cannot advance the parse
+                    // position of a stateful transformer.
+                    Err(_) => match serde_json::from_str::<OpenAIStreamChunk>(original) {
+                        Ok(chunk) => {
+                            if let Some(handle) = rollback.take() {
+                                handle.rollback();
+                            }
+                            transformed = original.to_string();
+                            flush = crate::transformer::FrameFlush::default();
+                            debug!(
+                                "transformed streaming frame is not an OpenAI chunk; \
+                                 forwarding original frame"
+                            );
+                            Some(chunk)
+                        }
+                        Err(_) => None,
+                    },
+                };
+                let json_str = transformed.as_str();
+                if let Some(chunk) = parsed {
+                    last_stream_id = Some(chunk.id.clone());
+                    if let Some(choice) = chunk.choices.first() {
+                        let idx = choice.index as u64;
+                        if !seen_choices.contains(&idx) {
+                            seen_choices.push(idx);
+                        }
+                    }
                     // Accumulate usage info
                     if let Some(ref usage) = chunk.usage {
                         input_tokens = usage.prompt_tokens;
@@ -188,53 +355,76 @@ pub async fn stream_response_translated(
                     last_token_time = Some(std::time::Instant::now());
 
                     for event in events {
+                        // The chain already ran on the OpenAI chunk above,
+                        // so the translated Anthropic event is forwarded
+                        // as it is: a second transform pass would apply the
+                        // transformers twice to the same content.
                         let event_json = serde_json::to_string(&event).unwrap_or_default();
-                        let sse_data =
-                            format!("event: {}\ndata: {}\n\n", event.event_type, event_json);
+                        let sse_data = format!(
+                            "event: {}\ndata: {}\n\n",
+                            event.event_type, event_json
+                        );
 
                         if !send_sse_payload(&tx, Bytes::from(sse_data), &mut pump).await {
+                            if let Some(handle) = rollback.take() {
+                                handle.rollback();
+                            }
                             break;
                         }
                         forwarded = true;
                     }
 
-                    if let Some(choice) = chunk.choices.first() {
+                    // The estimate of the upstream output counts the text
+                    // the provider produced, not the text the client sees:
+                    // a transformer that strips reasoning must not zero it.
+                    let original_chunk = serde_json::from_str::<OpenAIStreamChunk>(original).ok();
+                    let accounted = original_chunk.as_ref().unwrap_or(&chunk);
+                    if let Some(choice) = accounted.choices.first() {
                         if let Some(ref content) = choice.delta.content {
                             accumulated_content.push_str(content);
                         }
                         if let Some(ref reasoning) = choice.delta.reasoning_content {
                             accumulated_reasoning.push_str(reasoning);
                         }
-                        if let Some(ref tool_calls) = choice.delta.tool_calls {
-                            for tc in tool_calls {
-                                let idx = trace_tool_slots.resolve(tc.index, tc.id.as_deref());
-                                while accumulated_tool_calls.len() <= idx {
-                                    accumulated_tool_calls.push((
-                                        String::new(),
-                                        String::new(),
-                                        String::new(),
-                                    ));
-                                }
-                                if let Some(ref id) = tc.id {
-                                    accumulated_tool_calls[idx].0.clone_from(id);
-                                }
-                                if let Some(ref func) = tc.function {
-                                    if let Some(ref name) = func.name {
-                                        accumulated_tool_calls[idx].1.clone_from(name);
-                                    }
-                                    if let Some(ref args) = func.arguments {
-                                        accumulated_tool_calls[idx].2.push_str(args);
-                                    }
-                                }
-                            }
-                        }
                     }
                 } else {
-                    // Pass through frames that don't parse as OpenAI chunks.
-                    let sse_data = frame.to_sse_string();
-                    if !send_sse_payload_passthrough(&tx, Bytes::from(sse_data), &mut pump).await {
+                    // Pass through frames that don't parse as OpenAI chunks,
+                    // keeping the transformed JSON when a transformer
+                    // produced one. Any out-of-band flushed text from an
+                    // accepted transformer chain is emitted as Anthropic events
+                    // before the frame itself.
+                    let sse_data = if json_str != original
+                        && serde_json::from_str::<serde_json::Value>(json_str).is_ok()
+                    {
+                        SseFrame {
+                            event: frame.event.clone(),
+                            data: json_str.to_string(),
+                        }
+                        .to_sse_string()
+                    } else {
+                        frame.to_sse_string()
+                    };
+                    let flushed_events = flushed_events_from_flush(json_str, event_hint, &flush);
+                    let mut flush_failed = false;
+                    for event in &flushed_events {
+                        if !send_sse_payload(&tx, Bytes::from(event.clone()), &mut pump).await {
+                            flush_failed = true;
+                            break;
+                        }
+                    }
+                    if flush_failed {
+                        if let Some(handle) = rollback.take() {
+                            handle.rollback();
+                        }
                         break;
                     }
+                    if !send_sse_payload_passthrough(&tx, Bytes::from(sse_data), &mut pump).await {
+                        if let Some(handle) = rollback.take() {
+                            handle.rollback();
+                        }
+                        break;
+                    }
+                    drop(rollback);
                     forwarded = true;
                 }
             },
@@ -259,42 +449,6 @@ pub async fn stream_response_translated(
             cache_creation_input_tokens: None,
             reasoning_tokens,
         });
-
-        if !chain.is_empty() {
-            let mut content_blocks = Vec::new();
-            if !accumulated_content.is_empty() {
-                content_blocks.push(serde_json::json!({
-                    "type": "text",
-                    "text": accumulated_content
-                }));
-            }
-            for (id, name, arguments) in &accumulated_tool_calls {
-                let input = serde_json::from_str::<serde_json::Value>(arguments)
-                    .unwrap_or_else(|_| serde_json::json!({"raw_arguments": arguments}));
-                content_blocks.push(serde_json::json!({
-                    "type": "tool_use",
-                    "id": id,
-                    "name": name,
-                    "input": input
-                }));
-            }
-
-            let resp_value = serde_json::json!({
-                "content": content_blocks,
-                "usage": {
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens
-                }
-            });
-
-            // This aggregate exists only for tracing, so external plugins are
-            // skipped: spawning a process to produce a discarded result costs
-            // latency and the plugin never sees an aggregated stream document.
-            if let Ok(transformed) = chain.apply_response_frame(resp_value) {
-                trace!(transformed_response = %serde_json::to_string(&transformed).unwrap_or_default(),
-                       "streaming response transformed");
-            }
-        }
 
         // OpenAI-compatible streams may omit the final usage chunk, leaving
         // input_tokens == 0 (translated Anthropic→OpenAI requests do not set
@@ -324,6 +478,17 @@ pub async fn stream_response_translated(
 
         let mut has_invalid_arguments = false;
         if !transport_error {
+            if !flushed_pending && !saw_openai_terminal && !tx.is_closed() {
+                let _ = flush_translated_pending_text(
+                    &tx,
+                    &chain,
+                    &mut pump,
+                    &mut translation_state,
+                    last_stream_id.as_deref().unwrap_or_default(),
+                    &seen_choices,
+                )
+                .await;
+            }
             has_invalid_arguments = send_translated_terminal_events(
                 &tx,
                 &mut translation_state,

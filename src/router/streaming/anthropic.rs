@@ -6,7 +6,7 @@ use crate::metrics::{
     ActiveStreamGuard,
 };
 use crate::sse::{SseFrame, StreamVerifyCtx};
-use crate::transformer::TransformerChain;
+use crate::transformer::{FrameFlush, TransformerChain};
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -25,6 +25,7 @@ pub async fn stream_anthropic_response_with_tracking(
     mut verify_ctx: StreamVerifyCtx,
     chain: TransformerChain,
 ) -> Response {
+    let chain = chain.fresh_for_stream();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(buffer_size);
     let tier_name = verify_ctx.tier_name.clone();
     let local_estimate = verify_ctx.local_estimate;
@@ -141,27 +142,47 @@ pub async fn stream_anthropic_response_with_tracking(
                     }
                 }
 
-                // Apply in-process response transformers if the
-                // chain is not empty. External plugins are
-                // skipped per frame; see `apply_response_frame`.
-                let output_frame = if !chain.is_empty() {
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) {
-                        if let Ok(transformed) = chain.apply_response_frame(value) {
-                            serde_json::to_string(&transformed)
-                                .unwrap_or_else(|_| json_str.to_string())
-                        } else {
-                            json_str.to_string()
-                        }
-                    } else {
-                        json_str.to_string()
-                    }
-                } else {
-                    json_str.to_string()
-                };
+                // Apply in-process response transformers if the chain is
+                // not empty. External plugins are skipped per frame; see
+                // `apply_frame_str_tracked_with_validator` for fallback
+                // semantics. Use the SSE event name as fallback when the JSON
+                // payload omits `type`.
+                let event_hint = frame.event.as_deref();
+                let original_has_type = event_kind.is_some();
+                let (output_frame, flush, rollback) = chain
+                    .apply_frame_str_tracked_with_validator(json_str, event_hint, |transformed| {
+                        transformed
+                            .get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
+                            || (!original_has_type
+                                && event_hint.is_some()
+                                && transformed.is_object())
+                    });
+                let mut rollback = Some(rollback);
 
-                // Reconstruct SSE frame. `to_sse_string` prefixes every line
-                // of a multi-line payload with `data: `, so a recovered
-                // multi-line tool argument is not silently truncated.
+                // Reconstruct SSE frame. A transformer that accepted the
+                // frame may have flushed text out-of-band in `flush`: deliver
+                // that text as schema-valid events before the frame itself.
+                // Upstream payload fields are never inspected or stripped.
+                let flushed_events = flushed_events_from_flush(&output_frame, event_hint, &flush);
+                let mut flush_failed = false;
+                for event in &flushed_events {
+                    if !send_sse_payload(&tx, Bytes::from(event.clone()), &mut pump).await {
+                        flush_failed = true;
+                        break;
+                    }
+                }
+                if flush_failed {
+                    if let Some(handle) = rollback.take() {
+                        handle.rollback();
+                    }
+                    break;
+                }
+
+                // `to_sse_string` prefixes every line of a multi-line payload
+                // with `data: `, so a recovered multi-line tool argument is
+                // not silently truncated.
                 let sse_data = SseFrame {
                     event: frame.event.clone(),
                     data: output_frame,
@@ -169,8 +190,12 @@ pub async fn stream_anthropic_response_with_tracking(
                 .to_sse_string();
 
                 if !send_sse_payload(&tx, Bytes::from(sse_data), &mut pump).await {
+                    if let Some(handle) = rollback.take() {
+                        handle.rollback();
+                    }
                     break;
                 }
+                drop(rollback);
                 forwarded = true;
             },
         }
@@ -499,4 +524,163 @@ pub(super) fn emit_anthropic_sse_events(
     events.push(format!("event: message_stop\ndata: {}\n\n", message_stop));
 
     events
+}
+
+/// Build the SSE payload of a text delta for one content block.
+fn flushed_text_delta_event(index: u64, text: &str) -> String {
+    format!(
+        "event: content_block_delta\ndata: {}\n\n",
+        serde_json::json!({
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "text_delta", "text": text}
+        })
+    )
+}
+
+/// Build the SSE payload that closes one content block.
+fn flushed_block_stop_event(index: u64) -> String {
+    format!(
+        "event: content_block_stop\ndata: {}\n\n",
+        serde_json::json!({"type": "content_block_stop", "index": index})
+    )
+}
+
+/// Convert out-of-band [`FrameFlush`] metadata produced by an accepted
+/// transformer chain into the SSE events that must precede `json_str`.
+///
+/// Flush metadata lives outside the JSON payload, so an upstream frame that
+/// happens to carry a `text` or reserved extension key is forwarded verbatim
+/// and never turned into synthetic assistant output.
+pub(super) fn flushed_events_from_flush(
+    json_str: &str,
+    event_hint: Option<&str>,
+    flush: &FrameFlush,
+) -> Vec<String> {
+    if flush.is_empty() {
+        return Vec::new();
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(json_str).ok();
+    let frame_type = parsed
+        .as_ref()
+        .and_then(|v| v.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .or(event_hint);
+    let index = parsed
+        .as_ref()
+        .and_then(|v| v.get("index"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+
+    let mut events = Vec::new();
+    match frame_type {
+        Some("content_block_stop") => {
+            if let Some(text) = flush.block_text.as_deref().filter(|t| !t.is_empty()) {
+                events.push(flushed_text_delta_event(index, text));
+            }
+        }
+        Some("message_stop") => {
+            // The message ended before these blocks were closed: deliver the
+            // flushed text of every block, then close that block, before the
+            // message terminal.
+            for block in &flush.pending_blocks {
+                if !block.text.is_empty() {
+                    events.push(flushed_text_delta_event(block.index, &block.text));
+                }
+                events.push(flushed_block_stop_event(block.index));
+            }
+        }
+        _ => {}
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flushed_events_from_flush;
+    use crate::transformer::{FlushedTextBlock, FrameFlush};
+
+    #[test]
+    fn flushed_text_at_a_block_stop_emits_a_delta() {
+        let stop = serde_json::json!({
+            "type": "content_block_stop",
+            "index": 2
+        })
+        .to_string();
+        let flush = FrameFlush {
+            block_text: Some("<thi".to_string()),
+            pending_blocks: Vec::new(),
+        };
+
+        let events = flushed_events_from_flush(&stop, None, &flush);
+        assert_eq!(events.len(), 1, "one delta must be emitted");
+        assert_eq!(
+            events[0],
+            "event: content_block_delta\ndata: {\"delta\":{\"text\":\"<thi\",\"type\":\"text_delta\"},\"index\":2,\"type\":\"content_block_delta\"}\n\n"
+        );
+    }
+
+    #[test]
+    fn flushed_text_at_a_header_only_block_stop_emits_a_delta() {
+        let stop = serde_json::json!({"index": 3}).to_string();
+        let flush = FrameFlush {
+            block_text: Some("<thi".to_string()),
+            pending_blocks: Vec::new(),
+        };
+
+        let events = flushed_events_from_flush(&stop, Some("content_block_stop"), &flush);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].contains("\"index\":3") && events[0].contains("<thi"));
+    }
+
+    #[test]
+    fn a_raw_stop_frame_with_reserved_or_text_fields_emits_nothing_when_flush_is_empty() {
+        let stop = serde_json::json!({
+            "type": "content_block_stop",
+            "index": 0,
+            "text": "upstream extension",
+            "_ccr_flushed_text": "spoofed"
+        })
+        .to_string();
+
+        let events = flushed_events_from_flush(&stop, None, &FrameFlush::default());
+        assert!(events.is_empty(), "a raw frame emitted a synthetic delta");
+    }
+
+    #[test]
+    fn flushed_blocks_at_a_message_stop_close_every_block() {
+        let stop = serde_json::json!({"type": "message_stop"}).to_string();
+        let flush = FrameFlush {
+            block_text: None,
+            pending_blocks: vec![
+                FlushedTextBlock {
+                    index: 0,
+                    text: "<thi".to_string(),
+                },
+                FlushedTextBlock {
+                    index: 1,
+                    text: "<th".to_string(),
+                },
+            ],
+        };
+
+        let events = flushed_events_from_flush(&stop, None, &flush);
+        assert_eq!(events.len(), 4, "a delta and a stop per block: {events:?}");
+        assert!(events[0].contains("\"index\":0") && events[0].contains("<thi"));
+        assert!(
+            events[1].starts_with("event: content_block_stop") && events[1].contains("\"index\":0")
+        );
+        assert!(events[2].contains("\"index\":1") && events[2].contains("<th"));
+        assert!(
+            events[3].starts_with("event: content_block_stop") && events[3].contains("\"index\":1")
+        );
+    }
+
+    #[test]
+    fn a_message_stop_never_emits_a_delta_for_an_empty_flush() {
+        let stop = serde_json::json!({"type": "message_stop"}).to_string();
+
+        let events = flushed_events_from_flush(&stop, None, &FrameFlush::default());
+        assert!(events.is_empty());
+    }
 }

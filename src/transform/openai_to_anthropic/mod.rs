@@ -42,6 +42,17 @@ impl Transformer for OpenAiToAnthropicTransformer {
         "openai-to-anthropic"
     }
 
+    fn supports_frame_shape(&self, frame: &Value) -> bool {
+        // This transformer converts a complete OpenAI response, not a
+        // streaming chunk: a chunk has no `message` to convert.
+        frame
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("message"))
+            .is_some()
+    }
+
     fn transform_request(&self, mut request: Value) -> Result<Value> {
         let request_obj = request
             .as_object_mut()

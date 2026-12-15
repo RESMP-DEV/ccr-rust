@@ -13,6 +13,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Fixed the streaming think-tag parse position, the fallback of a rejected
+  streaming frame, and the per-stream state snapshots:
+  - `ThinkTagTransformer` now emits the visible text that precedes a `<`
+    before it handles the tag, the partial tag, or the literal `<` branch,
+    so text such as `before <think>x</think>after` or `a < b` is no longer
+    dropped.
+  - The held-back text of a stream is flushed on the terminal frames
+    (`finish_reason`, `content_block_stop`, `message_stop`) when the stream
+    is not inside a thinking block; text held inside a thinking block stays
+    dropped.
+  - The parse position of an Anthropic content block is keyed by the content
+    block index and released on `content_block_stop`, so two blocks of one
+    message no longer share the held-back text or the thinking state.
+  - The OpenAI and GLM stream state is keyed by the `index` of the choice
+    (with the array position as the fallback for a chunk without an index),
+    so reordered or sparse choice indexes no longer mix the state of two
+    choices.
+  - The OpenAI-protocol stream falls back to the untransformed frame when a
+    transformed frame no longer parses as an OpenAI chunk, and rolls the
+    mutated transformer state back with it, so a frame the client never
+    receives cannot advance the parse position of a stateful transformer.
+  - A frame snapshot now covers only the stream keys the frame touches
+    instead of cloning and replacing the whole per-stream state map.
+
+- Fixed the streaming frame handling reported by the OpenRabbit review:
+  - A `message_stop` frame no longer carries a flushed `text` field. When it
+    arrives before the `content_block_stop` of a block, the pending text of
+    that block is delivered as a `content_block_delta` and the block is
+    closed before the message terminal, so no delta arrives after the message
+    ended and no pending text is lost.
+  - The OpenAI-to-Anthropic translated stream no longer runs the
+    transformer chain a second time on the translated Anthropic events;
+    the chain already ran on the OpenAI chunk, so the second pass applied
+    the transformers twice to the same content.
+  - The rollback handle of a tracked streaming frame now stays alive until
+    the frame reaches the client: a client disconnect on the translated
+    event or on the passthrough frame rolls the transformer state back
+    instead of committing it.
+  - A per-stream GLM transformer instance keys its state by a constant
+    stream key instead of the response `id`, so an upstream proxy that
+    varies or omits the `id` between the chunks of one stream no longer
+    resets the think-tag parse position. A shared instance still isolates
+    concurrent streams by `id`.
+  - A transformer that fails on a streaming frame now rolls the chain state
+    back inside the error path, so a caller that drops the returned rollback
+    handle cannot commit failed-frame state.
+  - `apply_frame_str_tracked` returns the original frame for an empty chain,
+    matching `apply_frame_str`.
+
 - Added OpenRabbit to the local anomaly scan. The scanner now probes the
   OpenRabbit listener on `127.0.0.1:8791` at `/healthz`, reads the OpenRabbit
   job queue from `~/.local/state/openrabbit/openrabbit.sqlite3` in
@@ -135,6 +184,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/local-operation.md` now says the MiniMax promote thresholds hold, and
   the `scripts/ccr_worker_usage.py` module docstring enumerates
   `agy-ccr-worker` alongside the other launchers it recognizes.
+
+- Fixed OpenAI-protocol streaming to run the response transformer chain on
+  every frame before translation: each OpenAI chunk and each passthrough
+  JSON frame are now transformed, and a failing or malformed transform falls
+  back to the original frame with a debug diagnostic instead of tearing down
+  the stream. Translated Anthropic events are forwarded as the translator
+  produced them, without a second transform pass over the same text. The
+  dead end-of-stream synthetic aggregate transform was removed.
+- Extended `ThinkTagTransformer` to strip complete `<think>`, `<thinking>`,
+  and `<reasoning>` blocks from OpenAI `message`/`delta` content and
+  Anthropic SSE `text_delta` text, not only Anthropic `content[].text`.
+- Isolated stateful transformers per stream: `TransformerChain::fresh_for_stream`
+  clones chains with fresh state at stream start and in `TransformerRegistry`
+  lookups, so concurrent streams can no longer poison each other's reasoning
+  classification. A fresh per-stream `GlmTransformer` or `ThinkTagTransformer`
+  keys its `<think>` parse position by a constant stream namespace plus the
+  choice index, so an upstream proxy that varies or omits the chunk `id`
+  cannot reset it; a shared instance keeps keying by chunk `id`, and a
+  missing `id` uses a namespace of its own instead of sharing a slot with a
+  literal `@unkeyed` id. Both maps stay bounded at 1,024 streams.
+- Made think-tag stripping stateful across streaming frames: a `<think>`
+  (or `<thinking>`, `<reasoning>`) tag split across deltas, and the reasoning
+  content between an opening and a closing tag, no longer reach the client
+  through the OpenAI `delta` path or the Anthropic `text_delta` path. The
+  parse position is tracked per stream, per choice, and per Anthropic content
+  block in a bounded map.
+- Delivered the text a transformer held back for a possible tag instead of
+  dropping it: it is flushed at `finish_reason`, at `content_block_stop`,
+  when `[DONE]` arrives with no `finish_reason` chunk, and on clean EOF,
+  always as a `content_block_delta` before the block is closed, while text
+  held inside a thinking block stays dropped and the stop reason of the
+  stream is left unchanged. When `message_stop` arrives before
+  `content_block_stop`, the held-back text of every block is delivered and
+  that block is closed before the message terminal, and the Anthropic
+  passthrough frames of the OpenAI-protocol route use the same handling.
+  The flushed text travels in out-of-band `FrameFlush` metadata separate from
+  the JSON payload (with SSE `event:` fallback when JSON `type` is absent),
+  so a raw upstream stop frame that carries a `text` or extension field is
+  forwarded unchanged and is never turned into visible assistant text.
+- Estimated the output tokens of an OpenAI-protocol stream from the original
+  upstream chunk when the provider reports no usage, so a transformer that
+  strips reasoning no longer zeroes the estimate.
+- Made a rolled-back streaming frame leave no trace in a stateful transformer:
+  the snapshot of a frame now covers the eviction and the recency order of the
+  bounded state maps as well as the active Anthropic message id, eviction runs
+  when a frame is committed instead of while it is being transformed, and the
+  chain restores the snapshots of a repeated transformer in reverse order so
+  the state returns to the earliest one.
+- Isolated streaming frames per transformer: a transformer that does not
+  understand the frame shape (for example `openai-to-anthropic` on a
+  streaming chunk) is skipped for that frame instead of failing the whole
+  chain, and the remaining transformers still run. A transformer that fails
+  still falls back to the original frame, and the state of the other
+  transformers is rolled back so a failed or rejected frame cannot leave a
+  stateful transformer (for example GLM) with an advanced parse position.
+- Replaced the per-frame context-free transformer warning with debug
+  diagnostics that name the transformer and the error, so a permanently
+  mismatched transformer no longer floods the log.
+- Hardened the GLM stream state on shared instances: the parse position is
+  evicted least-recently-used instead of first-in-first-out, the choice index
+  is part of the stream key, and a response without a usable `id` uses an
+  explicit unkeyed slot instead of colliding with a keyed stream.
 
 - Added observability and a compaction default to dynamic reasoning
   modulation. Every per-attempt policy evaluation now increments
