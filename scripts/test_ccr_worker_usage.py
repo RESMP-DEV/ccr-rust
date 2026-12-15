@@ -15,6 +15,43 @@ from unittest.mock import patch
 import ccr_worker_usage as usage
 
 
+def fixed_timestamp() -> tuple[str, str]:
+    """A reproducible noon timestamp and the rollout directory it belongs to."""
+    now = (
+        datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
+    )
+    return now.isoformat(), now.strftime("%Y/%m/%d")
+
+
+def session_meta(
+    stamp: str, cwd: str, originator: str = "codex-tui"
+) -> dict[str, object]:
+    """A Codex session_meta rollout record."""
+    return {
+        "timestamp": stamp,
+        "type": "session_meta",
+        "payload": {
+            "timestamp": stamp,
+            "cwd": cwd,
+            "originator": originator,
+        },
+    }
+
+
+def shell_call(stamp: str, command: str, call_id: str) -> dict[str, object]:
+    """An exec_command function_call rollout record."""
+    return {
+        "timestamp": stamp,
+        "type": "response_item",
+        "payload": {
+            "type": "function_call",
+            "name": "exec_command",
+            "arguments": json.dumps({"cmd": command}),
+            "call_id": call_id,
+        },
+    }
+
+
 class WorkerUsageTests(unittest.TestCase):
     def test_parse_listener_metrics_reads_active_and_tier_counters(self) -> None:
         metrics = """# HELP ccr_active_requests Current
@@ -386,24 +423,7 @@ ccr_requests_total{tier="zai"} 4
         self.assertNotIn("PROMPT_TEXT_MUST_NOT_LEAK", rendered)
 
     def test_parent_session_summary_classifies_first_turn_trigger(self) -> None:
-        now = (
-            datetime.now()
-            .astimezone()
-            .replace(hour=12, minute=0, second=0, microsecond=0)
-        )
-        stamp = now.isoformat()
-        day_path = now.strftime("%Y/%m/%d")
-
-        def meta(cwd: str) -> dict[str, object]:
-            return {
-                "timestamp": stamp,
-                "type": "session_meta",
-                "payload": {
-                    "timestamp": stamp,
-                    "cwd": cwd,
-                    "originator": "codex-tui",
-                },
-            }
+        stamp, day_path = fixed_timestamp()
 
         def task_started(trigger: object) -> dict[str, object]:
             return {
@@ -415,25 +435,13 @@ ccr_requests_total{tier="zai"} 4
                 },
             }
 
-        def shell_call(command: str, call_id: str) -> dict[str, object]:
-            return {
-                "timestamp": stamp,
-                "type": "response_item",
-                "payload": {
-                    "type": "function_call",
-                    "name": "exec_command",
-                    "arguments": json.dumps({"cmd": command}),
-                    "call_id": call_id,
-                },
-            }
-
         with TemporaryDirectory() as directory:
             root = Path(directory)
             self.write_rollout(
                 root,
                 f"{day_path}/rollout-a-root.jsonl",
                 [
-                    meta("/repo/root"),
+                    session_meta(stamp, "/repo/root"),
                     task_started("user"),
                     task_started(None),
                     {
@@ -441,14 +449,14 @@ ccr_requests_total{tier="zai"} 4
                         "type": "turn_context",
                         "payload": {"cwd": "/repo/root"},
                     },
-                    shell_call("rg ledger docs", "call-root"),
+                    shell_call(stamp, "rg ledger docs", "call-root"),
                 ],
             )
             self.write_rollout(
                 root,
                 f"{day_path}/rollout-b-child.jsonl",
                 [
-                    meta("/repo/child"),
+                    session_meta(stamp, "/repo/child"),
                     task_started(None),
                     task_started("user"),
                     {
@@ -456,8 +464,8 @@ ccr_requests_total{tier="zai"} 4
                         "type": "turn_context",
                         "payload": {"cwd": "/repo/child"},
                     },
-                    shell_call("rg child docs", "call-child-1"),
-                    shell_call("rg child tests", "call-child-2"),
+                    shell_call(stamp, "rg child docs", "call-child-1"),
+                    shell_call(stamp, "rg child tests", "call-child-2"),
                 ],
             )
 
@@ -510,7 +518,7 @@ ccr_requests_total{tier="zai"} 4
         ):
             usage.summarize_runs(Path(directory) / "missing", days=1)
 
-    def test_mutuallyExclusiveModesAreRejected(self) -> None:
+    def test_mutually_exclusive_modes_are_rejected(self) -> None:
         with self.assertRaises(SystemExit):
             usage.parse_args(["--runs-only", "--listener-only"])
 

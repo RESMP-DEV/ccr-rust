@@ -3,10 +3,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import unittest
-from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,6 +15,24 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import ccr_worker_usage as usage  # noqa: E402
+
+
+def _load_parent_test_fixtures():
+    path = SCRIPTS_DIR / "test_ccr_worker_usage.py"
+    spec = importlib.util.spec_from_file_location(
+        "_ccr_worker_usage_test_fixtures", path
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_TEST_FIXTURES = _load_parent_test_fixtures()
+fixed_timestamp = _TEST_FIXTURES.fixed_timestamp
+session_meta = _TEST_FIXTURES.session_meta
+shell_call = _TEST_FIXTURES.shell_call
 
 
 class LauncherAttributionTests(unittest.TestCase):
@@ -29,36 +47,7 @@ class LauncherAttributionTests(unittest.TestCase):
         return path
 
     def test_parent_session_counts_all_launchers_at_command_position(self) -> None:
-        now = (
-            datetime.now()
-            .astimezone()
-            .replace(hour=12, minute=0, second=0, microsecond=0)
-        )
-        stamp = now.isoformat()
-        day_path = now.strftime("%Y/%m/%d")
-
-        def meta(cwd: str) -> dict[str, object]:
-            return {
-                "timestamp": stamp,
-                "type": "session_meta",
-                "payload": {
-                    "timestamp": stamp,
-                    "cwd": cwd,
-                    "originator": "codex-tui",
-                },
-            }
-
-        def shell_call(command: str, call_id: str) -> dict[str, object]:
-            return {
-                "timestamp": stamp,
-                "type": "response_item",
-                "payload": {
-                    "type": "function_call",
-                    "name": "exec_command",
-                    "arguments": json.dumps({"cmd": command}),
-                    "call_id": call_id,
-                },
-            }
+        stamp, day_path = fixed_timestamp()
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -66,7 +55,7 @@ class LauncherAttributionTests(unittest.TestCase):
                 root,
                 f"{day_path}/rollout-launchers.jsonl",
                 [
-                    meta("/repo/launchers"),
+                    session_meta(stamp, "/repo/launchers"),
                     {
                         "timestamp": stamp,
                         "type": "event_msg",
@@ -80,22 +69,28 @@ class LauncherAttributionTests(unittest.TestCase):
                         "type": "turn_context",
                         "payload": {"cwd": "/repo/launchers"},
                     },
-                    shell_call("codex-ccr-worker --cwd /repo 'a'", "call-1"),
-                    shell_call("ccr-worker --cwd /repo 'b'", "call-2"),
+                    shell_call(stamp, "codex-ccr-worker --cwd /repo 'a'", "call-1"),
+                    shell_call(stamp, "ccr-worker --cwd /repo 'b'", "call-2"),
                     shell_call(
-                        "ccr-worker-lease --cwd /repo -- pi-worker 'c'", "call-3"
+                        stamp, "ccr-worker-lease --cwd /repo -- pi-worker 'c'", "call-3"
                     ),
-                    shell_call("cd /repo && pi-worker --model neon 'd'", "call-4"),
-                    shell_call("echo start; summon --mode oneshot 'e'", "call-5"),
                     shell_call(
-                        "echo x | agy --model claude-opus-5-5-high 'f'", "call-6"
+                        stamp, "cd /repo && pi-worker --model neon 'd'", "call-4"
                     ),
-                    shell_call("(agy --model gemini-4-neon-high 'g')", "call-7"),
-                    shell_call("FOO=bar ccr-worker --cwd /repo 'h'", "call-8"),
+                    shell_call(
+                        stamp, "echo start; summon --mode oneshot 'e'", "call-5"
+                    ),
+                    shell_call(
+                        stamp, "echo x | agy --model claude-opus-5-5-high 'f'", "call-6"
+                    ),
+                    shell_call(stamp, "(agy --model gemini-4-neon-high 'g')", "call-7"),
+                    shell_call(stamp, "FOO=bar ccr-worker --cwd /repo 'h'", "call-8"),
                     # Quoted / non-command-position occurrences must NOT count
-                    shell_call("echo 'ccr-worker pi-worker summon agy'", "call-9"),
-                    shell_call('rg "codex-ccr-worker" scripts/', "call-10"),
-                    shell_call("echo ccr-worker-lease", "call-11"),
+                    shell_call(
+                        stamp, "echo 'ccr-worker pi-worker summon agy'", "call-9"
+                    ),
+                    shell_call(stamp, 'rg "codex-ccr-worker" scripts/', "call-10"),
+                    shell_call(stamp, "echo ccr-worker-lease", "call-11"),
                 ],
             )
 
@@ -120,13 +115,7 @@ class LauncherAttributionTests(unittest.TestCase):
         )
 
     def test_parent_session_ignores_quoted_launchers(self) -> None:
-        now = (
-            datetime.now()
-            .astimezone()
-            .replace(hour=12, minute=0, second=0, microsecond=0)
-        )
-        stamp = now.isoformat()
-        day_path = now.strftime("%Y/%m/%d")
+        stamp, day_path = fixed_timestamp()
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
