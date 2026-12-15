@@ -480,7 +480,7 @@ class PolicyTests(unittest.TestCase):
         # chains, and MiniMax-M3.1-Flash remains the task-worker primary.
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "zai,glm-5.4",
         )
         self.assertEqual(
             policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES,
@@ -677,7 +677,7 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "zai,glm-5.4",
         )
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
 
@@ -702,7 +702,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "zai,glm-5.4",
         )
 
     def test_gemini_hydrogen_is_registered_but_unrouted(self) -> None:
@@ -790,9 +790,9 @@ class PolicyTests(unittest.TestCase):
                 "minimax,MiniMax-M3.1-Flash",
             ],
             "glm-workers.json": [
-                "minimax,MiniMax-M3.1-Flash",
-                "zai,glm-5.3-flash",
                 "zai,glm-5.4",
+                "zai,glm-5.3-flash",
+                "minimax,MiniMax-M3.1-Flash",
             ],
         }
         for consumer, tiers in expected.items():
@@ -1344,7 +1344,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("zai,glm-5.3-flash", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "zai,glm-5.4",
         )
 
     def test_glm53_is_aliased_onto_glm54_but_glm53_flash_is_real(self) -> None:
@@ -1374,7 +1374,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(policy.MACHINE_CONSUMERS[consumer], "zai,glm-5.4")
         self.assertEqual(
             policy.MACHINE_CONSUMERS["glm-workers.json"],
-            "minimax,MiniMax-M3.1-Flash",
+            "zai,glm-5.4",
         )
 
     def test_glm54_aliases_replace_the_glm53_aliases(self) -> None:
