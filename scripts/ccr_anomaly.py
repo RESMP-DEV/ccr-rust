@@ -522,6 +522,26 @@ def evaluate_lane_ood(
     return findings
 
 
+def _parse_quota_sample(line: str) -> tuple[datetime, float] | None:
+    try:
+        record = json.loads(line)
+        stamp = datetime.fromisoformat(record["captured_at"])
+        percentage = next(
+            (
+                float(limit["percentage"])
+                for limit in record["quota"]["limits"]
+                if limit.get("key") == "TOKENS_LIMIT|3"
+            ),
+            None,
+        )
+    except (ValueError, KeyError, TypeError):
+        return None
+    if percentage is None:
+        return None
+    aware = stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp
+    return aware, percentage
+
+
 def load_quota_baseline(
     path: Path = WATCH_JSONL, days: int = 28
 ) -> dict[int, list[float]]:
@@ -532,22 +552,10 @@ def load_quota_baseline(
     samples: list[tuple[datetime, float]] = []
     with path.open(errors="replace") as stream:
         for line in stream:
-            try:
-                record = json.loads(line)
-                stamp = datetime.fromisoformat(record["captured_at"])
-                percentage = next(
-                    (
-                        float(limit["percentage"])
-                        for limit in record["quota"]["limits"]
-                        if limit.get("key") == "TOKENS_LIMIT|3"
-                    ),
-                    None,
-                )
-            except (ValueError, KeyError, TypeError):
+            parsed = _parse_quota_sample(line)
+            if parsed is None or parsed[0].timestamp() < cutoff.timestamp():
                 continue
-            if percentage is None or stamp < cutoff:
-                continue
-            samples.append((stamp, percentage))
+            samples.append(parsed)
     samples.sort()
     hourly: dict[tuple[str, int], list[float]] = {}
     previous = None
@@ -593,21 +601,10 @@ def current_hour_quota_delta(path: Path = WATCH_JSONL) -> float | None:
     samples: list[tuple[datetime, float]] = []
     with path.open(errors="replace") as stream:
         for line in stream:
-            try:
-                record = json.loads(line)
-                stamp = datetime.fromisoformat(record["captured_at"])
-                percentage = next(
-                    (
-                        float(limit["percentage"])
-                        for limit in record["quota"]["limits"]
-                        if limit.get("key") == "TOKENS_LIMIT|3"
-                    ),
-                    None,
-                )
-            except (ValueError, KeyError, TypeError):
+            parsed = _parse_quota_sample(line)
+            if parsed is None or parsed[0].timestamp() < start.timestamp():
                 continue
-            if percentage is not None and stamp >= start:
-                samples.append((stamp, percentage))
+            samples.append(parsed)
     samples.sort()
     if len(samples) < 2:
         return None
