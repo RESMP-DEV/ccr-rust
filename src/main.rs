@@ -264,12 +264,18 @@ fn enabled_feature_summary() -> String {
         ("sindexer", cfg!(feature = "sindexer")),
         ("telemetry", cfg!(feature = "telemetry")),
     ];
-    features
+    let enabled = features
         .into_iter()
         .filter(|(_, enabled)| *enabled)
         .map(|(name, _)| name)
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    if enabled.is_empty() {
+        // No Cargo features enabled: keep the `Features:` line non-empty.
+        "(none)".to_string()
+    } else {
+        enabled
+    }
 }
 
 fn show_version() {

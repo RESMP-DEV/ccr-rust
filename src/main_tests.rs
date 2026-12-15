@@ -136,21 +136,36 @@ fn version_flag_reports_display_version() {
 }
 
 /// The reported feature list must mirror the enabled Cargo features.
+///
+/// This is a compile-time consistency regression guard: it checks that
+/// `enabled_feature_summary()` agrees with the `cfg!(feature = ...)` flags of
+/// this build. It is not a multi-feature permutation test.
 #[test]
 fn enabled_feature_summary_matches_cfg() {
     let summary = enabled_feature_summary();
-    for (name, enabled) in [
+    let features = [
         ("dashboard", cfg!(feature = "dashboard")),
         ("gp", cfg!(feature = "gp")),
         ("memory-graph", cfg!(feature = "memory-graph")),
         ("sindexer", cfg!(feature = "sindexer")),
         ("telemetry", cfg!(feature = "telemetry")),
-    ] {
+    ];
+    let any_enabled = features.iter().any(|(_, enabled)| *enabled);
+    if !any_enabled {
+        assert_eq!(
+            summary, "(none)",
+            "no features enabled: summary must be the \"(none)\" placeholder"
+        );
+    }
+    for (name, enabled) in features {
         assert_eq!(
             summary.split(',').any(|f| f.trim() == name),
             enabled,
             "feature {name} reported as enabled={enabled} in {summary:?}"
         );
     }
-    assert!(summary.split(',').all(|f| !f.trim().is_empty()));
+    assert!(
+        summary.split(',').all(|f| !f.trim().is_empty()),
+        "summary must not contain empty entries: {summary:?}"
+    );
 }
