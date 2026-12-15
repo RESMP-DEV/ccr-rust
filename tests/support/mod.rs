@@ -8,7 +8,7 @@ mod codex_stream;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{post, MethodRouter};
 use axum::Router;
 use bytes::Bytes;
 #[allow(unused_imports)]
@@ -77,6 +77,46 @@ pub(crate) async fn spawn_upstream(app: Router) -> String {
         let _ = axum::serve(listener, app).await;
     });
     format!("http://{addr}")
+}
+
+/// A router that serves `method` on `path`, the shape every mock upstream uses.
+pub(crate) fn upstream_router(path: &str, method: MethodRouter<()>) -> Router {
+    Router::new().route(path, method)
+}
+
+/// An SSE response carrying `rx`.
+pub(crate) fn sse_response(rx: ReceiverStream<Result<Bytes, std::io::Error>>) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(rx))
+        .unwrap()
+}
+
+/// Write `config_json` to a temporary file, load it, and build the app with `build`.
+pub(crate) fn app_from_config<F>(config_json: &str, build: F) -> Router
+where
+    F: FnOnce(ccr_rust::config::Config) -> Router,
+{
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, config_json).unwrap();
+    let config = ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap();
+    build(config)
+}
+
+/// Mount a single-hit mock on `path` that answers `body` as an SSE stream.
+pub(crate) async fn mount_sse_mock(mock_server: &wiremock::MockServer, path: &str, body: &str) {
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path(path))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_string(body.to_string())
+                .insert_header("content-type", "text/event-stream"),
+        )
+        .expect(1)
+        .mount(mock_server)
+        .await;
 }
 
 /// Load a `Config` from JSON the way the binary does, through a file on disk.
@@ -149,7 +189,7 @@ pub(crate) async fn start_gated_openai_sse_server(
     head: &'static str,
     tail: &'static str,
 ) -> String {
-    let app = Router::new().route(
+    let app = upstream_router(
         "/chat/completions",
         post(move || {
             let tail_gate = tail_gate.clone();
@@ -200,11 +240,7 @@ pub(crate) async fn start_gated_openai_sse_server(
                     upstream_closed.store(true, Ordering::SeqCst);
                 });
 
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/event-stream")
-                    .body(Body::from_stream(ReceiverStream::new(rx)))
-                    .unwrap()
+                sse_response(ReceiverStream::new(rx))
             }
         }),
     );
@@ -225,7 +261,7 @@ pub(crate) async fn start_chunked_sse_server(
     tail_gate: Option<Arc<Notify>>,
 ) -> String {
     let chunks = std::sync::Arc::new(chunks);
-    let app = Router::new().route(
+    let app = upstream_router(
         route,
         post({
             let chunks = chunks.clone();
@@ -252,11 +288,7 @@ pub(crate) async fn start_chunked_sse_server(
                         }
                     });
 
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/event-stream")
-                        .body(Body::from_stream(ReceiverStream::new(rx)))
-                        .unwrap()
+                    sse_response(ReceiverStream::new(rx))
                 }
             }
         }),

@@ -3,14 +3,12 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
 use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::json;
 use support::skip_if_localhost_bind_unavailable;
-use tokio::net::TcpListener;
 use tokio::time::{timeout, Duration};
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
@@ -83,21 +81,12 @@ async fn start_gated_openai_stream_server(
                     let _ = tx.send(Ok(Bytes::from(tail))).await;
                 });
 
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/event-stream")
-                    .body(Body::from_stream(ReceiverStream::new(rx)))
-                    .unwrap()
+                support::sse_response(ReceiverStream::new(rx))
             }
         }),
     );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    format!("http://{addr}")
+    support::spawn_upstream(app).await
 }
 
 fn parse_sse_events(body: &str) -> Vec<SseEvent> {
@@ -222,12 +211,7 @@ async fn test_responses_non_stream_returns_response_object() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
     let request = json!({
         "model": "mock,test-model",
         "instructions": "You are a helpful assistant.",
@@ -305,11 +289,7 @@ async fn test_responses_accepts_zstd_encoded_request_body() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -379,11 +359,7 @@ async fn test_responses_normalizes_developer_role_for_backend() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -448,11 +424,7 @@ async fn test_responses_anthropic_protocol_routes_to_messages_endpoint() {
         .await;
 
     let config_json = make_test_config_anthropic(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -579,11 +551,7 @@ async fn test_responses_stream_emits_required_events() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -674,11 +642,7 @@ async fn test_responses_stream_emits_delta_before_upstream_completion() {
     let mock_url = start_gated_openai_stream_server(tail_gate.clone()).await;
 
     let config_json = make_test_config(&mock_url);
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -841,11 +805,7 @@ async fn test_responses_stream_merges_tool_call_deltas_across_chunks() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -1032,11 +992,7 @@ async fn test_responses_stream_complex_mixed_content_and_tools() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -1148,11 +1104,7 @@ async fn test_responses_stream_maps_errors_to_response_failed() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -1223,11 +1175,7 @@ async fn test_responses_stream_preserves_exhausted_tier_rate_limit() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -1289,11 +1237,7 @@ async fn test_responses_stream_recovers_when_upstream_sends_anthropic_events() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request = json!({
         "model": "mock,test-model",

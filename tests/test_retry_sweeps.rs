@@ -59,12 +59,8 @@ async fn spawn_flaky_upstream(failures: usize, failure_status: u16) -> (String, 
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), hits)
+    let url = support::spawn_upstream(app).await;
+    (url, hits)
 }
 
 /// Upstream that holds its first request open until released, then answers.
@@ -98,12 +94,8 @@ async fn spawn_blocking_upstream() -> (String, Arc<Notify>, Arc<Notify>) {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), started, release)
+    let url = support::spawn_upstream(app).await;
+    (url, started, release)
 }
 
 /// Upstream that always answers 429 with a Retry-After header.
@@ -125,12 +117,8 @@ async fn spawn_rate_limited_upstream(retry_after: &'static str) -> (String, Arc<
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), hits)
+    let url = support::spawn_upstream(app).await;
+    (url, hits)
 }
 
 /// Build test config pointing at the flaky upstream. `retry_sweeps` is the

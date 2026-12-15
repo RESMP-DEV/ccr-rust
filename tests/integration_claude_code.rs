@@ -215,12 +215,7 @@ async fn test_claude_code_passthrough_basic_request() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let resp = app
         .oneshot(
@@ -294,12 +289,7 @@ async fn test_claude_code_passthrough_with_system_prompt() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request_body = json!({
         "model": "mock,claude-sonnet-4-6",
@@ -365,24 +355,10 @@ async fn test_claude_code_passthrough_streaming() {
         })
     );
 
-    Mock::given(method("POST"))
-        .and(path("/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(sse_body)
-                .insert_header("content-type", "text/event-stream"),
-        )
-        .expect(1)
-        .mount(&mock_server)
-        .await;
+    support::mount_sse_mock(&mock_server, "/chat/completions", &sse_body).await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request_body = json!({
         "model": "mock,claude-sonnet-4-6",
@@ -454,12 +430,7 @@ async fn test_claude_code_thinking_preserved_in_response() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request_body = json!({
         "model": "mock,deepseek-reasoner",
@@ -540,24 +511,10 @@ async fn test_claude_code_thinking_in_streaming_response() {
         })
     );
 
-    Mock::given(method("POST"))
-        .and(path("/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(sse_body)
-                .insert_header("content-type", "text/event-stream"),
-        )
-        .expect(1)
-        .mount(&mock_server)
-        .await;
+    support::mount_sse_mock(&mock_server, "/chat/completions", &sse_body).await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request_body = json!({
         "model": "mock,deepseek-reasoner",
@@ -627,12 +584,7 @@ async fn test_claude_code_thinking_empty_reasoning_skipped() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request_body = json!({
         "model": "mock,claude-sonnet-4-6",
@@ -698,12 +650,7 @@ async fn test_claude_code_thinking_only_no_content() {
         .await;
 
     let config_json = make_test_config(&mock_server.uri());
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(&config_json, build_app);
 
     let request_body = json!({
         "model": "mock,deepseek-reasoner",
@@ -802,12 +749,7 @@ async fn test_claude_code_end_to_end_with_tier_retries() {
         "API_TIMEOUT_MS": 5000
     });
 
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
-
-    let cfg = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(cfg);
+    let app = support::app_from_config(&serde_json::to_string_pretty(&config).unwrap(), build_app);
 
     let request_body = json!({
         "model": "mock,claude-sonnet-4-6",
@@ -876,16 +818,7 @@ async fn test_streamed_usage_estimate_fallback_records_no_fake_drift() {
         })
     );
 
-    Mock::given(method("POST"))
-        .and(path("/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(sse_body)
-                .insert_header("content-type", "text/event-stream"),
-        )
-        .expect(1)
-        .mount(&mock_server)
-        .await;
+    support::mount_sse_mock(&mock_server, "/chat/completions", &sse_body).await;
 
     // Unique provider name so the drift-state assertion cannot collide with
     // other tests in this binary that share the global metrics state.
@@ -903,16 +836,10 @@ async fn test_streamed_usage_estimate_fallback_records_no_fake_drift() {
         },
         "API_TIMEOUT_MS": 5000
     });
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(
-        &config_path,
-        serde_json::to_string_pretty(&config_value).unwrap(),
-    )
-    .unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = support::app_from_config(
+        &serde_json::to_string_pretty(&config_value).unwrap(),
+        build_app,
+    );
 
     let request_body = json!({
         "model": "drift-probe-mock,claude-sonnet-4-6",

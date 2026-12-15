@@ -14,7 +14,6 @@ use axum::Router;
 use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::json;
-use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
@@ -85,7 +84,7 @@ async fn spawn_gated_openai_sse_server(
     tail_gate: Option<Arc<Notify>>,
     upstream_closed: Arc<AtomicBool>,
 ) -> String {
-    let app = Router::new().route(
+    let app = support::upstream_router(
         "/chat/completions",
         post(move || {
             let tail_gate = tail_gate.clone();
@@ -144,21 +143,12 @@ async fn spawn_gated_openai_sse_server(
                     upstream_closed.store(true, Ordering::SeqCst);
                 });
 
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/event-stream")
-                    .body(Body::from_stream(ReceiverStream::new(rx)))
-                    .unwrap()
+                support::sse_response(ReceiverStream::new(rx))
             }
         }),
     );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    format!("http://{addr}")
+    support::spawn_upstream(app).await
 }
 
 async fn send_streaming_message(state: AppState) -> Response {

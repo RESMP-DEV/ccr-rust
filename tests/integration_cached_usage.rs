@@ -230,16 +230,7 @@ async fn anthropic_stream_message_start_cache_fields_recorded() {
         json!({"type": "message_stop"})
     );
 
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(sse_body)
-                .insert_header("content-type", "text/event-stream"),
-        )
-        .expect(1)
-        .mount(&mock_server)
-        .await;
+    support::mount_sse_mock(&mock_server, "/v1/messages", &sse_body).await;
 
     let config_json = json!({
         "Providers": [
@@ -428,16 +419,7 @@ async fn run_openai_stream_usage_case(
         })
     );
 
-    Mock::given(method("POST"))
-        .and(path("/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(sse_body)
-                .insert_header("content-type", "text/event-stream"),
-        )
-        .expect(1)
-        .mount(&mock_server)
-        .await;
+    support::mount_sse_mock(&mock_server, "/chat/completions", &sse_body).await;
 
     let config_json = json!({
         "Providers": [{
