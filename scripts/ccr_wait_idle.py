@@ -26,8 +26,13 @@ class IdleSnapshot:
     active_streams: float
 
 
-class BusyListener(RuntimeError):
+class BusyListenerError(RuntimeError):
     pass
+
+
+# The pre-rename name stays bound so callers outside this module (the idle
+# gate test) keep working; the class itself carries the Error suffix.
+BusyListener = BusyListenerError
 
 
 def parse_metrics(metrics: str) -> IdleSnapshot:
@@ -100,10 +105,10 @@ def wait_until_idle(
         time.sleep(min(poll_interval, remaining))
 
     if last_error is not None:
-        raise BusyListener(
+        raise BusyListenerError(
             f"listener did not provide stable idle metrics: {last_error}"
         ) from last_error
-    raise BusyListener(
+    raise BusyListenerError(
         "listener stayed busy or metrics did not become stable before timeout"
     )
 
@@ -150,7 +155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stable_samples=arguments.stable_samples,
             request_timeout=arguments.request_timeout,
         )
-    except (BusyListener, ValueError) as error:
+    except (BusyListenerError, ValueError) as error:
         if arguments.json:
             print(json.dumps({"ok": False, "error": str(error)}))
         else:

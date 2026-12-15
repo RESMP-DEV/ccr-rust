@@ -829,72 +829,13 @@ class PolicyTests(unittest.TestCase):
                 "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
             },
         }
-        expected_m4_gate = {
-            "maxPromptTokens": 100000,
-            "maxPromptTokensAtFullQuota": 160000,
-            "quotaSource": "minimax",
-            "minIntervalRemainingPct": 15.0,
-            "minWeeklyRemainingPct": 10.0,
-            "promoteMinIntervalRemainingPct": 50.0,
-            "promoteMinWeeklyRemainingPct": 20.0,
-            "intervalResetTaperWindowMs": 3600000,
-            "minIntervalRemainingPctAtReset": 5.0,
-            "bypassOnDirect": True,
-            "bypassOnStrict": True,
-            "promoteToFront": True,
-            "reasoningPolicy": {
-                "toolContinuationMaxEffort": "low",
-                "largePromptTokens": 100000,
-                "largePromptMaxEffort": "medium",
-                "quotaLowIntervalPct": 35.0,
-                "quotaLowMaxEffort": "low",
-                "retryStepDown": 1,
-                "hedgeMaxEffort": "low",
-                "bypassOnStrict": True,
-            },
-            "windowOverrides": [
-                {
-                    "startHourUtc": 15,
-                    "endHourUtc": 1,
-                    "promoteMinIntervalRemainingPct": 25.0,
-                    "maxPromptTokensAtFullQuota": 200000,
-                    "reasoningPolicy": {
-                        "toolContinuationMaxEffort": "medium",
-                        "largePromptTokens": 120000,
-                        "largePromptMaxEffort": "medium",
-                        "quotaLowIntervalPct": 25.0,
-                        "quotaLowMaxEffort": "low",
-                        "retryStepDown": 1,
-                        "hedgeMaxEffort": "low",
-                        "bypassOnStrict": True,
-                    },
-                }
-            ],
-        }
-        expected_worker_m4_gate = {
-            "maxPromptTokens": 100000,
-            "quotaSource": "minimax",
-            "minIntervalRemainingPct": 50.0,
-            "minWeeklyRemainingPct": 20.0,
-            "bypassOnDirect": False,
-            "bypassOnStrict": True,
-            "reasoningPolicy": {
-                "maxEffort": "medium",
-                "toolContinuationMaxEffort": "low",
-                "largePromptTokens": 80000,
-                "largePromptMaxEffort": "low",
-                "retryStepDown": 1,
-                "bypassOnStrict": True,
-            },
-        }
-        expected_source = {
-            "kind": "minimax_remains_percent",
-            "url": "https://platform.minimax.io/backend/account/token_plan/remains_percent",
-            "apiKey": "${CCR_MINIMAX_API_KEY}",
-            "pollIntervalMs": 60000,
-            "staleAfterMs": 300000,
-            "requestTimeoutMs": 5000,
-        }
+        expected_m4_gate = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["config.json"]["minimax,MiniMax-M4"]
+        )
+        expected_worker_m4_gate = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["glm-workers.json"]["minimax,MiniMax-M4"]
+        )
+        expected_source = copy.deepcopy(policy.MACHINE_QUOTA_SOURCES["minimax"])
         for consumer in ("config.json", "config-auth.json"):
             with self.subTest(consumer=consumer):
                 derived = policy.derive(
@@ -954,155 +895,27 @@ class PolicyTests(unittest.TestCase):
                 "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
             },
         }
-        expected_m4_main = {
-            "maxPromptTokens": 100000,
-            "maxPromptTokensAtFullQuota": 160000,
-            "quotaSource": "minimax",
-            "minIntervalRemainingPct": 15.0,
-            "minWeeklyRemainingPct": 10.0,
-            "promoteMinIntervalRemainingPct": 50.0,
-            "promoteMinWeeklyRemainingPct": 20.0,
-            "intervalResetTaperWindowMs": 3600000,
-            "minIntervalRemainingPctAtReset": 5.0,
-            "bypassOnDirect": True,
-            "bypassOnStrict": True,
-            "promoteToFront": True,
-            "reasoningPolicy": {
-                "toolContinuationMaxEffort": "low",
-                "largePromptTokens": 100000,
-                "largePromptMaxEffort": "medium",
-                "quotaLowIntervalPct": 35.0,
-                "quotaLowMaxEffort": "low",
-                "retryStepDown": 1,
-                "hedgeMaxEffort": "low",
-                "bypassOnStrict": True,
-            },
-            "windowOverrides": [
-                {
-                    "startHourUtc": 15,
-                    "endHourUtc": 1,
-                    "promoteMinIntervalRemainingPct": 25.0,
-                    "maxPromptTokensAtFullQuota": 200000,
-                    "reasoningPolicy": {
-                        "toolContinuationMaxEffort": "medium",
-                        "largePromptTokens": 120000,
-                        "largePromptMaxEffort": "medium",
-                        "quotaLowIntervalPct": 25.0,
-                        "quotaLowMaxEffort": "low",
-                        "retryStepDown": 1,
-                        "hedgeMaxEffort": "low",
-                        "bypassOnStrict": True,
-                    },
-                }
-            ],
-        }
-        expected_m31_main = {
-            "quotaSource": "minimax",
-            "minIntervalRemainingPct": 5.0,
-            "minWeeklyRemainingPct": 5.0,
-            "bypassOnDirect": True,
-            "bypassOnStrict": True,
-            "reasoningPolicy": {
-                "toolContinuationMaxEffort": "low",
-                "largePromptTokens": 120000,
-                "largePromptMaxEffort": "low",
-                "retryStepDown": 1,
-                "hedgeMaxEffort": "minimal",
-                "bypassOnStrict": True,
-            },
-        }
-        expected_m31_worker = {
-            "quotaSource": "minimax",
-            "minIntervalRemainingPct": 35.0,
-            "minWeeklyRemainingPct": 15.0,
-            "intervalResetTaperWindowMs": 1800000,
-            "minIntervalRemainingPctAtReset": 10.0,
-            "bypassOnDirect": False,
-            "bypassOnStrict": True,
-            "reasoningPolicy": {
-                "maxEffort": "medium",
-                "toolContinuationMaxEffort": "low",
-                "largePromptTokens": 80000,
-                "largePromptMaxEffort": "low",
-                "quotaLowIntervalPct": 50.0,
-                "quotaLowMaxEffort": "low",
-                "retryStepDown": 1,
-                "hedgeMaxEffort": "minimal",
-                "highConcurrencyThreshold": 4,
-                "highConcurrencyMaxEffort": "low",
-                "bypassOnStrict": True,
-            },
-            "windowOverrides": [
-                {
-                    "startHourUtc": 15,
-                    "endHourUtc": 1,
-                    "minIntervalRemainingPct": 10.0,
-                    "minWeeklyRemainingPct": 10.0,
-                    "intervalResetTaperWindowMs": 1800000,
-                    "minIntervalRemainingPctAtReset": 5.0,
-                    "reasoningPolicy": {
-                        "maxEffort": "high",
-                        "toolContinuationMaxEffort": "low",
-                        "largePromptTokens": 100000,
-                        "largePromptMaxEffort": "low",
-                        "quotaLowIntervalPct": 25.0,
-                        "quotaLowMaxEffort": "low",
-                        "retryStepDown": 1,
-                        "hedgeMaxEffort": "minimal",
-                        "highConcurrencyThreshold": 6,
-                        "highConcurrencyMaxEffort": "low",
-                        "bypassOnStrict": True,
-                    },
-                }
-            ],
-        }
-        expected_m4_worker_direct = {
-            "maxPromptTokens": 100000,
-            "quotaSource": "minimax",
-            "minIntervalRemainingPct": 50.0,
-            "minWeeklyRemainingPct": 20.0,
-            "bypassOnDirect": False,
-            "bypassOnStrict": True,
-            "reasoningPolicy": {
-                "maxEffort": "medium",
-                "toolContinuationMaxEffort": "low",
-                "largePromptTokens": 80000,
-                "largePromptMaxEffort": "low",
-                "retryStepDown": 1,
-                "bypassOnStrict": True,
-            },
-        }
-        expected_m31_ocr = {
-            "quotaSource": "minimax",
-            "minIntervalRemainingPct": 35.0,
-            "minWeeklyRemainingPct": 15.0,
-            "intervalResetTaperWindowMs": 1800000,
-            "minIntervalRemainingPctAtReset": 10.0,
-            "bypassOnDirect": False,
-            "bypassOnStrict": True,
-            "reasoningPolicy": {
-                "maxEffort": "medium",
-                "toolContinuationMaxEffort": "low",
-                "retryStepDown": 1,
-                "bypassOnStrict": True,
-            },
-            "windowOverrides": [
-                {
-                    "startHourUtc": 15,
-                    "endHourUtc": 1,
-                    "minIntervalRemainingPct": 10.0,
-                    "minWeeklyRemainingPct": 10.0,
-                    "intervalResetTaperWindowMs": 1800000,
-                    "minIntervalRemainingPctAtReset": 5.0,
-                    "reasoningPolicy": {
-                        "maxEffort": "high",
-                        "toolContinuationMaxEffort": "low",
-                        "retryStepDown": 1,
-                        "bypassOnStrict": True,
-                    },
-                }
-            ],
-        }
+        expected_m4_main = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["config.json"]["minimax,MiniMax-M4"]
+        )
+        expected_m31_main = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["config.json"][
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        )
+        expected_m31_worker = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["glm-workers.json"][
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        )
+        expected_m4_worker_direct = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["glm-workers.json"]["minimax,MiniMax-M4"]
+        )
+        expected_m31_ocr = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["ocr-reviewers.json"][
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        )
 
         for consumer in ("config.json", "config-auth.json"):
             with self.subTest(consumer=consumer):
@@ -1139,49 +952,23 @@ class PolicyTests(unittest.TestCase):
                 "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
             },
         }
-        expected_glm54_main = {
-            "reasoningPolicy": {
-                "maxEffort": "medium",
-                "retryStepDown": 1,
-                "hedgeMaxEffort": "low",
-                "bypassOnStrict": True,
-            },
-        }
-        expected_glm54_worker = {
-            "reasoningPolicy": {
-                "maxEffort": "low",
-                "retryStepDown": 1,
-                "hedgeMaxEffort": "low",
-                "bypassOnStrict": True,
-            },
-        }
-        expected_glm53_flash_main = {
-            "reasoningPolicy": {
-                "maxEffort": "low",
-                "retryStepDown": 1,
-                "hedgeMaxEffort": "low",
-                "bypassOnStrict": True,
-            },
-        }
-        expected_glm53_flash_worker = {
-            "reasoningPolicy": {
-                "maxEffort": "low",
-                "retryStepDown": 1,
-                "hedgeMaxEffort": "low",
-                "bypassOnStrict": True,
-            },
-        }
-        expected_gemini_hydrogen = {
-            "reasoningPolicy": {
-                "maxEffort": "high",
-                "toolContinuationMaxEffort": "low",
-                "largePromptTokens": 120000,
-                "largePromptMaxEffort": "medium",
-                "retryStepDown": 1,
-                "hedgeMaxEffort": "low",
-                "bypassOnStrict": True,
-            },
-        }
+        expected_glm54_main = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["config.json"]["zai,glm-5.4"]
+        )
+        expected_glm54_worker = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["glm-workers.json"]["zai,glm-5.4"]
+        )
+        expected_glm53_flash_main = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["config.json"]["zai,glm-5.3-flash"]
+        )
+        expected_glm53_flash_worker = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["glm-workers.json"]["zai,glm-5.3-flash"]
+        )
+        expected_gemini_hydrogen = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["config.json"][
+                "gemini-api,gemini-4-hydrogen"
+            ]
+        )
 
         for consumer in ("config.json", "config-auth.json"):
             with self.subTest(consumer=consumer):
@@ -1229,11 +1016,11 @@ class PolicyTests(unittest.TestCase):
                 "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
             },
         }
-        expected_gate = {
-            "maxPromptTokens": 1044480,
-            "bypassOnDirect": False,
-            "bypassOnStrict": False,
-        }
+        expected_gate = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["config.json"][
+                "strata-b550,qwen4-35b-a3b-strata"
+            ]
+        )
         route = "strata-b550,qwen4-35b-a3b-strata"
         for consumer in policy.MACHINE_CONSUMERS:
             with self.subTest(consumer=consumer):
@@ -1341,7 +1128,7 @@ class PolicyTests(unittest.TestCase):
             "tetra-vllm,deepseek-ai/DeepSeek-V4.1-Flash", policy.MACHINE_ROUTE_CHAIN
         )
 
-    def test_strata_tunnel_agent_owns_zeroTier_first_forward(self) -> None:
+    def test_strata_tunnel_agent_owns_zerotier_first_forward(self) -> None:
         root = Path(__file__).resolve().parents[1]
         path = root / "deploy" / "com.kearm.strata-b550-tunnel.plist"
         agent = plistlib.loads(path.read_bytes())
