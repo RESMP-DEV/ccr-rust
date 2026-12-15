@@ -6,12 +6,12 @@
 //! CCR-Rust must detect these and cascade to the next tier.
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use axum::routing::post;
 use axum::Router;
 use serde_json::json;
 use std::time::{Duration, Instant};
-use support::{skip_if_localhost_bind_unavailable, spawn_upstream};
+use support::{messages_request, skip_if_localhost_bind_unavailable, spawn_upstream};
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -153,17 +153,7 @@ async fn stream_error_in_200_cascades_to_next_tier() {
         "stream": true
     });
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(messages_request(&body)).await.unwrap();
 
     assert_eq!(
         resp.status(),
@@ -243,17 +233,7 @@ async fn overload_error_in_200_cascades() {
         "stream": true
     });
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(messages_request(&body)).await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
 }
@@ -330,14 +310,8 @@ async fn string_error_in_non_streaming_200_cascades() {
     });
 
     let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&request).unwrap()))
-                .unwrap(),
-        )
+        .clone()
+        .oneshot(messages_request(&request))
         .await
         .unwrap();
 
@@ -397,17 +371,7 @@ async fn valid_200_response_not_treated_as_error() {
         "max_tokens": 100
     });
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(messages_request(&body)).await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
 
@@ -485,17 +449,7 @@ async fn first_event_timeout_cascades_to_next_tier() {
     });
 
     let started = Instant::now();
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(messages_request(&body)).await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(
@@ -546,17 +500,7 @@ async fn stream_idle_timeout_emits_error_event() {
         "stream": true
     });
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(messages_request(&body)).await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
 

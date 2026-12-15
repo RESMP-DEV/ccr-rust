@@ -12,7 +12,7 @@ use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use ccr_rust::config::TierRetryConfig;
-use support::skip_if_localhost_bind_unavailable;
+use support::{messages_request, skip_if_localhost_bind_unavailable};
 mod support;
 
 // ---------------------------------------------------------------------------
@@ -963,17 +963,7 @@ async fn multi_tier_cascade_on_failure() {
         "max_tokens": 50
     });
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(messages_request(&body)).await.unwrap();
 
     // Should succeed via tier-1 after tier-0 exhaustion
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1340,14 +1330,8 @@ async fn adaptive_backoff_per_tier_configuration() {
 
     let start = Instant::now();
     let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&request_body).unwrap()))
-                .unwrap(),
-        )
+        .clone()
+        .oneshot(messages_request(&request_body))
         .await
         .unwrap();
     let elapsed = start.elapsed();
@@ -1630,18 +1614,7 @@ async fn post_messages(app: &Router, model: &str) -> StatusCode {
         "messages": [{"role": "user", "content": "hello"}],
         "max_tokens": 100
     });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(messages_request(&body)).await.unwrap();
     resp.status()
 }
 
@@ -1771,18 +1744,7 @@ async fn post_messages_returning_body(
         "messages": [{"role": "user", "content": "hello"}],
         "max_tokens": 100
     });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(messages_request(&body)).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await

@@ -14,7 +14,6 @@ use axum::Router;
 use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::json;
-use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::{sleep, timeout};
 use tokio_stream::wrappers::ReceiverStream;
@@ -43,12 +42,7 @@ fn build_app(state: AppState) -> Router {
 
 async fn start_router_server(state: AppState) -> String {
     let app = build_app(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    format!("http://{addr}")
+    support::spawn_upstream(app).await
 }
 
 fn load_test_config(mock_url: &str, protocol: &str) -> Config {
@@ -580,13 +574,9 @@ async fn non_streaming_response_drops_active_request_guard_synchronously() {
                 .unwrap()
         }),
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app_mock).await;
-    });
+    let mock_url = support::spawn_upstream(app_mock).await;
 
-    let state = build_test_state(load_test_config(&format!("http://{addr}"), "anthropic"));
+    let state = build_test_state(load_test_config(&mock_url, "anthropic"));
     let app = build_app(state.clone());
 
     let req = Request::builder()
@@ -673,11 +663,7 @@ async fn translated_short_sse_keeps_request_guard_after_upstream_eof_until_clien
             }
         }),
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app_mock).await;
-    });
+    let mock_url = support::spawn_upstream(app_mock).await;
 
     for (uri, payload) in [
         (
@@ -698,7 +684,7 @@ async fn translated_short_sse_keeps_request_guard_after_upstream_eof_until_clien
         ),
     ] {
         upstream_eof_sent.store(false, Ordering::SeqCst);
-        let state = build_test_state(load_test_config(&format!("http://{addr}"), "anthropic"));
+        let state = build_test_state(load_test_config(&mock_url, "anthropic"));
         let app = build_app(state.clone());
         let resp = app
             .oneshot(
@@ -763,16 +749,12 @@ async fn forced_non_streaming_json_to_sse_fallback_counts_active_stream_until_dr
                 .unwrap()
         }),
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app_mock).await;
-    });
+    let mock_url = support::spawn_upstream(app_mock).await;
 
     let config_json = json!({
         "Providers": [{
             "name": "mock",
-            "api_base_url": format!("http://{addr}"),
+            "api_base_url": mock_url,
             "api_key": "test-key",
             "models": ["test-model"],
             "protocol": "anthropic",

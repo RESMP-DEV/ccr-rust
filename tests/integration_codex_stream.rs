@@ -77,13 +77,9 @@ async fn test_anthropic_stream_chunk_boundary_inside_frame_is_parsed() {
     ];
 
     let upstream_url = start_anthropic_stream_server(stream_chunks).await;
-    let config_json = support::make_test_config("anthropic", &upstream_url);
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = support::build_app(config);
+    let config_json: Value =
+        serde_json::from_str(&support::make_test_config("anthropic", &upstream_url)).unwrap();
+    let app = support::build_app(support::load_config(&config_json));
 
     let resp = support::make_codex_stream_request(&app).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -166,13 +162,9 @@ async fn test_anthropic_stream_emits_first_assistant_delta_before_completion() {
     let upstream_url =
         support::start_chunked_sse_server("/messages", stream_chunks, Some(release_tail.clone()))
             .await;
-    let config_json = support::make_test_config("anthropic", &upstream_url);
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = support::build_app(config);
+    let config_json: Value =
+        serde_json::from_str(&support::make_test_config("anthropic", &upstream_url)).unwrap();
+    let app = support::build_app(support::load_config(&config_json));
 
     let resp = timeout(
         Duration::from_secs(5),
@@ -285,13 +277,9 @@ async fn test_anthropic_stream_tool_deltas_and_stop_events_are_well_formed() {
     ];
 
     let upstream_url = start_anthropic_stream_server(stream_chunks).await;
-    let config_json = support::make_test_config("anthropic", &upstream_url);
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = support::build_app(config);
+    let config_json: Value =
+        serde_json::from_str(&support::make_test_config("anthropic", &upstream_url)).unwrap();
+    let app = support::build_app(support::load_config(&config_json));
 
     let resp = support::make_codex_stream_request(&app).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -380,13 +368,9 @@ async fn test_anthropic_stream_emits_exactly_one_done_marker_at_end() {
     ];
 
     let upstream_url = start_anthropic_stream_server(stream_chunks).await;
-    let config_json = support::make_test_config("anthropic", &upstream_url);
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = support::build_app(config);
+    let config_json: Value =
+        serde_json::from_str(&support::make_test_config("anthropic", &upstream_url)).unwrap();
+    let app = support::build_app(support::load_config(&config_json));
 
     let resp = support::make_codex_stream_request(&app).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -448,13 +432,9 @@ async fn test_anthropic_stream_utf8_split_across_chunks() {
     ];
 
     let upstream_url = start_anthropic_stream_server(stream_chunks).await;
-    let config_json = support::make_test_config("anthropic", &upstream_url);
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = support::build_app(config);
+    let config_json: Value =
+        serde_json::from_str(&support::make_test_config("anthropic", &upstream_url)).unwrap();
+    let app = support::build_app(support::load_config(&config_json));
 
     let resp = support::make_codex_stream_request(&app).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -514,13 +494,9 @@ async fn test_anthropic_stream_abrupt_closure_emits_done_marker() {
     ];
 
     let upstream_url = start_anthropic_stream_server(stream_chunks).await;
-    let config_json = support::make_test_config("anthropic", &upstream_url);
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = support::build_app(config);
+    let config_json: Value =
+        serde_json::from_str(&support::make_test_config("anthropic", &upstream_url)).unwrap();
+    let app = support::build_app(support::load_config(&config_json));
 
     let resp = support::make_codex_stream_request(&app).await;
     assert_eq!(resp.status(), StatusCode::OK);
