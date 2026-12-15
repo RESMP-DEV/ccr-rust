@@ -396,12 +396,18 @@ impl TransformerChain {
                     if let Some(snapshot) = snapshot {
                         rollback.push(transformer.clone(), snapshot);
                     }
+                    // The frame failed, so the mutated state of the
+                    // transformers that already ran must not survive. The
+                    // rollback is performed here, so a caller that drops
+                    // the returned handle cannot commit failed-frame
+                    // state.
+                    rollback.rollback();
                     debug!(
                         name = %transformer.name(),
                         error = %error,
                         "transformer failed on a streaming frame"
                     );
-                    return (Err(error), rollback);
+                    return (Err(error), FrameRollback::default());
                 }
             }
         }
@@ -461,6 +467,9 @@ impl TransformerChain {
     /// fails, and a transformed frame that is not a JSON object are rolled
     /// back and the original frame is returned.
     pub fn apply_frame_str_tracked(&self, original: &str) -> (String, FrameRollback) {
+        if self.is_empty() {
+            return (original.to_string(), FrameRollback::default());
+        }
         let parsed = match serde_json::from_str::<Value>(original) {
             Ok(value) => value,
             Err(error) => {

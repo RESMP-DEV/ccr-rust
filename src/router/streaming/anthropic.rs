@@ -519,8 +519,12 @@ pub(super) fn split_flushed_anthropic_stop(json_str: &str) -> (Option<String>, S
     let Some(obj) = value.as_object_mut() else {
         return (None, json_str.to_string());
     };
+    let frame_type = obj
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
     let is_stop = matches!(
-        obj.get("type").and_then(serde_json::Value::as_str),
+        frame_type.as_deref(),
         Some("content_block_stop" | "message_stop")
     );
     if !is_stop {
@@ -529,14 +533,22 @@ pub(super) fn split_flushed_anthropic_stop(json_str: &str) -> (Option<String>, S
     let Some(flushed) = obj.remove("text") else {
         return (None, json_str.to_string());
     };
+    let index = obj
+        .get("index")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let clean_stop = serde_json::to_string(&value).unwrap_or_else(|_| json_str.to_string());
+    // Only a closed content block can still be followed by a
+    // `content_block_delta`. A `message_stop` frame closes the message, so
+    // flushed text is stripped from it without emitting a delta that would
+    // arrive after the message terminal.
+    if frame_type.as_deref() != Some("content_block_stop") {
+        return (None, clean_stop);
+    }
     let delta = flushed
         .as_str()
         .filter(|text| !text.is_empty())
         .map(|text| {
-            let index = obj
-                .get("index")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
             serde_json::json!({
                 "type": "content_block_delta",
                 "index": index,
@@ -547,7 +559,6 @@ pub(super) fn split_flushed_anthropic_stop(json_str: &str) -> (Option<String>, S
             })
             .to_string()
         });
-    let clean_stop = serde_json::to_string(&value).unwrap_or_else(|_| json_str.to_string());
     (delta, clean_stop)
 }
 
@@ -580,5 +591,22 @@ mod tests {
             clean_val,
             serde_json::json!({"type": "content_block_stop", "index": 2})
         );
+    }
+
+    #[test]
+    fn split_flushed_anthropic_stop_strips_text_from_message_stop() {
+        let stop = serde_json::json!({
+            "type": "message_stop",
+            "text": "tail"
+        })
+        .to_string();
+
+        let (delta, clean) = split_flushed_anthropic_stop(&stop);
+        assert!(
+            delta.is_none(),
+            "a message_stop must not emit a content_block_delta"
+        );
+        let clean_val: serde_json::Value = serde_json::from_str(&clean).unwrap();
+        assert_eq!(clean_val, serde_json::json!({"type": "message_stop"}));
     }
 }

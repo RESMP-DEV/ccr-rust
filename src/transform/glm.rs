@@ -118,12 +118,22 @@ const UNKEYED_STREAM: &str = "@unkeyed";
 #[derive(Debug)]
 pub struct GlmTransformer {
     stream_states: Arc<Mutex<StreamStates>>,
+    /// Whether the per-stream state is keyed by the response `id`.
+    ///
+    /// A shared instance keys its state by `id`, so concurrent streams stay
+    /// isolated. A per-stream instance (see
+    /// [`Transformer::fresh_for_stream`]) owns exactly one stream, so it uses
+    /// a constant key: an upstream proxy that varies or omits the `id`
+    /// across the chunks of one stream would otherwise reset the parse
+    /// position and lose the held-back text.
+    keyed_by_id: bool,
 }
 
 impl Default for GlmTransformer {
     fn default() -> Self {
         Self {
             stream_states: Arc::new(Mutex::new(StreamStates::default())),
+            keyed_by_id: true,
         }
     }
 }
@@ -131,7 +141,10 @@ impl Default for GlmTransformer {
 impl Clone for GlmTransformer {
     /// A clone never shares parse position with its source.
     fn clone(&self) -> Self {
-        Self::default()
+        Self {
+            stream_states: Arc::new(Mutex::new(StreamStates::default())),
+            keyed_by_id: self.keyed_by_id,
+        }
     }
 }
 
@@ -206,16 +219,30 @@ impl GlmTransformer {
         (clean, reasoning_opt)
     }
 
+    /// Key of the stream a frame belongs to.
+    ///
+    /// A shared instance keys by the response `id`, so concurrent streams
+    /// stay isolated. A per-stream instance uses a constant key, so a proxy
+    /// that varies or omits the `id` between chunks of one stream keeps the
+    /// same parse position.
+    fn stream_id(&self, frame: &Value) -> String {
+        if !self.keyed_by_id {
+            return UNKEYED_STREAM.to_string();
+        }
+        frame
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(UNKEYED_STREAM)
+            .to_string()
+    }
+
     /// Keys of the streams a frame touches.
     ///
     /// Only these keys are snapshotted for a frame, so a rollback never
     /// clones or replaces the state of unrelated streams.
-    fn frame_keys(frame: &Value) -> Vec<String> {
-        let stream_id = frame
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .unwrap_or(UNKEYED_STREAM);
+    fn frame_keys(&self, frame: &Value) -> Vec<String> {
+        let stream_id = self.stream_id(frame);
         let Some(choices) = frame.get("choices").and_then(Value::as_array) else {
             return vec![format!("{stream_id}:0")];
         };
@@ -312,11 +339,14 @@ impl Transformer for GlmTransformer {
     }
 
     fn fresh_for_stream(&self) -> Option<Arc<dyn Transformer>> {
-        Some(Arc::new(Self::default()))
+        Some(Arc::new(Self {
+            stream_states: Arc::new(Mutex::new(StreamStates::default())),
+            keyed_by_id: false,
+        }))
     }
 
     fn snapshot_state(&self, frame: &Value) -> Option<Box<dyn std::any::Any + Send>> {
-        let keys = Self::frame_keys(frame);
+        let keys = self.frame_keys(frame);
         if keys.is_empty() {
             return None;
         }
@@ -377,14 +407,10 @@ impl Transformer for GlmTransformer {
     fn transform_response(&self, mut response: Value) -> Result<Value> {
         trace!(response = ?response, "Starting GLM transform");
 
-        // Chunks of one stream share an `id` and a choice index; a response
-        // without a usable `id` falls back to the shared unkeyed slot.
-        let stream_id = response
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .unwrap_or(UNKEYED_STREAM)
-            .to_string();
+        // Chunks of one stream share a stream key and a choice index; a
+        // shared instance keys by the response `id`, a per-stream instance
+        // uses one constant key.
+        let stream_id = self.stream_id(&response);
         if let Some(choices) = response.get_mut("choices").and_then(|c| c.as_array_mut()) {
             for (position, choice) in choices.iter_mut().enumerate() {
                 // The choice index identifies the stream of that choice; the
@@ -798,6 +824,84 @@ Then, I recall the answer from my knowledge base.</think>";
             }))
             .unwrap();
         assert_eq!(transformed["choices"][0]["delta"]["content"], "hello");
+    }
+
+    #[test]
+    fn per_stream_instance_keeps_think_state_across_varying_ids() {
+        let transformer = GlmTransformer::default();
+        let fresh: Arc<dyn Transformer> = transformer.fresh_for_stream().expect("glm is stateful");
+
+        // The upstream proxy varies the `id` between the chunks of one
+        // stream: the per-stream instance must not reset its parse
+        // position, so the thinking block stays open.
+        let first = fresh
+            .transform_response(json!({
+                "id": "chunk-1",
+                "choices": [{"index": 0, "delta": {"content": "<think>secret"}}]
+            }))
+            .unwrap();
+        assert_eq!(first["choices"][0]["delta"]["content"], "");
+        assert_eq!(first["choices"][0]["delta"]["reasoning_content"], "secret");
+
+        let second = fresh
+            .transform_response(json!({
+                "id": "chunk-2",
+                "choices": [{"index": 0, "delta": {"content": "still secret"}}]
+            }))
+            .unwrap();
+        assert_eq!(
+            second["choices"][0]["delta"]["content"], "",
+            "the per-stream state was reset by a changed id"
+        );
+        assert_eq!(
+            second["choices"][0]["delta"]["reasoning_content"],
+            "still secret"
+        );
+
+        // A chunk without an `id` continues the same stream.
+        let third = fresh
+            .transform_response(json!({
+                "choices": [{"index": 0, "delta": {"content": "more"}}]
+            }))
+            .unwrap();
+        assert_eq!(third["choices"][0]["delta"]["content"], "");
+        assert_eq!(third["choices"][0]["delta"]["reasoning_content"], "more");
+    }
+
+    #[test]
+    fn shared_instance_still_isolates_streams_by_id() {
+        let transformer = GlmTransformer::default();
+
+        let secret = json!({
+            "id": "stream-1",
+            "choices": [{"index": 0, "delta": {"content": "<think>secret"}}]
+        });
+        transformer.transform_response(secret).unwrap();
+
+        // Another stream with a different id keeps its own state.
+        let hello = transformer
+            .transform_response(json!({
+                "id": "stream-2",
+                "choices": [{"index": 0, "delta": {"content": "hello"}}]
+            }))
+            .unwrap();
+        assert_eq!(hello["choices"][0]["delta"]["content"], "hello");
+        assert!(hello["choices"][0]["delta"]
+            .get("reasoning_content")
+            .is_none());
+
+        // The first stream is still inside its thinking block.
+        let continued = transformer
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [{"index": 0, "delta": {"content": "more"}}]
+            }))
+            .unwrap();
+        assert_eq!(continued["choices"][0]["delta"]["content"], "");
+        assert_eq!(
+            continued["choices"][0]["delta"]["reasoning_content"],
+            "more"
+        );
     }
 
     #[test]

@@ -37,6 +37,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A frame snapshot now covers only the stream keys the frame touches
     instead of cloning and replacing the whole per-stream state map.
 
+- Fixed the streaming frame handling reported by the OpenRabbit review:
+  - A `message_stop` frame no longer carries a flushed `text` field, and a
+    flushed text on that frame is stripped without emitting a
+    `content_block_delta` that would arrive after the message terminal. Only
+    a closed content block still flushes its pending text as a delta.
+  - The OpenAI-to-Anthropic translated stream no longer runs the
+    transformer chain a second time on the translated Anthropic events;
+    the chain already ran on the OpenAI chunk, so the second pass applied
+    the transformers twice to the same content.
+  - The rollback handle of a tracked streaming frame now stays alive until
+    the frame reaches the client: a client disconnect on the translated
+    event or on the passthrough frame rolls the transformer state back
+    instead of committing it.
+  - A per-stream GLM transformer instance keys its state by a constant
+    stream key instead of the response `id`, so an upstream proxy that
+    varies or omits the `id` between the chunks of one stream no longer
+    resets the think-tag parse position. A shared instance still isolates
+    concurrent streams by `id`.
+  - A transformer that fails on a streaming frame now rolls the chain state
+    back inside the error path, so a caller that drops the returned rollback
+    handle cannot commit failed-frame state.
+  - `apply_frame_str_tracked` returns the original frame for an empty chain,
+    matching `apply_frame_str`.
+
 - Added OpenRabbit to the local anomaly scan. The scanner now probes the
   OpenRabbit listener on `127.0.0.1:8791` at `/healthz`, reads the OpenRabbit
   job queue from `~/.local/state/openrabbit/openrabbit.sqlite3` in

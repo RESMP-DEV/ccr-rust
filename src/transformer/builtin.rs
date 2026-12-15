@@ -902,6 +902,13 @@ impl Transformer for ThinkTagTransformer {
                     states.take_pending_with_prefix(&prefix)
                 }
             };
+            // `message_stop` closes the whole message: a flushed text
+            // attached to it cannot be delivered as a `content_block_delta`
+            // afterwards, so it is dropped instead of being attached to a
+            // frame that must not carry it.
+            if frame_type == "message_stop" {
+                return Ok(response);
+            }
             let text = flushed.concat();
             if !text.is_empty() {
                 response["text"] = Value::String(text);

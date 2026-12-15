@@ -427,6 +427,51 @@ impl Transformer for AlwaysFailingTransformer {
 }
 
 #[test]
+fn a_failing_frame_rolls_the_state_back_without_a_caller_rollback() {
+    let glm = Arc::new(GlmTransformer::default());
+    // The chain applies the transformers in reverse order, so the GLM
+    // transformer runs first and the failing transformer errors after it.
+    let chain = TransformerChain::new()
+        .with_transformer(Arc::new(AlwaysFailingTransformer))
+        .with_transformer(glm.clone());
+
+    let frame = serde_json::json!({
+        "id": "chatcmpl-1",
+        "choices": [{"index": 0, "delta": {"content": "<think>secret"}}]
+    });
+    let (result, _rollback) = chain.apply_response_frame_tracked(frame.clone());
+    assert!(result.is_err(), "the failing frame was not reported");
+    let (output, _rollback) = chain.apply_frame_str_tracked(&frame.to_string());
+    assert_eq!(
+        output,
+        frame.to_string(),
+        "the failed frame was not forwarded"
+    );
+
+    // The caller drops the rollback handle, so only the error path itself
+    // can have restored the GLM state.
+    let observed = glm
+        .transform_response(serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": "hello"}}]
+        }))
+        .unwrap();
+    let delta = &observed["choices"][0]["delta"];
+    assert_eq!(delta["content"], "hello");
+    assert!(
+        delta.get("reasoning_content").is_none(),
+        "the failed frame committed the transformer state"
+    );
+}
+
+#[test]
+fn an_empty_chain_returns_the_original_frame() {
+    let chain = TransformerChain::new();
+    let frame = serde_json::json!({"choices": []});
+    let (output, _rollback) = chain.apply_frame_str_tracked(&frame.to_string());
+    assert_eq!(output, frame.to_string());
+}
+#[test]
 fn thinktag_strips_tags_split_across_streaming_frames() {
     let transformer = ThinkTagTransformer::default();
     let frames = ["<thi", "nk>sec", "ret</thi", "nk>visible"];

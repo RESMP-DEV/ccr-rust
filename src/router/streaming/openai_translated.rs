@@ -160,6 +160,10 @@ pub async fn stream_response_translated(
                 // The rollback handle keeps the mutated transformer state
                 // uncommitted until the frame is known to be usable.
                 let (mut transformed, rollback) = chain.apply_frame_str_tracked(original);
+                // The handle stays alive until the frame reached the
+                // client: dropping it commits the mutated transformer
+                // state, so a client disconnect rolls the state back.
+                let mut rollback = Some(rollback);
 
                 // Try to parse as OpenAI stream chunk
                 let parsed = match serde_json::from_str::<OpenAIStreamChunk>(&transformed) {
@@ -172,7 +176,9 @@ pub async fn stream_response_translated(
                     // position of a stateful transformer.
                     Err(_) => match serde_json::from_str::<OpenAIStreamChunk>(original) {
                         Ok(chunk) => {
-                            rollback.rollback();
+                            if let Some(handle) = rollback.take() {
+                                handle.rollback();
+                            }
                             transformed = original.to_string();
                             debug!(
                                 "transformed streaming frame is not an OpenAI chunk; \
@@ -213,28 +219,20 @@ pub async fn stream_response_translated(
                     last_token_time = Some(std::time::Instant::now());
 
                     for event in events {
-                        let original_event = serde_json::to_string(&event).unwrap_or_default();
-                        let event_json = chain.apply_frame_str(&original_event, |frame| {
-                            frame.get("type").is_some_and(serde_json::Value::is_string)
-                        });
-                        let (flushed_delta, clean_event_json) =
-                            super::anthropic::split_flushed_anthropic_stop(&event_json);
-                        if let Some(delta_json) = flushed_delta {
-                            let delta_sse = format!(
-                                "event: content_block_delta\ndata: {}\n\n",
-                                delta_json
-                            );
-                            if !send_sse_payload(&tx, Bytes::from(delta_sse), &mut pump).await {
-                                break;
-                            }
-                            forwarded = true;
-                        }
+                        // The chain already ran on the OpenAI chunk above,
+                        // so the translated Anthropic event is forwarded
+                        // as it is: a second transform pass would apply the
+                        // transformers twice to the same content.
+                        let event_json = serde_json::to_string(&event).unwrap_or_default();
                         let sse_data = format!(
                             "event: {}\ndata: {}\n\n",
-                            event.event_type, clean_event_json
+                            event.event_type, event_json
                         );
 
                         if !send_sse_payload(&tx, Bytes::from(sse_data), &mut pump).await {
+                            if let Some(handle) = rollback.take() {
+                                handle.rollback();
+                            }
                             break;
                         }
                         forwarded = true;
@@ -264,6 +262,9 @@ pub async fn stream_response_translated(
                         frame.to_sse_string()
                     };
                     if !send_sse_payload_passthrough(&tx, Bytes::from(sse_data), &mut pump).await {
+                        if let Some(handle) = rollback.take() {
+                            handle.rollback();
+                        }
                         break;
                     }
                     forwarded = true;
