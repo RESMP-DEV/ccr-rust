@@ -83,23 +83,37 @@ async fn flush_translated_pending_text(
     pump: &mut SsePump,
     translation_state: &mut StreamTranslationState,
     stream_id: &str,
-    choice_index: u64,
+    seen_choices: &[u64],
 ) -> FlushOutcome {
+    let indices: Vec<u64> = if seen_choices.is_empty() {
+        vec![0]
+    } else {
+        seen_choices.to_vec()
+    };
+    let synthetic_choices: Vec<serde_json::Value> = indices
+        .iter()
+        .map(|&index| serde_json::json!({"index": index, "delta": {}, "finish_reason": "stop"}))
+        .collect();
     let synthetic = serde_json::json!({
         "id": stream_id,
         "object": "chat.completion.chunk",
         "created": 0,
         "model": "",
-        "choices": [{"index": choice_index, "delta": {}, "finish_reason": "stop"}]
+        "choices": synthetic_choices
     })
     .to_string();
     let (transformed, rollback) = chain.apply_frame_str_tracked(&synthetic);
     let mut rollback = Some(rollback);
     let parsed = serde_json::from_str::<OpenAIStreamChunk>(&transformed).ok();
-    let flushed = parsed
+    let flushed: String = parsed
         .as_ref()
-        .and_then(|chunk| chunk.choices.first())
-        .and_then(|choice| choice.delta.content.clone())
+        .map(|chunk| {
+            chunk
+                .choices
+                .iter()
+                .filter_map(|choice| choice.delta.content.as_deref())
+                .collect()
+        })
         .unwrap_or_default();
     if flushed.is_empty() {
         // The synthetic frame is never forwarded when no delta text was
@@ -115,7 +129,7 @@ async fn flush_translated_pending_text(
         created: 0,
         model: String::new(),
         choices: vec![OpenAIStreamChoice {
-            index: choice_index as u32,
+            index: *indices.last().unwrap_or(&0) as u32,
             delta: OpenAIDelta {
                 role: None,
                 content: Some(flushed),
@@ -209,10 +223,10 @@ pub async fn stream_response_translated(
         let mut last_token_time: Option<std::time::Instant> = None;
         let mut saw_openai_terminal = false;
         let mut transport_error = false;
-        // Id and choice index of the last upstream chunk, so a synthetic terminal
-        // frame addresses the same parse position as the stream.
+        // Id and choice indices of the upstream chunks, so a synthetic terminal
+        // frame addresses every parse position touched during the stream.
         let mut last_stream_id: Option<String> = None;
-        let mut last_choice_index: Option<u64> = None;
+        let mut seen_choices: Vec<u64> = Vec::new();
         let mut flushed_pending = false;
         let mut pump = SsePump::new(idle_timeout, completion);
 
@@ -250,7 +264,7 @@ pub async fn stream_response_translated(
                             &mut pump,
                             &mut translation_state,
                             last_stream_id.as_deref().unwrap_or_default(),
-                            last_choice_index.unwrap_or(0),
+                            &seen_choices,
                         )
                         .await
                         {
@@ -308,7 +322,10 @@ pub async fn stream_response_translated(
                 if let Some(chunk) = parsed {
                     last_stream_id = Some(chunk.id.clone());
                     if let Some(choice) = chunk.choices.first() {
-                        last_choice_index = Some(choice.index as u64);
+                        let idx = choice.index as u64;
+                        if !seen_choices.contains(&idx) {
+                            seen_choices.push(idx);
+                        }
                     }
                     // Accumulate usage info
                     if let Some(ref usage) = chunk.usage {
@@ -468,7 +485,7 @@ pub async fn stream_response_translated(
                     &mut pump,
                     &mut translation_state,
                     last_stream_id.as_deref().unwrap_or_default(),
-                    last_choice_index.unwrap_or(0),
+                    &seen_choices,
                 )
                 .await;
             }

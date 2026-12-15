@@ -243,6 +243,23 @@ impl GlmTransformer {
             .collect()
     }
 
+    /// Take any carried partial-tag text for `stream_key` when not inside a
+    /// thinking block, clearing the pending buffer in all cases.
+    fn take_streaming_carry(&self, stream_key: &StreamKey) -> Option<String> {
+        let mut states = self
+            .stream_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        states.map.get_mut(stream_key).and_then(|state| {
+            let pending = std::mem::take(&mut state.pending);
+            if state.in_think || pending.is_empty() {
+                None
+            } else {
+                Some(pending)
+            }
+        })
+    }
+
     fn process_parent(&self, parent: &mut Value, is_streaming_delta: bool, stream_key: &StreamKey) {
         let Some(obj) = parent.as_object_mut() else {
             return;
@@ -253,21 +270,7 @@ impl GlmTransformer {
         // earlier carry before returning so buffered text precedes this delta.
         if obj.contains_key("reasoning_content") {
             if is_streaming_delta {
-                let carry = {
-                    let mut states = self
-                        .stream_states
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    states.map.get_mut(stream_key).and_then(|state| {
-                        let pending = std::mem::take(&mut state.pending);
-                        if state.in_think || pending.is_empty() {
-                            None
-                        } else {
-                            Some(pending)
-                        }
-                    })
-                };
-                if let Some(pending) = carry {
+                if let Some(pending) = self.take_streaming_carry(stream_key) {
                     prepend_delta_object_content(obj, &pending);
                 }
             }
@@ -294,7 +297,7 @@ impl GlmTransformer {
             }
             Value::Array(blocks) => {
                 let mut all_reasoning = Vec::new();
-                let new_blocks: Vec<Value> = blocks
+                let mut new_blocks: Vec<Value> = blocks
                     .into_iter()
                     .map(|mut block| {
                         let Some(text_str) = block.get("text").and_then(Value::as_str) else {
@@ -310,6 +313,12 @@ impl GlmTransformer {
                         block
                     })
                     .collect();
+
+                if is_streaming_delta {
+                    if let Some(carry) = self.take_streaming_carry(stream_key) {
+                        prepend_array_content(&mut new_blocks, &carry);
+                    }
+                }
 
                 let reasoning_opt = if all_reasoning.is_empty() {
                     None
@@ -496,6 +505,29 @@ impl Transformer for GlmTransformer {
     }
 }
 
+/// Prepend carried text before the first text element of a `content` array.
+fn prepend_array_content(blocks: &mut Vec<Value>, prefix: &str) {
+    if let Some(first_block) = blocks
+        .iter_mut()
+        .find(|block| block.get("text").and_then(Value::as_str).is_some())
+    {
+        if let Some(existing) = first_block
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            if let Some(obj) = first_block.as_object_mut() {
+                obj.insert(
+                    "text".to_string(),
+                    Value::String(format!("{prefix}{existing}")),
+                );
+            }
+        }
+    } else {
+        blocks.insert(0, serde_json::json!({"type": "text", "text": prefix}));
+    }
+}
+
 /// Prepend carried text before existing content on a delta object that
 /// bypassed streaming tag parsing (e.g. a delta carrying `reasoning_content`).
 fn prepend_delta_object_content(delta: &mut serde_json::Map<String, Value>, prefix: &str) {
@@ -507,25 +539,7 @@ fn prepend_delta_object_content(delta: &mut serde_json::Map<String, Value>, pref
             *existing = merged;
         }
         Some(Value::Array(blocks)) => {
-            if let Some(first_block) = blocks
-                .iter_mut()
-                .find(|block| block.get("text").and_then(Value::as_str).is_some())
-            {
-                if let Some(existing) = first_block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                {
-                    if let Some(obj) = first_block.as_object_mut() {
-                        obj.insert(
-                            "text".to_string(),
-                            Value::String(format!("{prefix}{existing}")),
-                        );
-                    }
-                }
-            } else {
-                blocks.insert(0, serde_json::json!({"type": "text", "text": prefix}));
-            }
+            prepend_array_content(blocks, prefix);
         }
         _ => {
             delta.insert("content".to_string(), Value::String(prefix.to_string()));
@@ -1264,6 +1278,35 @@ Then, I recall the answer from my knowledge base.</think>";
         assert_eq!(
             count, MAX_TRACKED_STREAMS,
             "direct transform_response calls must enforce the capacity limit"
+        );
+    }
+
+    #[test]
+    fn glm_preserves_order_of_carry_before_array_delta() {
+        let transformer = GlmTransformer::default();
+
+        let first = transformer
+            .transform_response(json!({
+                "id": "stream-array",
+                "choices": [{"index": 0, "delta": {"content": "answer <thi"}}]
+            }))
+            .unwrap();
+        assert_eq!(first["choices"][0]["delta"]["content"], "answer ");
+
+        let second = transformer
+            .transform_response(json!({
+                "id": "stream-array",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": [{"type": "text", "text": "tail"}]},
+                    "finish_reason": "stop"
+                }]
+            }))
+            .unwrap();
+        assert_eq!(
+            second["choices"][0]["delta"]["content"],
+            json!([{"type": "text", "text": "<thitail"}]),
+            "carried text must precede array content rather than being appended after it"
         );
     }
 }

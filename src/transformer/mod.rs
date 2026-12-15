@@ -524,10 +524,15 @@ impl TransformerChain {
     }
 
     /// Apply in-process response transformers to one serialized streaming
-    /// frame. External plugins are skipped (`apply_response_frame`); a failing
-    /// transformer, or a transformed frame `valid` rejects, rolls the
-    /// transformer state back and forwards the original frame, so an
-    /// in-flight stream is never torn down (`on_error` semantics).
+    /// frame without returning out-of-band [`FrameFlush`] metadata.
+    ///
+    /// Used by OpenAI-chunk callers (where flushed text is appended inline to
+    /// `delta.content`) and unit tests; Anthropic SSE routes call
+    /// [`Self::apply_frame_str_tracked_with_validator`] so out-of-band flush
+    /// metadata is emitted before stop events. External plugins are skipped
+    /// (`apply_response_frame`); a failing transformer, or a transformed frame
+    /// `valid` rejects, rolls the transformer state back and forwards the
+    /// original frame (`on_error` semantics).
     pub fn apply_frame_str(&self, original: &str, valid: impl Fn(&Value) -> bool) -> String {
         let (frame, _flush, rollback) =
             self.apply_frame_str_tracked_with_validator(original, None, valid);
