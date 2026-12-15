@@ -558,6 +558,56 @@ class OpenRabbitQueueTests(unittest.TestCase):
         self.assertFalse(queues["ocr-poller"]["exists"])
         self.assertTrue(queues["openrabbit"]["exists"])
 
+    def test_scan_emits_queue_unreadable_finding_on_sqlite_error(self):
+        broken_queues = {
+            "ocr-poller": {"exists": False, "running": [], "pending": [], "counts": {}},
+            "openrabbit": {
+                "exists": True,
+                "running": [],
+                "pending": [],
+                "counts": {},
+                "error": "OperationalError: database is locked",
+            },
+        }
+        with (
+            mock.patch.object(ccr_anomaly, "collect_listeners", return_value={}),
+            mock.patch.object(ccr_anomaly, "collect_queues", return_value=broken_queues),
+            mock.patch.object(ccr_anomaly, "collect_guards", return_value={}),
+            mock.patch.object(ccr_anomaly, "collect_quota", return_value={}),
+            mock.patch.object(ccr_anomaly, "collect_lane_rates", return_value={}),
+            mock.patch.object(ccr_anomaly, "load_served_baseline", return_value={}),
+            mock.patch.object(ccr_anomaly, "load_quota_baseline", return_value={}),
+            mock.patch.object(ccr_anomaly, "collect_capacity_seats", return_value=[]),
+            mock.patch.object(ccr_anomaly, "collect_provider_outcomes", return_value={}),
+            mock.patch.object(ccr_anomaly, "current_hour_quota_delta", return_value={}),
+        ):
+            result = ccr_anomaly.scan()
+        unreadable = [
+            f for f in result["findings"] if f.get("id") == "queue_unreadable"
+        ]
+        self.assertEqual(len(unreadable), 1)
+        self.assertEqual(unreadable[0]["lane"], "openrabbit")
+        self.assertEqual(unreadable[0]["severity"], "high")
+        self.assertEqual(unreadable[0]["fix"], "launch-triage")
+
+    def test_park_runaway_queue_supports_openrabbit_db_and_kind_column(self):
+        with (
+            mock.patch.object(ccr_anomaly, "OPENRABBIT_DB", self.db),
+            mock.patch.object(ccr_anomaly, "STATE", self.root / "state"),
+            mock.patch.object(ccr_anomaly, "AUDIT", self.root / "state/audit.jsonl"),
+        ):
+            res = ccr_anomaly.park_runaway_queue(
+                "o/r", 7, "review", yes=True, queue="openrabbit"
+            )
+        self.assertEqual(res["changed"], 1)
+        self.assertEqual(res["queue"], "openrabbit")
+        conn = sqlite3.connect(self.db)
+        row = conn.execute(
+            "SELECT status, retry_at, claimed_at, run_token FROM jobs WHERE repo='o/r' AND pr=7 AND kind='review'"
+        ).fetchone()
+        conn.close()
+        self.assertEqual(row, ("dead", 0, None, None))
+
 
 if __name__ == "__main__":
     unittest.main()

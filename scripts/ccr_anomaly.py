@@ -841,6 +841,17 @@ def scan() -> dict:
     findings = []
     findings.extend(evaluate_listeners(listeners))
     for lane, queue in queues.items():
+        if queue.get("error"):
+            findings.append(
+                {
+                    "id": "queue_unreadable",
+                    "severity": "high",
+                    "lane": lane,
+                    "queue": lane,
+                    "detail": queue["error"],
+                    "fix": "launch-triage",
+                }
+            )
         for finding in evaluate_queue(queue):
             finding.setdefault("queue", lane)
             findings.append(finding)
@@ -872,16 +883,26 @@ def scan() -> dict:
     }
 
 
-def park_runaway_queue(repo: str, pr: int, profile: str, yes: bool) -> dict:
+def park_runaway_queue(
+    repo: str,
+    pr: int,
+    profile: str,
+    yes: bool,
+    queue: str = "ocr-poller",
+) -> dict:
     if not yes:
         raise SystemExit("refusing to park without --yes")
-    if not QUEUE_DB.exists():
-        raise SystemExit(f"queue database not found: {QUEUE_DB}")
+    if queue not in {"ocr-poller", "openrabbit"}:
+        raise SystemExit(f"unknown queue {queue}; allowed: ['ocr-poller', 'openrabbit']")
+    db_path = OPENRABBIT_DB if queue == "openrabbit" else QUEUE_DB
+    if not db_path.exists():
+        raise SystemExit(f"queue database not found: {db_path}")
     STATE.mkdir(parents=True, exist_ok=True)
     backups = STATE / "backups"
     backups.mkdir(parents=True, exist_ok=True)
-    backup = backups / f"queue-{now_utc()}.sqlite3"
-    src_conn = sqlite3.connect(f"file:{QUEUE_DB}?mode=ro", uri=True, timeout=30)
+    backup_prefix = "openrabbit" if queue == "openrabbit" else "queue"
+    backup = backups / f"{backup_prefix}-{now_utc()}.sqlite3"
+    src_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
     dst_conn = sqlite3.connect(backup)
     try:
         src_conn.execute("PRAGMA busy_timeout=30000")
@@ -897,29 +918,37 @@ def park_runaway_queue(repo: str, pr: int, profile: str, yes: bool) -> dict:
         dst_conn.close()
     finally:
         src_conn.close()
-    conn = sqlite3.connect(QUEUE_DB, timeout=30)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute("PRAGMA busy_timeout=30000")
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
-        cur.execute(
-            "UPDATE jobs SET status='idle', retry_at=0, claimed_at=NULL, claimed_slot=NULL "
-            "WHERE repo=? AND pr=? AND profile=?",
-            (repo, pr, profile),
-        )
+        if queue == "openrabbit":
+            cur.execute(
+                "UPDATE jobs SET status='dead', retry_at=0, claimed_at=NULL, run_token=NULL "
+                "WHERE repo=? AND pr=? AND kind=?",
+                (repo, pr, profile),
+            )
+        else:
+            cur.execute(
+                "UPDATE jobs SET status='idle', retry_at=0, claimed_at=NULL, claimed_slot=NULL "
+                "WHERE repo=? AND pr=? AND profile=?",
+                (repo, pr, profile),
+            )
         changed = cur.rowcount
         conn.commit()
     finally:
         conn.close()
     audit(
         "park_runaway_queue",
+        queue=queue,
         repo=repo,
         pr=pr,
         profile=profile,
         changed=changed,
         backup=str(backup),
     )
-    return {"changed": changed, "backup": str(backup)}
+    return {"changed": changed, "backup": str(backup), "queue": queue}
 
 
 def restart_listener(service: str, yes: bool) -> dict:
@@ -1027,6 +1056,11 @@ cumulative counters. Use the structured endpoints and recorded baselines here.""
     apply_parser.add_argument("--repo")
     apply_parser.add_argument("--pr", type=int)
     apply_parser.add_argument("--profile")
+    apply_parser.add_argument(
+        "--queue",
+        default="ocr-poller",
+        choices=["ocr-poller", "openrabbit"],
+    )
     apply_parser.add_argument("--service")
     apply_parser.add_argument("--yes", action="store_true")
     launch_parser = sub.add_parser("launch", help="launch a bounded triage worker")
@@ -1050,7 +1084,9 @@ cumulative counters. Use the structured endpoints and recorded baselines here.""
                 raise SystemExit("park-runaway-queue needs --repo --pr --profile")
             print(
                 json.dumps(
-                    park_runaway_queue(args.repo, args.pr, args.profile, args.yes)
+                    park_runaway_queue(
+                        args.repo, args.pr, args.profile, args.yes, queue=args.queue
+                    )
                 )
             )
             return 0
