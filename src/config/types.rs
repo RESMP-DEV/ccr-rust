@@ -930,8 +930,18 @@ pub struct ReasoningPolicyConfig {
     #[serde(default)]
     pub max_effort: Option<ReasoningEffort>,
     /// Compaction is a lossy handoff; high effort tends to overthink a
-    /// mechanical summary. Defaults to low for every reasoning policy.
-    #[serde(default = "default_compaction_max_effort")]
+    /// mechanical summary. An omitted field defaults to low for every
+    /// reasoning policy. Explicit `"inherit"` or `null` disables the cap
+    /// (`None`): the request keeps the effort the session already runs at.
+    /// Use this on providers whose KV-cache key includes reasoning effort
+    /// (`effort_in_cache_key`), where clamping compaction to low flips effort
+    /// mid-session and busts the cache prefix. `None` serializes as
+    /// `"inherit"` so a round trip does not silently restore the low cap.
+    #[serde(
+        default = "default_compaction_max_effort",
+        deserialize_with = "deserialize_compaction_max_effort",
+        serialize_with = "serialize_compaction_max_effort"
+    )]
     pub compaction_max_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub tool_continuation_max_effort: Option<ReasoningEffort>,
@@ -982,6 +992,85 @@ fn default_compaction_max_effort() -> Option<ReasoningEffort> {
     Some(ReasoningEffort::Low)
 }
 
+/// Wire spelling of "no compaction cap".
+pub const COMPACTION_MAX_EFFORT_INHERIT: &str = "inherit";
+
+/// Parse a compaction cap: an effort level, or `"inherit"` / `null` for no cap.
+fn parse_compaction_max_effort(raw: &str) -> Result<Option<ReasoningEffort>, String> {
+    if raw
+        .trim()
+        .eq_ignore_ascii_case(COMPACTION_MAX_EFFORT_INHERIT)
+    {
+        return Ok(None);
+    }
+    ReasoningEffort::parse(raw).map(Some).ok_or_else(|| {
+        format!("unknown reasoning effort or `{COMPACTION_MAX_EFFORT_INHERIT}`: {raw:?}")
+    })
+}
+
+fn deserialize_compaction_max_effort<'de, D>(
+    deserializer: D,
+) -> Result<Option<ReasoningEffort>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct CompactionMaxEffortVisitor;
+
+    impl<'de> de::Visitor<'de> for CompactionMaxEffortVisitor {
+        type Value = Option<ReasoningEffort>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a reasoning effort level, \"inherit\", or null")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            parse_compaction_max_effort(value).map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_any(CompactionMaxEffortVisitor)
+}
+
+fn serialize_compaction_max_effort<S>(
+    value: &Option<ReasoningEffort>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(effort) => effort.serialize(serializer),
+        None => serializer.serialize_str(COMPACTION_MAX_EFFORT_INHERIT),
+    }
+}
+
+/// Override parse: omitted stays untouched, `null`/`"inherit"` clears the cap.
+fn deserialize_compaction_max_effort_override<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<ReasoningEffort>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_compaction_max_effort(deserializer).map(Some)
+}
+
+fn serialize_compaction_max_effort_override<S>(
+    value: &Option<Option<ReasoningEffort>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(inner) => serialize_compaction_max_effort(inner, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
 /// Partial field-by-field override for [`ReasoningPolicyConfig`] inside a UTC window override.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -990,8 +1079,14 @@ pub struct ReasoningPolicyOverride {
     pub default_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub max_effort: Option<ReasoningEffort>,
-    #[serde(default)]
-    pub compaction_max_effort: Option<ReasoningEffort>,
+    /// Omitted preserves the base cap; `"inherit"` or `null` clears it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_compaction_max_effort_override",
+        serialize_with = "serialize_compaction_max_effort_override"
+    )]
+    pub compaction_max_effort: Option<Option<ReasoningEffort>>,
     #[serde(default)]
     pub tool_continuation_max_effort: Option<ReasoningEffort>,
     #[serde(default)]
@@ -1028,7 +1123,7 @@ impl ReasoningPolicyOverride {
             merged.max_effort = Some(v);
         }
         if let Some(v) = self.compaction_max_effort {
-            merged.compaction_max_effort = Some(v);
+            merged.compaction_max_effort = v;
         }
         if let Some(v) = self.tool_continuation_max_effort {
             merged.tool_continuation_max_effort = Some(v);

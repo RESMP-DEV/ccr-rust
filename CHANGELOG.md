@@ -13,6 +13,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `/v1/responses` Anthropic-to-Responses stream usage translation
+  (`anthropic_usage_to_responses_usage` / `merge_anthropic_usage`) now includes
+  `cache_read_input_tokens` and `cache_creation_input_tokens` in
+  `input_tokens` and `total_tokens` while keeping
+  `input_tokens_details.cached_tokens = cache_read_input_tokens` and preserving
+  `cache_creation_input_tokens` across output-only `message_delta` updates
+  without double-counting.
+- Tier-gate `reasoningPolicy.compactionMaxEffort` now accepts `"inherit"` or
+  `null` to disable the compaction cap, in both the base policy and a UTC
+  `windowOverrides` policy (an omitted override field still preserves the base
+  value). The omitted-field default stays `low`; a disabled cap serializes as
+  `"inherit"`. This is an explicit tier-gate decision and is not derived from
+  `effortInCacheKey`. The Z.AI `glm-5.4` and `glm-5.3-flash` gates in
+  `scripts/ccr_fallback_policy.py` now set `"compactionMaxEffort": "inherit"`
+  (policy integrity pin recomputed), because clamping a compaction request to
+  `low` changed the effort-keyed KV-cache prefix; MiniMax gates keep `low`.
+- The MiniMax transformer now recognizes `MiniMax-M4` (and `MiniMax-M4.*`)
+  explicitly: it applies the same native Anthropic-style adaptive `thinking`
+  normalization as M3, leaves the model name unchanged, and no longer falls
+  into the unknown-model branch that injected `reasoning_split: true`.
+
 - Hardened `/v1/responses` streaming and provider error translation:
   non-200 HTTP responses (including `429`) are preserved before streaming,
   incomplete stop reasons map to `response.incomplete`, Anthropic error frames

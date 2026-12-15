@@ -666,4 +666,46 @@ mod truncation_tests {
         assert_eq!(failed["response"]["error"]["code"], "server_error");
         assert!(events.iter().all(|e| e["type"] != "response.completed"));
     }
+
+    #[test]
+    fn anthropic_stream_terminal_usage_counts_cache_buckets_once() {
+        let mut converter = ResponsesStreamConverter::new(None);
+        push(
+            &mut converter,
+            serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_cached",
+                    "model": "claude",
+                    "usage": {
+                        "input_tokens": 1000,
+                        "cache_read_input_tokens": 140000,
+                        "cache_creation_input_tokens": 3193,
+                        "output_tokens": 2
+                    }
+                }
+            }),
+        );
+        push(
+            &mut converter,
+            serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 84}
+            }),
+        );
+
+        let mut output = String::new();
+        output.push_str(&converter.finish());
+        let events = data_events(&output);
+        let completed =
+            terminal_event(&events, "response.completed").expect("stream must end completed");
+        let usage = &completed["response"]["usage"];
+
+        assert_eq!(usage["input_tokens"], 144_193);
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 140_000);
+        assert_eq!(usage["cache_creation_input_tokens"], 3193);
+        assert_eq!(usage["output_tokens"], 84);
+        assert_eq!(usage["total_tokens"], 144_277);
+    }
 }

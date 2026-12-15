@@ -981,6 +981,39 @@ class PolicyTests(unittest.TestCase):
                 )
                 self.assertNotIn("gemini-api,gemini-4-hydrogen", gates)
 
+    def test_zai_gates_inherit_compaction_effort_and_minimax_keeps_low(self) -> None:
+        # Z.AI keys its KV cache on reasoning effort, so a compaction cap would
+        # flip the session effort; MiniMax keeps the ccr-rust default (low).
+        zai_gates = (
+            policy._ZAI_GLM54_MAIN_TIER_GATE,
+            policy._ZAI_GLM54_WORKER_TIER_GATE,
+            policy._ZAI_GLM53_FLASH_MAIN_TIER_GATE,
+            policy._ZAI_GLM53_FLASH_WORKER_TIER_GATE,
+        )
+        for gate in zai_gates:
+            with self.subTest(gate=gate):
+                self.assertEqual(
+                    gate["reasoningPolicy"]["compactionMaxEffort"], "inherit"
+                )
+
+        for consumer, gates in policy.MACHINE_CONSUMER_TIER_GATES.items():
+            for route, gate in gates.items():
+                with self.subTest(consumer=consumer, route=route):
+                    policies = [gate.get("reasoningPolicy", {})] + [
+                        window.get("reasoningPolicy", {})
+                        for window in gate.get("windowOverrides", [])
+                    ]
+                    observed = {
+                        p["compactionMaxEffort"]
+                        for p in policies
+                        if "compactionMaxEffort" in p
+                    }
+                    if route.startswith("zai,"):
+                        self.assertEqual(observed, {"inherit"})
+                    else:
+                        self.assertNotIn("inherit", observed)
+                        self.assertNotIn(None, observed)
+
     def test_unrouted_tiers_carry_no_dead_gates(self) -> None:
         # Unrouted Strata and Gemini routes carry no per-consumer tierGates.
         machine_policy = policy.default_policy()

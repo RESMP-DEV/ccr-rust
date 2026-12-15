@@ -264,6 +264,74 @@ fn compaction_defaults_to_low_and_overrides_requested_high_effort() {
 }
 
 #[test]
+fn compaction_inherit_keeps_session_effort_on_effort_keyed_tiers() {
+    // "inherit" (None): compaction keeps the session's medium effort instead
+    // of flipping to low and changing the effort-keyed KV-cache prefix.
+    let policy = ReasoningPolicyConfig {
+        max_effort: Some(ReasoningEffort::Medium),
+        compaction_max_effort: None,
+        ..Default::default()
+    };
+    let ctx = ReasoningContext {
+        policy: &policy,
+        workload: base_workload(),
+        interval_remaining_pct: None,
+        attempt_index: 0,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+        compaction: CompactionKind::Codex,
+    };
+    let zai = make_provider("https://api.z.ai/v1", ProviderProtocol::Openai);
+    let mut body = json!({
+        "model": "glm-5.4",
+        "reasoning_effort": "medium",
+        "messages": [{"role": "user", "content": "summary"}]
+    });
+    // Nothing to rewrite, so no mutation is reported and the effort is untouched.
+    assert!(!apply_reasoning_policy(
+        &zai,
+        "zai,glm-5.4",
+        &mut body,
+        ClientEffort::Known(ReasoningEffort::Medium),
+        &ctx
+    ));
+    assert_eq!(body["reasoning_effort"], "medium");
+    // Control: the default Some(Low) cap is what flips this compaction request.
+    let capped = ReasoningPolicyConfig {
+        max_effort: Some(ReasoningEffort::Medium),
+        ..Default::default()
+    };
+    let capped_ctx = ReasoningContext {
+        policy: &capped,
+        ..ctx
+    };
+    assert!(apply_reasoning_policy(
+        &zai,
+        "zai,glm-5.4",
+        &mut body,
+        ClientEffort::Known(ReasoningEffort::Medium),
+        &capped_ctx
+    ));
+    assert_eq!(body["reasoning_effort"], "low");
+    // A disabled compaction cap does not disable max_effort.
+    assert_eq!(
+        resolve_target_effort(Some(ReasoningEffort::Max), &ctx),
+        Some((ReasoningEffort::Medium, "max_effort"))
+    );
+    // The identical policy on a non-compaction turn reports no modulation
+    // (medium is at, not above, max_effort).
+    let normal = ReasoningContext {
+        compaction: CompactionKind::None,
+        ..ctx
+    };
+    assert_eq!(
+        resolve_target_effort(Some(ReasoningEffort::Medium), &normal),
+        None
+    );
+}
+
+#[test]
 fn compaction_cap_composes_with_a_tighter_quota_cap() {
     let policy = ReasoningPolicyConfig {
         quota_low_interval_pct: Some(25.0),

@@ -404,10 +404,17 @@ _M4_WORKER_DIRECT_TIER_GATE: dict[str, Any] = {
 # (348,544/348,819). Keep each Z.AI tier on a single constant maxEffort for all
 # normal turns (preserving 99.8%+ cache hit rate while cutting reasoning ~30%
 # vs "max" per the 2026-12-10 wire probe: medium/low = 82 rtok vs high/max = 118)
-# and step down only on retry/hedge paths.
+# and step down only on retry/hedge paths. 2026-12-15: every Z.AI gate sets
+# compactionMaxEffort="inherit" because the default low cap changed the
+# effort-keyed cache prefix on compaction; MiniMax gates keep the low default.
 _ZAI_GLM54_MAIN_TIER_GATE: dict[str, Any] = {
     "reasoningPolicy": {
         "maxEffort": "medium",
+        # 2026-12-15: effort is part of this provider's KV-cache key, so
+        # the default compactionMaxEffort=low cap would flip a medium/low
+        # session to low on compaction and bust the cached prefix. Inherit
+        # the session effort on compaction instead.
+        "compactionMaxEffort": "inherit",
         "retryStepDown": 1,
         "hedgeMaxEffort": "low",
         "bypassOnStrict": True,
@@ -416,6 +423,11 @@ _ZAI_GLM54_MAIN_TIER_GATE: dict[str, Any] = {
 _ZAI_GLM54_WORKER_TIER_GATE: dict[str, Any] = {
     "reasoningPolicy": {
         "maxEffort": "low",
+        # 2026-12-15: effort is part of this provider's KV-cache key, so
+        # the default compactionMaxEffort=low cap would flip a medium/low
+        # session to low on compaction and bust the cached prefix. Inherit
+        # the session effort on compaction instead.
+        "compactionMaxEffort": "inherit",
         "retryStepDown": 1,
         "hedgeMaxEffort": "low",
         "bypassOnStrict": True,
@@ -427,6 +439,11 @@ _ZAI_GLM54_WORKER_TIER_GATE: dict[str, Any] = {
 _ZAI_GLM53_FLASH_MAIN_TIER_GATE: dict[str, Any] = {
     "reasoningPolicy": {
         "maxEffort": "low",
+        # 2026-12-15: effort is part of this provider's KV-cache key, so
+        # the default compactionMaxEffort=low cap would flip a medium/low
+        # session to low on compaction and bust the cached prefix. Inherit
+        # the session effort on compaction instead.
+        "compactionMaxEffort": "inherit",
         "retryStepDown": 1,
         "hedgeMaxEffort": "low",
         "bypassOnStrict": True,
@@ -435,6 +452,11 @@ _ZAI_GLM53_FLASH_MAIN_TIER_GATE: dict[str, Any] = {
 _ZAI_GLM53_FLASH_WORKER_TIER_GATE: dict[str, Any] = {
     "reasoningPolicy": {
         "maxEffort": "low",
+        # 2026-12-15: effort is part of this provider's KV-cache key, so
+        # the default compactionMaxEffort=low cap would flip a medium/low
+        # session to low on compaction and bust the cached prefix. Inherit
+        # the session effort on compaction instead.
+        "compactionMaxEffort": "inherit",
         "retryStepDown": 1,
         "hedgeMaxEffort": "low",
         "bypassOnStrict": True,
@@ -881,7 +903,11 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # 2026-12-15: rename consumer keys glm-workers.json -> workers.json and
     # ocr-reviewers.json -> reviewers.json with GLM-first tiers and gates
     # unchanged. Recomputed with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "b6059a377744610d4a5db3f6663da2eab451b60d38fe0ca830403f943a76987e"
+    # 2026-12-15: set compactionMaxEffort="inherit" on the four Z.AI gates
+    # (effort-keyed cache prefix) so compaction no longer clamps to low;
+    # MiniMax gates keep the default. Recomputed with
+    # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "96709fa3085e74204e7c21375758536e5da985c482f5e9b00d598d3cb9ada46c"
 )
 
 

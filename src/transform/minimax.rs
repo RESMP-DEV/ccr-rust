@@ -2,8 +2,8 @@
 //! MiniMax API transformer for modern MiniMax API.
 //!
 //! Handles MiniMax-specific request/response transformations:
-//! - Request: model-specific handling (M3 vs M2.x)
-//! - Request M3 (Anthropic): inject `thinking: {type: "adaptive"}`
+//! - Request: model-specific handling (M3 / M4 vs M2.x)
+//! - Request M3/M4 (Anthropic): inject `thinking: {type: "adaptive"}`
 //! - Request M2.x/M3 (OpenAI): inject `reasoning_split: true`
 //! - Request: strip Anthropic-specific passthrough fields
 //! - Response M2.x: map `reasoning_details` -> `reasoning_content`
@@ -14,6 +14,7 @@
 //!
 //! Model capabilities:
 //! - MiniMax-M3: 1M context, multimodal, native Anthropic-style thinking blocks
+//! - MiniMax-M4: native Anthropic-style adaptive thinking, model name unchanged
 //! - MiniMax-M2.7, M2.5, M2.1: 204K context, reasoning_split format
 //! - MiniMax-M2.7-highspeed, M2.5-highspeed: Faster versions of above
 
@@ -57,6 +58,45 @@ pub(crate) fn is_m3_model(model: &str) -> bool {
 pub(crate) fn is_minimax_provider_name(provider_name: &str, api_base_url: &str) -> bool {
     provider_name.to_ascii_lowercase().contains("minimax")
         || api_base_url.to_ascii_lowercase().contains("minimax")
+}
+
+/// Check if a model is an M4 model (native Anthropic-style adaptive thinking).
+///
+/// Matches `MiniMax-M4` exactly or any `MiniMax-M4.*` revision, case-insensitive
+/// and trimmed. Unlike M3, the model name is passed through unchanged.
+pub(crate) fn is_m4_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    model == "minimax-m4" || model.starts_with("minimax-m4.")
+}
+
+/// Normalize Anthropic-style `thinking` for models with native adaptive thinking.
+///
+/// A missing `thinking` becomes `{type: "adaptive"}`; an `enabled` request
+/// (optionally with `budget_tokens`/`display`) is rewritten to adaptive with
+/// those fields removed. Any other explicit `type` is left for the provider.
+fn normalize_adaptive_thinking(obj: &mut serde_json::Map<String, Value>, model: &str) {
+    match obj.get_mut("thinking") {
+        None => {
+            obj.insert(
+                "thinking".to_string(),
+                serde_json::json!({"type": "adaptive"}),
+            );
+            trace!("Injected thinking={{type=adaptive}} for model {}", model);
+        }
+        Some(thinking) => {
+            let should_normalize = thinking
+                .get("type")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| kind == "enabled");
+            if should_normalize {
+                if let Some(thinking_obj) = thinking.as_object_mut() {
+                    thinking_obj.remove("budget_tokens");
+                    thinking_obj.remove("display");
+                    thinking_obj.insert("type".to_string(), Value::String("adaptive".to_string()));
+                }
+            }
+        }
+    }
 }
 
 /// Check if a model is an M2.x model (reasoning_split format)
@@ -441,38 +481,11 @@ impl Transformer for MinimaxTransformer {
             // spelling while leaving an explicit impossible `disabled` request
             // for provider validation.
             // Every M3-family name above is canonicalized to M3.1 Flash.
-            if is_m3_model(&model) {
-                match obj.get_mut("thinking") {
-                    None => {
-                        obj.insert(
-                            "thinking".to_string(),
-                            serde_json::json!({"type": "adaptive"}),
-                        );
-                    }
-                    Some(thinking) => {
-                        let should_normalize = thinking
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .is_none_or(|kind| kind == "enabled");
-                        if should_normalize {
-                            if let Some(thinking_obj) = thinking.as_object_mut() {
-                                thinking_obj.remove("budget_tokens");
-                                thinking_obj.remove("display");
-                                thinking_obj.insert(
-                                    "type".to_string(),
-                                    Value::String("adaptive".to_string()),
-                                );
-                            }
-                        }
-                    }
-                }
-            } else if !obj.contains_key("thinking") {
-                obj.insert(
-                    "thinking".to_string(),
-                    serde_json::json!({"type": "adaptive"}),
-                );
-                trace!("Injected thinking={{type=adaptive}} for M3 model {}", model);
-            }
+            normalize_adaptive_thinking(obj, &model);
+        } else if is_m4_model(&model) {
+            // M4 uses the same native Anthropic-style adaptive thinking as M3,
+            // without reasoning_split and without rewriting the model name.
+            normalize_adaptive_thinking(obj, &model);
         } else if is_m2_model(&model) {
             // M2.x uses reasoning_split for OpenAI format
             // Enable reasoning_split for structured reasoning output

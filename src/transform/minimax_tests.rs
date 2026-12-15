@@ -194,6 +194,65 @@ fn test_placeholder_inserted_when_only_thinking_block_remains() {
 }
 
 #[test]
+fn test_transform_request_m4_injects_adaptive_thinking_and_keeps_model() {
+    let transformer = MinimaxTransformer;
+    for model in ["MiniMax-M4", "minimax-m4", "MINIMAX-M4", " MiniMax-M4.5 "] {
+        let request = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 4096
+        });
+
+        let transformed = transformer.transform_request(request).unwrap();
+        // M4: native Anthropic-style thinking, model name passed through,
+        // and never the unknown-model reasoning_split fallback.
+        assert_eq!(transformed["model"], model);
+        assert_eq!(transformed["thinking"], json!({"type": "adaptive"}));
+        assert!(transformed.get("reasoning_split").is_none(), "{model}");
+    }
+}
+
+#[test]
+fn test_transform_request_m4_normalizes_enabled_thinking_and_keeps_explicit_types() {
+    let transformer = MinimaxTransformer;
+    let request = json!({
+        "model": "MiniMax-M4",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "thinking": {"type": "enabled", "budget_tokens": 4096, "display": "summarized"}
+    });
+    let transformed = transformer.transform_request(request).unwrap();
+    assert_eq!(transformed["model"], "MiniMax-M4");
+    assert_eq!(transformed["thinking"], json!({"type": "adaptive"}));
+
+    // An explicit non-`enabled` type is left for provider validation, as with M3.
+    let request = json!({
+        "model": "MiniMax-M4",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "thinking": {"type": "disabled"}
+    });
+    let transformed = transformer.transform_request(request).unwrap();
+    assert_eq!(transformed["thinking"], json!({"type": "disabled"}));
+    assert!(transformed.get("reasoning_split").is_none());
+}
+
+#[test]
+fn test_transform_request_m4_strips_anthropic_fields() {
+    let transformer = MinimaxTransformer;
+    let request = json!({
+        "model": "MiniMax-M4",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "anthropic-beta": "interleaved-thinking-2025-05-14",
+        "anthropic-version": "2023-06-01",
+        "anthropic_version": "2023-06-01"
+    });
+    let transformed = transformer.transform_request(request).unwrap();
+    assert_eq!(transformed["thinking"]["type"], "adaptive");
+    assert!(transformed.get("anthropic-beta").is_none());
+    assert!(transformed.get("anthropic-version").is_none());
+    assert!(transformed.get("anthropic_version").is_none());
+}
+
+#[test]
 fn test_transform_request_m2_injects_reasoning_split() {
     let transformer = MinimaxTransformer;
     let request = json!({
@@ -545,6 +604,24 @@ fn test_is_m3_model() {
     assert!(is_m3_model(" MiniMax-M3.1-Flash-Preview "));
     assert!(!is_m3_model("MiniMax-M2.7"));
     assert!(!is_m3_model("MiniMax-M2.5"));
+}
+
+#[test]
+fn test_is_m4_model() {
+    assert!(is_m4_model("MiniMax-M4"));
+    assert!(is_m4_model("minimax-m4"));
+    assert!(is_m4_model("MINIMAX-M4"));
+    assert!(is_m4_model("  MiniMax-M4  "));
+    assert!(is_m4_model("MiniMax-M4.1"));
+    // Only M4 and M4 revisions match; near-misses stay out.
+    assert!(!is_m4_model("MiniMax-M40"));
+    assert!(!is_m4_model("MiniMax-M4x"));
+    assert!(!is_m4_model("M4"));
+    assert!(!is_m4_model("MiniMax-M3"));
+    assert!(!is_m4_model("MiniMax-M3.1-Flash"));
+    assert!(!is_m4_model("MiniMax-M2.7"));
+    assert!(!is_m4_model(""));
+    assert!(!is_m3_model("MiniMax-M4"));
 }
 
 #[test]
