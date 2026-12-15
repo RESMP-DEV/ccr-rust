@@ -20,7 +20,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::warn;
+use tracing::debug;
 
 // ============================================================================
 // Streaming Response Translation
@@ -168,7 +168,10 @@ pub async fn stream_response_translated(
                     // valid chunk: fall back to the untransformed frame.
                     Err(_) => serde_json::from_str::<OpenAIStreamChunk>(original)
                         .map(|chunk| {
-                            warn!("transformed streaming frame is not an OpenAI chunk; forwarding original frame");
+                            debug!(
+                                "transformed streaming frame is not an OpenAI chunk; \
+                                 forwarding original frame"
+                            );
                             chunk
                         })
                         .ok(),
@@ -203,10 +206,9 @@ pub async fn stream_response_translated(
 
                     for event in events {
                         let original_event = serde_json::to_string(&event).unwrap_or_default();
-                        let event_json =
-                            chain.apply_frame_str(&original_event, |frame| {
-                                frame.get("type").is_some_and(serde_json::Value::is_string)
-                            });
+                        let event_json = chain.apply_frame_str(&original_event, |frame| {
+                            frame.get("type").is_some_and(serde_json::Value::is_string)
+                        });
                         let sse_data =
                             format!("event: {}\ndata: {}\n\n", event.event_type, event_json);
 
@@ -228,18 +230,17 @@ pub async fn stream_response_translated(
                     // Pass through frames that don't parse as OpenAI chunks,
                     // keeping the transformed JSON when a transformer
                     // produced one.
-                    let sse_data =
-                        if json_str != original
-                            && serde_json::from_str::<serde_json::Value>(json_str).is_ok()
-                        {
-                            SseFrame {
-                                event: frame.event.clone(),
-                                data: json_str.to_string(),
-                            }
-                            .to_sse_string()
-                        } else {
-                            frame.to_sse_string()
-                        };
+                    let sse_data = if json_str != original
+                        && serde_json::from_str::<serde_json::Value>(json_str).is_ok()
+                    {
+                        SseFrame {
+                            event: frame.event.clone(),
+                            data: json_str.to_string(),
+                        }
+                        .to_sse_string()
+                    } else {
+                        frame.to_sse_string()
+                    };
                     if !send_sse_payload_passthrough(&tx, Bytes::from(sse_data), &mut pump).await {
                         break;
                     }

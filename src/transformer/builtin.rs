@@ -9,6 +9,8 @@ use super::Transformer;
 use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 /// Give every `tool_use` block that has no id one, so a provider that omits
 /// ids still produces a well-formed Anthropic response.
@@ -544,8 +546,166 @@ impl Transformer for EnhanceToolTransformer {
 ///
 /// Strips thinking/reasoning tags from response text content.
 /// Removes <think>, <thinking>, and <reasoning> blocks and their content.
-#[derive(Debug, Clone)]
-pub struct ThinkTagTransformer;
+///
+/// Stripping is stateful across streaming frames: a tag that is split
+/// across deltas (`<thi` + `nk>`) and the reasoning content between an
+/// opening and a closing tag never reach the client. The parse position is
+/// tracked per stream, so concurrent streams cannot corrupt each other.
+#[derive(Debug)]
+pub struct ThinkTagTransformer {
+    states: Arc<Mutex<ThinkTagStates>>,
+    /// Stream id of the Anthropic event stream currently being processed.
+    anthropic_stream_id: Arc<Mutex<Option<String>>>,
+}
+
+impl Default for ThinkTagTransformer {
+    fn default() -> Self {
+        Self {
+            states: Arc::new(Mutex::new(ThinkTagStates::default())),
+            anthropic_stream_id: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl Clone for ThinkTagTransformer {
+    /// A clone never shares a parse position with its source.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// Opening/closing tag pairs that are stripped from response text.
+const THINK_TAG_PAIRS: &[(&str, &str)] = &[
+    ("<think>", "</think>"),
+    ("<thinking>", "</thinking>"),
+    ("<reasoning>", "</reasoning>"),
+];
+
+/// Upper bound on streams whose think-tag parse position is tracked at once.
+const MAX_TRACKED_STREAMS: usize = 1024;
+
+/// Parse position of one stream: text held back because it may still turn
+/// into a tag, plus whether the stream is inside a thinking block.
+#[derive(Debug, Default, Clone)]
+struct ThinkTagState {
+    pending: String,
+    in_think: bool,
+    close_tag: Option<&'static str>,
+}
+
+/// Think-tag parse position per stream, keyed by stream and choice.
+///
+/// The least recently used entry is evicted past the bound, so a shared
+/// instance cannot grow forever and an active stream keeps its state.
+#[derive(Debug, Default, Clone)]
+struct ThinkTagStates {
+    states: HashMap<String, ThinkTagState>,
+    order: VecDeque<String>,
+}
+
+impl ThinkTagStates {
+    fn entry(&mut self, key: &str) -> &mut ThinkTagState {
+        if !self.states.contains_key(key) {
+            while self.states.len() >= MAX_TRACKED_STREAMS {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.states.remove(&oldest);
+            }
+            self.order.push_back(key.to_string());
+        } else {
+            // Refresh the eviction order: the entry is used again.
+            self.order.retain(|entry| entry != key);
+            self.order.push_back(key.to_string());
+        }
+        self.states.entry(key.to_string()).or_default()
+    }
+}
+
+/// Longest suffix of `text` that is a prefix of `token`.
+fn trailing_partial_len(text: &str, token: &str) -> usize {
+    let max_len = token.len().saturating_sub(1).min(text.len());
+    for len in (1..=max_len).rev() {
+        let Some(suffix) = text.get(text.len() - len..) else {
+            continue;
+        };
+        if token.starts_with(suffix) {
+            return len;
+        }
+    }
+    0
+}
+
+/// Strip thinking tags from one streaming text chunk.
+///
+/// Text that can still become the start of a tag is held back in
+/// `state.pending` until the next chunk arrives, and text inside a thinking
+/// block is dropped together with the tags.
+fn strip_think_tags_streaming(state: &mut ThinkTagState, chunk: &str) -> String {
+    let mut input = std::mem::take(&mut state.pending);
+    input.push_str(chunk);
+
+    let mut out = String::new();
+    let mut cursor = 0usize;
+
+    loop {
+        if state.in_think {
+            let Some(close_tag) = state.close_tag else {
+                state.in_think = false;
+                continue;
+            };
+            let rest = &input[cursor..];
+            match rest.find(close_tag) {
+                Some(rel_end) => {
+                    cursor += rel_end + close_tag.len();
+                    state.in_think = false;
+                    state.close_tag = None;
+                }
+                None => {
+                    // Everything but a possible partial closing tag is
+                    // reasoning content and never reaches the client.
+                    let keep = trailing_partial_len(rest, close_tag);
+                    state.pending.push_str(&rest[rest.len() - keep..]);
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let rest = &input[cursor..];
+        let Some(rel_open) = rest.find('<') else {
+            out.push_str(rest);
+            break;
+        };
+        let open_at = cursor + rel_open;
+        let tail = &input[open_at..];
+
+        if let Some((open, close)) = THINK_TAG_PAIRS
+            .iter()
+            .find(|(open, _)| tail.starts_with(open))
+        {
+            state.in_think = true;
+            state.close_tag = Some(close);
+            cursor = open_at + open.len();
+            continue;
+        }
+
+        if THINK_TAG_PAIRS
+            .iter()
+            .any(|(open, _)| tail.len() < open.len() && open.starts_with(tail))
+        {
+            // The chunk ends inside a possible tag: wait for more text.
+            state.pending.push_str(tail);
+            break;
+        }
+
+        // A literal `<` that cannot start a tag.
+        out.push('<');
+        cursor = open_at + 1;
+    }
+
+    out
+}
 
 /// Strip complete thinking/reasoning tag blocks. `trim` keeps the historical
 /// behavior for whole-document text; streaming deltas never trim so chunk
@@ -593,7 +753,94 @@ impl Transformer for ThinkTagTransformer {
         "thinktag"
     }
 
+    fn fresh_for_stream(&self) -> Option<Arc<dyn Transformer>> {
+        Some(Arc::new(Self::default()))
+    }
+
+    fn snapshot_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        let states = self
+            .states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(Box::new(states.clone()))
+    }
+
+    fn restore_state(&self, snapshot: Box<dyn std::any::Any + Send>) {
+        let Ok(states) = snapshot.downcast::<ThinkTagStates>() else {
+            return;
+        };
+        let mut guard = self
+            .states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = *states;
+    }
+
     fn transform_response(&self, mut response: Value) -> Result<Value> {
+        let frame_type = response
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+
+        // A `message_start` event carries the id of the message the
+        // following events belong to; it keys the parse position of the
+        // Anthropic event stream.
+        if frame_type == "message_start" {
+            let id = response
+                .get("message")
+                .and_then(|message| message.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let mut guard = self
+                .anthropic_stream_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = id;
+        }
+
+        let is_text_delta = response
+            .get("delta")
+            .and_then(|delta| delta.get("type"))
+            .and_then(Value::as_str)
+            == Some("text_delta");
+
+        if is_text_delta || frame_type == "content_block_start" {
+            let key = self.anthropic_key();
+            let mut states = self
+                .states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if is_text_delta {
+                strip_anthropic_delta_streaming(&mut response, &key, &mut states);
+            } else {
+                strip_anthropic_block_start(&mut response, &key, &mut states);
+            }
+            return Ok(response);
+        }
+
+        if response.get("choices").is_some() {
+            let id = response
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mut states = self
+                .states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(choices) = response.get_mut("choices").and_then(Value::as_array_mut) {
+                for (index, choice) in choices.iter_mut().enumerate() {
+                    strip_think_tags_openai(choice.get_mut("message"), true);
+                    let key = format!("openai:{id}:{index}");
+                    strip_openai_delta_streaming(choice.get_mut("delta"), &key, &mut states);
+                }
+            }
+            return Ok(response);
+        }
+
+        // Whole-document responses: the tags are complete in the document,
+        // so no cross-frame state is needed.
         if let Some(content) = response.get_mut("content") {
             if let Some(arr) = content.as_array_mut() {
                 for block in arr {
@@ -605,32 +852,89 @@ impl Transformer for ThinkTagTransformer {
                 }
             }
         }
-        for choice in response
-            .get_mut("choices")
-            .and_then(|choices| choices.as_array_mut())
-            .into_iter()
-            .flatten()
-        {
-            strip_think_tags_openai(choice.get_mut("message"), true);
-            strip_think_tags_openai(choice.get_mut("delta"), false);
+        Ok(response)
+    }
+}
+
+impl ThinkTagTransformer {
+    /// Key of the Anthropic event stream currently being processed.
+    fn anthropic_key(&self) -> String {
+        let guard = self
+            .anthropic_stream_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_deref() {
+            Some(id) => format!("anthropic:{id}"),
+            None => "anthropic:default".to_string(),
         }
-        let is_text_delta = response
-            .get("delta")
-            .and_then(|delta| delta.get("type"))
-            .and_then(Value::as_str)
-            == Some("text_delta");
-        if is_text_delta {
-            let Some(delta) = response.get_mut("delta") else {
-                return Ok(response);
-            };
-            if let Some(text) = delta.get_mut("text") {
+    }
+}
+
+/// Strip tags from an Anthropic `content_block_delta` text delta.
+fn strip_anthropic_delta_streaming(response: &mut Value, key: &str, states: &mut ThinkTagStates) {
+    let Some(delta) = response.get_mut("delta").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(Value::String(text)) = delta.get("text").cloned() else {
+        return;
+    };
+    let stripped = {
+        let state = states.entry(key);
+        strip_think_tags_streaming(state, &text)
+    };
+    delta.insert("text".to_string(), Value::String(stripped));
+}
+
+/// Strip tags from the initial text of an Anthropic `content_block_start`.
+fn strip_anthropic_block_start(response: &mut Value, key: &str, states: &mut ThinkTagStates) {
+    let Some(block) = response
+        .get_mut("content_block")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let Some(Value::String(text)) = block.get("text").cloned() else {
+        return;
+    };
+    let stripped = {
+        let state = states.entry(key);
+        strip_think_tags_streaming(state, &text)
+    };
+    block.insert("text".to_string(), Value::String(stripped));
+}
+
+/// Strip tags from one OpenAI streaming `delta` content value.
+fn strip_openai_delta_streaming(
+    parent: Option<&mut Value>,
+    key: &str,
+    states: &mut ThinkTagStates,
+) {
+    let Some(parent) = parent else {
+        return;
+    };
+    let Some(obj) = parent.as_object_mut() else {
+        return;
+    };
+    if let Some(blocks) = obj.get_mut("content").and_then(Value::as_array_mut) {
+        // Content arrays are not expected in a streaming delta; strip the
+        // complete blocks of such a delta.
+        for block in blocks {
+            if let Some(text) = block.get_mut("text") {
                 if let Some(s) = text.as_str() {
                     *text = Value::String(strip_think_tags(s, false));
                 }
             }
         }
-        Ok(response)
+        return;
     }
+    let Some(Value::String(text)) = obj.get("content").cloned() else {
+        return;
+    };
+    let stripped = {
+        let state = states.entry(key);
+        strip_think_tags_streaming(state, &text)
+    };
+    obj.insert("content".to_string(), Value::String(stripped));
 }
 
 /// LongCat thinking response normalizer.

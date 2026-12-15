@@ -394,7 +394,7 @@ fn chain_empty_is_passthrough() {
 
 #[test]
 fn thinktag_strips_blocks() {
-    let t = ThinkTagTransformer;
+    let t = ThinkTagTransformer::default();
     let think_text = format!(
         "{}think{}hidden content{}/think{}Before After",
         '<', '>', '<', '>'
@@ -410,6 +410,157 @@ fn thinktag_strips_blocks() {
         "Should strip think content"
     );
     assert!(text.contains("Before") && text.contains("After"));
+}
+
+/// A transformer that always fails, used to check that a failing frame does
+/// not leave the state of the other transformers advanced.
+struct AlwaysFailingTransformer;
+
+impl Transformer for AlwaysFailingTransformer {
+    fn name(&self) -> &str {
+        "always-failing"
+    }
+
+    fn transform_response(&self, _response: Value) -> Result<Value> {
+        Err(anyhow::anyhow!("transform failed"))
+    }
+}
+
+#[test]
+fn thinktag_strips_tags_split_across_streaming_frames() {
+    let transformer = ThinkTagTransformer::default();
+    let frames = ["<thi", "nk>sec", "ret</thi", "nk>visible"];
+    let mut output = String::new();
+
+    for text in frames {
+        let frame = serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": text}}]
+        });
+        let transformed = transformer.transform_response(frame).unwrap();
+        output.push_str(
+            transformed["choices"][0]["delta"]["content"]
+                .as_str()
+                .unwrap_or_default(),
+        );
+    }
+
+    assert!(!output.contains("<think>"), "tag leaked: {output}");
+    assert!(!output.contains(">"), "tag leaked: {output}");
+    assert!(!output.contains("sec"), "think content leaked: {output}");
+    assert!(!output.contains("ret"), "think content leaked: {output}");
+    assert!(output.contains("visible"), "text lost: {output}");
+}
+
+#[test]
+fn thinktag_strips_tags_split_across_anthropic_deltas() {
+    let transformer = ThinkTagTransformer::default();
+    let frames = ["<think", ">hidden</thin", "k>done"];
+    let mut output = String::new();
+
+    for text in frames {
+        let frame = serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": text}
+        });
+        let transformed = transformer.transform_response(frame).unwrap();
+        output.push_str(transformed["delta"]["text"].as_str().unwrap_or_default());
+    }
+
+    assert!(!output.contains("hidden"), "think content leaked: {output}");
+    assert!(output.contains("done"), "text lost: {output}");
+}
+
+#[test]
+fn chain_skips_shape_incompatible_transformer_and_keeps_the_rest() {
+    // `openai-to-anthropic` converts a complete OpenAI response, not a
+    // streaming chunk: it must be skipped instead of failing the chain.
+    let chain = TransformerChain::new()
+        .with_transformer(Arc::new(OpenAiToAnthropicTransformer))
+        .with_transformer(Arc::new(ThinkTagTransformer::default()));
+
+    let frame = serde_json::json!({
+        "id": "chatcmpl-1",
+        "choices": [{"index": 0, "delta": {"content": "<think>x</think>y"}}]
+    });
+    let transformed = chain.apply_response_frame(frame).unwrap();
+
+    assert!(
+        transformed.get("choices").is_some(),
+        "the frame was rewritten by an incompatible transformer"
+    );
+    assert_eq!(transformed["choices"][0]["delta"]["content"], "y");
+}
+
+#[test]
+fn glm_state_is_rolled_back_when_a_later_transformer_fails() {
+    for order in 0..2 {
+        let failing = Arc::new(AlwaysFailingTransformer);
+        let glm = Arc::new(GlmTransformer::default());
+        let chain = if order == 0 {
+            // Responses are applied in reverse chain order, so GLM runs
+            // first and the failing transformer runs afterwards.
+            TransformerChain::new()
+                .with_transformer(failing)
+                .with_transformer(glm.clone())
+        } else {
+            TransformerChain::new()
+                .with_transformer(glm.clone())
+                .with_transformer(failing)
+        };
+
+        let frame = serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": "<think>secret"}}]
+        });
+        assert!(
+            chain.apply_response_frame(frame).is_err(),
+            "the failing transformer must fail the frame"
+        );
+
+        // The GLM parse position was rolled back: the next chunk is normal
+        // text and not swallowed as reasoning content.
+        let observed = glm
+            .transform_response(serde_json::json!({
+                "id": "chatcmpl-1",
+                "choices": [{"index": 0, "delta": {"content": "hello"}}]
+            }))
+            .unwrap();
+        let delta = &observed["choices"][0]["delta"];
+        assert_eq!(delta["content"], "hello", "chain order {order}");
+        assert!(
+            delta.get("reasoning_content").is_none(),
+            "the GLM stream state stayed advanced, chain order {order}"
+        );
+    }
+}
+
+#[test]
+fn rejected_frame_rolls_back_the_transformer_state() {
+    let glm = Arc::new(GlmTransformer::default());
+    let chain = TransformerChain::new().with_transformer(glm.clone());
+
+    let frame = serde_json::json!({
+        "id": "chatcmpl-1",
+        "choices": [{"index": 0, "delta": {"content": "<think>secret"}}]
+    });
+    // The validator rejects every frame, so the frame is not committed.
+    let output = chain.apply_frame_str(&frame.to_string(), |_| false);
+    assert!(
+        output.contains("<think>"),
+        "the original frame was not forwarded"
+    );
+
+    let observed = glm
+        .transform_response(serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": "hello"}}]
+        }))
+        .unwrap();
+    let delta = &observed["choices"][0]["delta"];
+    assert_eq!(delta["content"], "hello");
+    assert!(delta.get("reasoning_content").is_none());
 }
 
 #[test]

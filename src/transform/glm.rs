@@ -40,15 +40,17 @@ fn supports_reasoning_effort(model: &str) -> bool {
         .any(|m| model.eq_ignore_ascii_case(m) || model.starts_with(&format!("{m}-")))
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct StreamState {
     in_think: bool,
     pending: String,
 }
 
-/// `<think>` parse position per stream, keyed by the chunk `id`. The oldest
-/// entry is evicted past the bound so a shared instance cannot grow forever.
-#[derive(Debug, Default)]
+/// `<think>` parse position per stream, keyed by the chunk `id` and the
+/// choice index. The least recently used entry is evicted past the bound so
+/// a shared instance cannot grow forever and an active stream keeps its
+/// parse position.
+#[derive(Debug, Default, Clone)]
 struct StreamStates {
     states: HashMap<String, StreamState>,
     order: VecDeque<String>,
@@ -64,6 +66,11 @@ impl StreamStates {
                 self.states.remove(&oldest);
             }
             self.order.push_back(id.to_string());
+        } else {
+            // Refresh the eviction order: the entry is used again, so it
+            // must not be the next one evicted.
+            self.order.retain(|entry| entry != id);
+            self.order.push_back(id.to_string());
         }
         self.states.entry(id.to_string()).or_default()
     }
@@ -73,6 +80,11 @@ impl StreamStates {
         self.order.retain(|key| key != id);
     }
 }
+
+/// Namespace used for responses whose `id` is missing, empty, or not a
+/// string. Such responses share one slot: the streaming path hands every
+/// stream its own transformer instance, so the slot is per stream there.
+const UNKEYED_STREAM: &str = "@unkeyed";
 
 #[derive(Debug)]
 pub struct GlmTransformer {
@@ -248,6 +260,25 @@ impl Transformer for GlmTransformer {
         Some(Arc::new(Self::default()))
     }
 
+    fn snapshot_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        let states = self
+            .stream_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(Box::new(states.clone()))
+    }
+
+    fn restore_state(&self, snapshot: Box<dyn std::any::Any + Send>) {
+        let Ok(states) = snapshot.downcast::<StreamStates>() else {
+            return;
+        };
+        let mut guard = self
+            .stream_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = *states;
+    }
+
     fn transform_request(&self, mut request: Value) -> Result<Value> {
         let model = if let Some(obj) = request.as_object_mut() {
             let model = obj
@@ -287,15 +318,17 @@ impl Transformer for GlmTransformer {
     fn transform_response(&self, mut response: Value) -> Result<Value> {
         trace!(response = ?response, "Starting GLM transform");
 
-        // Chunks of one stream share an `id`; an absent id keeps the
-        // single shared slot so id-less streams behave as before.
-        let stream_key = response
+        // Chunks of one stream share an `id` and a choice index; a response
+        // without a usable `id` falls back to the shared unkeyed slot.
+        let stream_id = response
             .get("id")
             .and_then(Value::as_str)
-            .unwrap_or("")
+            .filter(|id| !id.is_empty())
+            .unwrap_or(UNKEYED_STREAM)
             .to_string();
         if let Some(choices) = response.get_mut("choices").and_then(|c| c.as_array_mut()) {
-            for choice in choices {
+            for (index, choice) in choices.iter_mut().enumerate() {
+                let stream_key = format!("{stream_id}:{index}");
                 if let Some(message) = choice.get_mut("message") {
                     self.process_parent(message, false, &stream_key);
                 }
@@ -315,6 +348,7 @@ impl Transformer for GlmTransformer {
                 }
             }
         } else {
+            let stream_key = format!("{stream_id}:0");
             self.process_parent(&mut response, false, &stream_key);
         }
 
@@ -584,6 +618,91 @@ Then, I recall the answer from my knowledge base.</think>";
         let delta = &transformed["choices"][0]["delta"];
         assert_eq!(delta["content"], "hello");
         assert!(delta.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn responses_without_a_usable_id_use_the_unkeyed_slot() {
+        let transformer = GlmTransformer::default();
+
+        // A missing id uses the unkeyed slot.
+        let missing = transformer
+            .transform_response(json!({
+                "choices": [{"index": 0, "delta": {"content": "<think>secret"}}]
+            }))
+            .unwrap();
+        assert_eq!(missing["choices"][0]["delta"]["content"], "");
+        assert_eq!(
+            missing["choices"][0]["delta"]["reasoning_content"],
+            "secret"
+        );
+
+        // A non-string id uses the same slot and is handled cleanly.
+        let numeric = transformer
+            .transform_response(json!({
+                "id": 42,
+                "choices": [{"index": 0, "delta": {"content": "still secret"}}]
+            }))
+            .unwrap();
+        assert_eq!(numeric["choices"][0]["delta"]["content"], "");
+        assert_eq!(
+            numeric["choices"][0]["delta"]["reasoning_content"],
+            "still secret"
+        );
+
+        // A keyed stream keeps its own slot.
+        let keyed = transformer
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [{"index": 0, "delta": {"content": "hello"}}]
+            }))
+            .unwrap();
+        assert_eq!(keyed["choices"][0]["delta"]["content"], "hello");
+        assert!(keyed["choices"][0]["delta"]
+            .get("reasoning_content")
+            .is_none());
+    }
+
+    #[test]
+    fn the_choice_index_is_part_of_the_stream_key() {
+        let transformer = GlmTransformer::default();
+
+        let transformed = transformer
+            .transform_response(json!({
+                "id": "stream-1",
+                "choices": [
+                    {"index": 0, "delta": {"content": "<think>secret"}},
+                    {"index": 1, "delta": {"content": "hello"}}
+                ]
+            }))
+            .unwrap();
+
+        assert_eq!(transformed["choices"][0]["delta"]["content"], "");
+        assert_eq!(
+            transformed["choices"][0]["delta"]["reasoning_content"],
+            "secret"
+        );
+        assert_eq!(transformed["choices"][1]["delta"]["content"], "hello");
+        assert!(transformed["choices"][1]["delta"]
+            .get("reasoning_content")
+            .is_none());
+    }
+
+    #[test]
+    fn eviction_refreshes_the_order_on_access() {
+        let mut states = StreamStates::default();
+        for index in 0..MAX_TRACKED_STREAMS {
+            states.entry(&format!("stream-{index}"));
+        }
+
+        // Accessing the oldest entry makes it the most recently used one.
+        states.entry("stream-0");
+        // The next entry evicts the least recently used one, which is now
+        // "stream-1" and not the accessed "stream-0".
+        states.entry("stream-new");
+
+        assert!(states.states.contains_key("stream-0"));
+        assert!(!states.states.contains_key("stream-1"));
+        assert!(states.states.contains_key("stream-new"));
     }
 
     #[test]

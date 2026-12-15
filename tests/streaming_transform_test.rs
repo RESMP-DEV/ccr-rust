@@ -6,9 +6,11 @@
 use bytes::Bytes;
 use ccr_rust::config::TransformerEntry;
 use ccr_rust::router::{stream_response_translated, BoxByteStream};
+use ccr_rust::transform::{GlmTransformer, OpenAiToAnthropicTransformer};
 use ccr_rust::transformer::{
     ThinkTagTransformer, Transformer, TransformerChain, TransformerRegistry,
 };
+use futures::StreamExt;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -50,7 +52,7 @@ async fn run_stream(chain: TransformerChain, body: String) -> String {
 }
 
 fn thinktag_chain() -> TransformerChain {
-    TransformerChain::new().with_transformer(Arc::new(ThinkTagTransformer))
+    TransformerChain::new().with_transformer(Arc::new(ThinkTagTransformer::default()))
 }
 
 #[tokio::test]
@@ -198,6 +200,95 @@ impl Transformer for CorruptingTransformer {
 }
 
 #[tokio::test]
+async fn split_think_tags_do_not_leak_across_stream_frames() {
+    // The tag, the reasoning content, and the closing tag arrive in
+    // different frames: none of them may reach the client.
+    let body = payload(vec![
+        chunk(json!({"content": "<thi"})),
+        chunk(json!({"content": "nk>sec"})),
+        chunk(json!({"content": "ret</thi"})),
+        chunk(json!({"content": "nk>visible"})),
+        chunk_with_finish(json!({"content": ""}), Some("stop")),
+    ]);
+    let sse = run_stream(thinktag_chain(), body).await;
+
+    assert!(
+        !sse.contains("think"),
+        "tag leaked into client stream: {sse}"
+    );
+    assert!(!sse.contains(">"), "tag leaked into client stream: {sse}");
+    assert!(!sse.contains("sec"), "think content leaked: {sse}");
+    assert!(!sse.contains("ret"), "think content leaked: {sse}");
+    assert!(sse.contains(r#""text":"visible""#), "text lost: {sse}");
+}
+
+#[tokio::test]
+async fn shape_incompatible_transformer_does_not_disable_the_chain() {
+    // `openai-to-anthropic` converts a complete OpenAI response and cannot
+    // handle a streaming chunk: it must be skipped, not fail the chain.
+    let body = payload(vec![
+        chunk(json!({"content": "<think>x</think>hello"})),
+        chunk_with_finish(json!({"content": ""}), Some("stop")),
+    ]);
+
+    for order in 0..2 {
+        let chain = if order == 0 {
+            TransformerChain::new()
+                .with_transformer(Arc::new(OpenAiToAnthropicTransformer))
+                .with_transformer(Arc::new(ThinkTagTransformer::default()))
+        } else {
+            TransformerChain::new()
+                .with_transformer(Arc::new(ThinkTagTransformer::default()))
+                .with_transformer(Arc::new(OpenAiToAnthropicTransformer))
+        };
+
+        let sse = run_stream(chain, body.clone()).await;
+        assert!(
+            sse.contains(r#""text":"hello""#),
+            "the working transformer was disabled, order {order}: {sse}"
+        );
+        assert!(
+            !sse.contains("<think>"),
+            "the working transformer was disabled, order {order}: {sse}"
+        );
+    }
+}
+
+#[test]
+fn shared_glm_instance_keeps_streams_separate() {
+    // One shared transformer instance, two interleaved streams: the parse
+    // position of one stream must not affect the other.
+    let transformer = GlmTransformer::default();
+
+    let stream_a = transformer
+        .transform_response(json!({
+            "id": "stream-a",
+            "choices": [{"index": 0, "delta": {"content": "<think>secret"}}]
+        }))
+        .unwrap();
+    assert_eq!(stream_a["choices"][0]["delta"]["content"], "");
+
+    let stream_b = transformer
+        .transform_response(json!({
+            "id": "stream-b",
+            "choices": [{"index": 0, "delta": {"content": "hello"}}]
+        }))
+        .unwrap();
+    assert_eq!(stream_b["choices"][0]["delta"]["content"], "hello");
+    assert!(stream_b["choices"][0]["delta"]
+        .get("reasoning_content")
+        .is_none());
+
+    let stream_a_end = transformer
+        .transform_response(json!({
+            "id": "stream-a",
+            "choices": [{"index": 0, "delta": {"content": "</think>"}}]
+        }))
+        .unwrap();
+    assert_eq!(stream_a_end["choices"][0]["delta"]["content"], "");
+}
+
+#[tokio::test]
 async fn concurrent_glm_streams_do_not_share_think_state() {
     let registry = TransformerRegistry::new();
     let chain = registry.build_chain(&[TransformerEntry::Name("glm".to_string())]);
@@ -213,7 +304,7 @@ async fn concurrent_glm_streams_do_not_share_think_state() {
     let resp_a = stream_response_translated(stream_a, 8, None, "test-model", chain.clone()).await;
     let resp_b = stream_response_translated(stream_b, 8, None, "test-model", chain.clone()).await;
 
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let producer = tokio::spawn(async move {
         tx_a.send(Ok(Bytes::from(format!(
             "data: {}\n\n",
@@ -221,13 +312,22 @@ async fn concurrent_glm_streams_do_not_share_think_state() {
         ))))
         .await
         .unwrap();
-        let _ = ready_rx.await;
+        let _ = release_rx.await;
         // Stream A ends inside `<think>` without closing it or sending finish_reason.
         drop(tx_a);
     });
 
-    // Give stream A's task a turn to process `<think>secret` before stream B sends `"hello"`.
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // Deterministic synchronization: stream A emits its first output only
+    // after it processed the `<think>secret` frame, so the interleaving is
+    // proven by the stream output instead of a sleep.
+    let mut body_a = resp_a.into_body().into_data_stream();
+    let first_a = body_a
+        .next()
+        .await
+        .expect("stream A produced no output")
+        .expect("stream A failed");
+    assert!(!first_a.is_empty(), "stream A produced an empty frame");
+
     tx_b.send(Ok(Bytes::from(payload(vec![
         chunk(json!({"content": "hello"})),
         chunk_with_finish(json!({"content": ""}), Some("stop")),
@@ -239,13 +339,15 @@ async fn concurrent_glm_streams_do_not_share_think_state() {
     let clean_bytes = axum::body::to_bytes(resp_b.into_body(), 1024 * 1024)
         .await
         .unwrap();
-    let _ = ready_tx.send(());
+    let _ = release_tx.send(());
     producer.await.unwrap();
-    let poisoned_bytes = axum::body::to_bytes(resp_a.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
 
-    let poisoned = String::from_utf8(poisoned_bytes.to_vec()).unwrap();
+    let mut poisoned_bytes = first_a.to_vec();
+    while let Some(chunk) = body_a.next().await {
+        poisoned_bytes.extend_from_slice(&chunk.expect("stream A failed"));
+    }
+
+    let poisoned = String::from_utf8(poisoned_bytes).unwrap();
     let clean = String::from_utf8(clean_bytes.to_vec()).unwrap();
 
     assert!(poisoned.contains("message_stop"), "poisoned stream aborted");

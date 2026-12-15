@@ -27,7 +27,7 @@ use anyhow::Result;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, info, trace};
 
 // ============================================================================
 // Transformer Trait
@@ -78,6 +78,29 @@ pub trait Transformer: Send + Sync {
     fn fresh_for_stream(&self) -> Option<Arc<dyn Transformer>> {
         None
     }
+
+    /// Whether this transformer understands a streaming frame of this shape.
+    ///
+    /// A frame whose shape the transformer does not recognize is skipped for
+    /// that frame instead of failing the whole chain, so one incompatible
+    /// transformer cannot disable the rest of the chain.
+    fn supports_frame_shape(&self, _frame: &Value) -> bool {
+        true
+    }
+
+    /// Snapshot the mutable per-stream state of this transformer.
+    ///
+    /// The chain snapshots every stateful transformer it applies to a
+    /// streaming frame. The snapshot is discarded when the frame is accepted
+    /// and restored when the frame fails or is rejected, so a stateful
+    /// transformer never commits a frame the client did not receive.
+    /// Transformers without mutable state return `None`.
+    fn snapshot_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+
+    /// Restore a snapshot previously taken by [`Transformer::snapshot_state`].
+    fn restore_state(&self, _snapshot: Box<dyn std::any::Any + Send>) {}
 
     /// Whether a failure rejects the whole request (`on_error: "fail"`).
     fn fail_mode(&self) -> bool {
@@ -245,6 +268,31 @@ impl Transformer for OpenRouterTransformer {
 // Transformer Chain
 // ============================================================================
 
+/// Uncommitted per-stream state of one streaming frame.
+///
+/// The chain snapshots every stateful transformer it applies to a frame.
+/// Dropping the handle commits the mutated state; [`FrameRollback::rollback`]
+/// restores the state as it was before the frame was applied, so a frame
+/// that failed or was rejected never advances a stateful transformer's
+/// parse position.
+#[derive(Default)]
+pub struct FrameRollback {
+    entries: Vec<(Arc<dyn Transformer>, Box<dyn std::any::Any + Send>)>,
+}
+
+impl FrameRollback {
+    fn push(&mut self, transformer: Arc<dyn Transformer>, snapshot: Box<dyn std::any::Any + Send>) {
+        self.entries.push((transformer, snapshot));
+    }
+
+    /// Restore the snapshotted state of every transformer that ran.
+    pub fn rollback(self) {
+        for (transformer, snapshot) in self.entries {
+            transformer.restore_state(snapshot);
+        }
+    }
+}
+
 /// A chain of transformers applied in sequence.
 #[derive(Clone)]
 pub struct TransformerChain {
@@ -292,38 +340,108 @@ impl TransformerChain {
     ///
     /// External plugins are skipped because a frame is an individual event, not
     /// the aggregated response document the plugin contract promises.
-    pub fn apply_response_frame(&self, mut response: Value) -> Result<Value> {
+    ///
+    /// A transformer whose shape does not match the frame is skipped for that
+    /// frame, so the remaining transformers still run. A transformer that
+    /// fails aborts the frame: the error is returned and every snapshotted
+    /// transformer state is rolled back, so a failed frame cannot leave a
+    /// stateful transformer (for example GLM) with corrupted parse state.
+    pub fn apply_response_frame(&self, response: Value) -> Result<Value> {
+        let (result, rollback) = self.apply_response_frame_tracked(response);
+        if result.is_err() {
+            rollback.rollback();
+        }
+        result
+    }
+
+    /// Apply in-process response transformers to one streaming frame and
+    /// return the uncommitted state snapshots next to the result.
+    ///
+    /// The caller decides whether the frame is committed: dropping the
+    /// returned [`FrameRollback`] keeps the mutated state, calling
+    /// [`FrameRollback::rollback`] restores the state as it was before the
+    /// frame was applied.
+    pub fn apply_response_frame_tracked(&self, response: Value) -> (Result<Value>, FrameRollback) {
+        let mut frame = response;
+        let mut rollback = FrameRollback::default();
+
         for transformer in self.transformers.iter().rev() {
             if transformer.is_external() {
                 debug!(name = %transformer.name(), "skipping external plugin on a streaming frame");
                 continue;
             }
+            if !transformer.supports_frame_shape(&frame) {
+                debug!(
+                    name = %transformer.name(),
+                    "skipping transformer: incompatible streaming frame shape"
+                );
+                continue;
+            }
             debug!(name = %transformer.name(), "applying response transformer to a frame");
-            response = transformer.transform_response(response)?;
+            let snapshot = transformer.snapshot_state();
+            // The transformer receives a copy so a failure cannot leave the
+            // chain with a half-transformed frame.
+            let candidate = frame.clone();
+            match transformer.transform_response(candidate) {
+                Ok(transformed) => {
+                    if let Some(snapshot) = snapshot {
+                        rollback.push(transformer.clone(), snapshot);
+                    }
+                    frame = transformed;
+                }
+                Err(error) => {
+                    if let Some(snapshot) = snapshot {
+                        rollback.push(transformer.clone(), snapshot);
+                    }
+                    debug!(
+                        name = %transformer.name(),
+                        error = %error,
+                        "transformer failed on a streaming frame"
+                    );
+                    return (Err(error), rollback);
+                }
+            }
         }
-        Ok(response)
+        (Ok(frame), rollback)
     }
 
     /// Apply in-process response transformers to one serialized streaming
     /// frame. External plugins are skipped (`apply_response_frame`); a failing
-    /// transformer, or a transformed frame `valid` rejects, only logs a
-    /// warning and the original frame is forwarded, so an in-flight stream is
-    /// never torn down (`on_error` semantics).
+    /// transformer, or a transformed frame `valid` rejects, rolls the
+    /// transformer state back and forwards the original frame, so an
+    /// in-flight stream is never torn down (`on_error` semantics).
     pub fn apply_frame_str(&self, original: &str, valid: impl Fn(&Value) -> bool) -> String {
         if self.is_empty() {
             return original.to_string();
         }
-        let transformed = serde_json::from_str::<Value>(original)
-            .ok()
-            .and_then(|value| self.apply_response_frame(value).ok())
-            .filter(|frame| valid(frame));
-        match transformed {
-            Some(transformed) => {
-                serde_json::to_string(&transformed).unwrap_or_else(|_| original.to_string())
+        let parsed = match serde_json::from_str::<Value>(original) {
+            Ok(value) => value,
+            Err(error) => {
+                debug!(
+                    error = %error,
+                    "streaming frame is not valid JSON; forwarding original frame"
+                );
+                return original.to_string();
             }
-            None => {
-                warn!(
-                    "transformer failed or malformed a streaming frame; forwarding original frame"
+        };
+        let (result, rollback) = self.apply_response_frame_tracked(parsed);
+        match result {
+            Ok(frame) if valid(&frame) => {
+                serde_json::to_string(&frame).unwrap_or_else(|_| original.to_string())
+            }
+            Ok(_) => {
+                rollback.rollback();
+                debug!(
+                    "transformed streaming frame was rejected by the stream validator; \
+                     forwarding original frame"
+                );
+                original.to_string()
+            }
+            Err(error) => {
+                rollback.rollback();
+                debug!(
+                    error = %error,
+                    "transformer chain failed on a streaming frame; forwarding original frame"
                 );
                 original.to_string()
             }
@@ -425,7 +543,7 @@ impl TransformerRegistry {
         registry.register("identity", Arc::new(IdentityTransformer));
         registry.register("reasoning", Arc::new(ReasoningTransformer));
         registry.register("enhancetool", Arc::new(EnhanceToolTransformer));
-        registry.register("thinktag", Arc::new(ThinkTagTransformer));
+        registry.register("thinktag", Arc::new(ThinkTagTransformer::default()));
         registry.register("longcat-thinking", Arc::new(LongCatThinkingTransformer));
         registry.register("glm", Arc::new(GlmTransformer::default()));
         registry.register("kimi", Arc::new(KimiTransformer));

@@ -140,8 +140,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every frame before translation: each OpenAI chunk, each translated
   Anthropic event, and passthrough JSON frames are now transformed, and a
   failing or malformed transform falls back to the original frame with a
-  warning instead of tearing down the stream. The dead end-of-stream
-  synthetic aggregate transform was removed.
+  debug diagnostic instead of tearing down the stream. The dead
+  end-of-stream synthetic aggregate transform was removed.
 - Extended `ThinkTagTransformer` to strip complete `<think>`, `<thinking>`,
   and `<reasoning>` blocks from OpenAI `message`/`delta` content and
   Anthropic SSE `text_delta` text, not only Anthropic `content[].text`.
@@ -150,6 +150,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lookups, and `GlmTransformer` keys its `<think>` stream state by chunk `id`
   in a bounded map, so concurrent streams can no longer poison each other's
   reasoning classification.
+- Made think-tag stripping stateful across streaming frames: a `<think>`
+  (or `<thinking>`, `<reasoning>`) tag split across deltas, and the reasoning
+  content between an opening and a closing tag, no longer reach the client
+  through the OpenAI `delta` path or the Anthropic `text_delta` path. The
+  parse position is tracked per stream and per choice in a bounded map.
+- Isolated streaming frames per transformer: a transformer that does not
+  understand the frame shape (for example `openai-to-anthropic` on a
+  streaming chunk) is skipped for that frame instead of failing the whole
+  chain, and the remaining transformers still run. A transformer that fails
+  still falls back to the original frame, and the state of the other
+  transformers is rolled back so a failed or rejected frame cannot leave a
+  stateful transformer (for example GLM) with an advanced parse position.
+- Replaced the per-frame context-free transformer warning with debug
+  diagnostics that name the transformer and the error, so a permanently
+  mismatched transformer no longer floods the log.
+- Hardened the GLM stream state on shared instances: the parse position is
+  evicted least-recently-used instead of first-in-first-out, the choice index
+  is part of the stream key, and a response without a usable `id` uses an
+  explicit unkeyed slot instead of colliding with a keyed stream.
 
 - Added observability and a compaction default to dynamic reasoning
   modulation. Every per-attempt policy evaluation now increments
