@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added OpenRabbit to the local anomaly scan. The scanner now probes the
+  OpenRabbit listener on `127.0.0.1:8791` at `/healthz`, reads the OpenRabbit
+  job queue from `~/.local/state/openrabbit/openrabbit.sqlite3` in
+  read-only mode alongside the ocr-poller queue, and reports a missing or
+  retired queue as absent rather than as a scan failure. The ocr listener on
+  `:3458` and the ocr-webhook listener on `:8787` are unchanged, and
+  `openrabbit` is allowlisted for `restart-wedged-listener`.
+
 - Fixed dispatch error classification, native `/v1/responses` embedded-429
   tracking, and non-streaming OpenAI usage fallback:
   - `CircuitBreaker` (`classify_http_status`) now classifies HTTP `408` as

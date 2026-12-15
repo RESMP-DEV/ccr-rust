@@ -28,6 +28,7 @@ STATE = HOME / ".local/state/ccr-anomaly"
 AUDIT = STATE / "audit.jsonl"
 KILL_SWITCH = STATE / "DISABLED"
 QUEUE_DB = HOME / ".local/state/ocr-poller/webhook/queue.sqlite3"
+OPENRABBIT_DB = HOME / ".local/state/openrabbit/openrabbit.sqlite3"
 SERVED_TSV = (
     HOME / "ccr-rust/build/reports/glm54-utilization-20261124/ccr_served_counts.tsv"
 )
@@ -37,13 +38,28 @@ SERVED_LANES = {
     "glm-workers.stdout.log": "worker",
     "ocr.stdout.log": "ocr",
 }
-LISTENERS = {"main": 3456, "worker": 3457, "ocr": 3458, "auth": 3461}
+LISTENERS = {
+    "main": 3456,
+    "worker": 3457,
+    "ocr": 3458,
+    "auth": 3461,
+    "openrabbit": 8791,
+}
 HEALTH_PATHS = {
     3456: "/health",
     3457: "/health",
     3458: "/health",
     3461: "/health",
+    8791: "/healthz",
     8787: "/healthz",
+}
+# Only the CCR lanes serve the token-audit ring. OpenRabbit is a GitHub App
+# service on its own port and answers no such endpoint, so probing it here
+# would add a guaranteed failure to every scan.
+TOKEN_AUDIT_LISTENERS = {
+    name: port
+    for name, port in LISTENERS.items()
+    if name in {"main", "worker", "ocr", "auth"}
 }
 GUARD_LEDGERS = {
     "zai-quota-watch": (
@@ -152,7 +168,16 @@ def collect_quota() -> dict | None:
 def collect_queue(path: Path = QUEUE_DB) -> dict:
     if not path.exists():
         return {"exists": False, "running": [], "pending": [], "counts": {}}
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    except sqlite3.Error as error:
+        return {
+            "exists": path.exists(),
+            "running": [],
+            "pending": [],
+            "counts": {},
+            "error": f"{type(error).__name__}: {error}",
+        }
     try:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
@@ -176,6 +201,16 @@ def collect_queue(path: Path = QUEUE_DB) -> dict:
                 "FROM jobs WHERE status='pending' AND retry_at > 0"
             )
         ]
+    except sqlite3.Error as error:
+        # A retired queue database can keep its file after the jobs table is
+        # gone. That is an absent queue, not a broken scan.
+        return {
+            "exists": True,
+            "running": [],
+            "pending": [],
+            "counts": {},
+            "error": f"{type(error).__name__}: {error}",
+        }
     finally:
         conn.close()
     # Keep the JSON readable: the dormant rows number in the hundreds.
@@ -185,6 +220,93 @@ def collect_queue(path: Path = QUEUE_DB) -> dict:
         "pending": pending[:10],
         "pending_total": len(pending),
         "counts": counts,
+    }
+
+
+def collect_openrabbit_queue(path: Path = OPENRABBIT_DB) -> dict:
+    """Inspect the OpenRabbit job queue in read-only mode.
+
+    OpenRabbit keeps its job rows in the same shape the ocr-poller queue
+    used, but with a different schema: the lane is a job kind rather than a
+    profile, and the pending status is spelled ``queued``. The rows are
+    normalized to the shared queue shape so one predicate set covers both
+    queues, and a missing or retired database reports itself as absent
+    instead of raising.
+    """
+    if not path.exists():
+        return {"exists": False, "running": [], "pending": [], "counts": {}}
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    except sqlite3.Error as error:
+        return {
+            "exists": path.exists(),
+            "running": [],
+            "pending": [],
+            "counts": {},
+            "error": f"{type(error).__name__}: {error}",
+        }
+    try:
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        counts = {
+            row["status"]: row["n"]
+            for row in cur.execute(
+                "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
+            )
+        }
+        running = [
+            _normalize_openrabbit_row(row)
+            for row in cur.execute(
+                "SELECT repo, pr, kind, status, generation, attempts, retry_at, "
+                "claimed_at FROM jobs WHERE status='running'"
+            )
+        ]
+        pending = [
+            _normalize_openrabbit_row(row)
+            for row in cur.execute(
+                "SELECT repo, pr, kind, status, generation, attempts, retry_at, "
+                "claimed_at FROM jobs WHERE status='queued' AND retry_at > 0"
+            )
+        ]
+    except sqlite3.Error as error:
+        return {
+            "exists": True,
+            "running": [],
+            "pending": [],
+            "counts": {},
+            "error": f"{type(error).__name__}: {error}",
+        }
+    finally:
+        conn.close()
+    return {
+        "exists": True,
+        "running": running,
+        "pending": pending[:10],
+        "pending_total": len(pending),
+        "counts": counts,
+    }
+
+
+def _normalize_openrabbit_row(row: sqlite3.Row) -> dict:
+    """Map an OpenRabbit job row onto the shared queue row shape."""
+    record = dict(row)
+    return {
+        "repo": record.get("repo"),
+        "pr": record.get("pr"),
+        "profile": record.get("kind"),
+        "status": record.get("status"),
+        "generation": record.get("generation"),
+        "attempts": record.get("attempts"),
+        "retry_at": record.get("retry_at"),
+        "claimed_at": record.get("claimed_at"),
+    }
+
+
+def collect_queues() -> dict[str, dict]:
+    """Both job queues, keyed by lane name, each possibly absent."""
+    return {
+        "ocr-poller": collect_queue(QUEUE_DB),
+        "openrabbit": collect_openrabbit_queue(OPENRABBIT_DB),
     }
 
 
@@ -214,7 +336,7 @@ def collect_lane_rates() -> dict[str, int]:
     """Count zai requests in the last hour per listener from the token-audit ring."""
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
     rates = {}
-    for name, port in LISTENERS.items():
+    for name, port in TOKEN_AUDIT_LISTENERS.items():
         try:
             with urllib.request.urlopen(
                 f"http://127.0.0.1:{port}/v1/token-audit", timeout=6
@@ -704,7 +826,7 @@ def evaluate_capacity(seats: list[dict], outcomes: dict[str, dict]) -> list[dict
 
 def scan() -> dict:
     listeners = collect_listeners()
-    queue = collect_queue()
+    queues = collect_queues()
     guards = collect_guards()
     quota = collect_quota()
     hour = datetime.now(timezone.utc).hour
@@ -718,7 +840,10 @@ def scan() -> dict:
     outcomes = collect_provider_outcomes()
     findings = []
     findings.extend(evaluate_listeners(listeners))
-    findings.extend(evaluate_queue(queue))
+    for lane, queue in queues.items():
+        for finding in evaluate_queue(queue):
+            finding.setdefault("queue", lane)
+            findings.append(finding)
     findings.extend(evaluate_guards(guards))
     findings.extend(evaluate_quota(quota))
     findings.extend(evaluate_lane_ood(lane_rates, lane_baseline, hour))
@@ -732,7 +857,8 @@ def scan() -> dict:
         "findings": findings,
         "signals": {
             "listeners": listeners,
-            "queue": queue,
+            "queue": queues["ocr-poller"],
+            "queues": queues,
             "guards": guards,
             "quota": quota,
             "lane_rates": lane_rates,
@@ -799,7 +925,15 @@ def park_runaway_queue(repo: str, pr: int, profile: str, yes: bool) -> dict:
 def restart_listener(service: str, yes: bool) -> dict:
     if not yes:
         raise SystemExit("refusing to restart without --yes")
-    allowed = {"main", "worker", "auth", "ocr", "portal", "ocr-webhook"}
+    allowed = {
+        "main",
+        "worker",
+        "auth",
+        "ocr",
+        "portal",
+        "ocr-webhook",
+        "openrabbit",
+    }
     if service not in allowed:
         raise SystemExit(f"unknown service {service}; allowed: {sorted(allowed)}")
     result = subprocess.run(
