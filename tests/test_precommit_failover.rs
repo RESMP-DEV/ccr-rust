@@ -15,6 +15,16 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 mod support;
 
+/// Build the `POST /v1/messages` request used by the tests below.
+fn messages_request(body: &serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap()
+}
+
 fn build_app_with_trackers(
     config: ccr_rust::config::Config,
 ) -> (
@@ -199,17 +209,7 @@ async fn anthropic_ping_message_start_then_error_fails_over_transparently() {
         "stream": true
     });
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(messages_request(&body)).await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(tier0_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -302,17 +302,7 @@ async fn openai_role_only_then_embedded_ratelimit_fails_over_and_sets_cooldown()
         "stream": true
     });
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(messages_request(&body)).await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(tier0_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -405,17 +395,7 @@ async fn empty_200_sse_stream_fails_over_to_next_tier() {
         "stream": true
     });
 
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(messages_request(&body)).await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(tier0_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -510,17 +490,7 @@ async fn slowloris_ping_frames_exceeding_timeout_fail_over_without_resetting_dea
     });
 
     let started = Instant::now();
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.clone().oneshot(messages_request(&body)).await.unwrap();
 
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(tier0_hits.load(std::sync::atomic::Ordering::SeqCst), 1);

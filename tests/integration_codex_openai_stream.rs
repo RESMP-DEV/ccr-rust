@@ -96,24 +96,19 @@ async fn test_codex_stream_reassembles_fragmented_openai_sse_frames() {
 
     let upstream_url =
         support::start_chunked_sse_server("/chat/completions", stream_chunks, None).await;
-    let config_json = support::make_test_config("openai", &upstream_url);
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, &config_json).unwrap();
-
-    let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = support::build_app(config);
+    let config_json: Value =
+        serde_json::from_str(&support::make_test_config("openai", &upstream_url)).unwrap();
+    let app = support::build_app(support::load_config(&config_json));
 
     let resp = support::make_codex_stream_request(&app).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        resp.headers()
-            .get("content-type")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "text/event-stream"
-    );
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(content_type, "text/event-stream");
 
     let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let body_text = String::from_utf8(body.to_vec()).unwrap();
