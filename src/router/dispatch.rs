@@ -6,13 +6,20 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{trace, warn};
 
+#[path = "dispatch/helpers.rs"]
+mod helpers;
+use helpers::{
+    normalize_openai_response_body, persist_debug_capture, resolve_nonstream_usage_estimates,
+    sanitized_capture_headers,
+};
+
 use super::responses_protocol::responses_response_to_openai_chat;
 use super::streaming::{stream_anthropic_response_with_tracking, stream_response_translated};
 use super::translate_response::{build_transformer_chain, translate_response_openai_to_anthropic};
 use super::types::*;
 use crate::circuit_breaker::{CircuitAttempt, CircuitFailureKind};
 use crate::config::{Config, ProviderProtocol};
-use crate::debug_capture::{CaptureBuilder, DebugCapture};
+use crate::debug_capture::DebugCapture;
 use crate::metrics::{
     record_cost, record_rate_limit_backoff, record_rate_limit_hit, record_usage, verify_token_usage,
 };
@@ -20,83 +27,6 @@ use crate::ratelimit::RateLimitTracker;
 use crate::sse::StreamVerifyCtx;
 use crate::transform::minimax::{is_m3_model, is_minimax_provider_name, MINIMAX_M3_1_FLASH};
 use crate::transformer::{TransformerChain, TransformerRegistry};
-
-fn sanitized_capture_headers(headers: &reqwest::header::HeaderMap) -> serde_json::Value {
-    let mut values = serde_json::Map::new();
-    for (name, value) in headers.iter().take(64) {
-        let normalized = name.as_str().to_ascii_lowercase();
-        let sensitive = matches!(
-            normalized.as_str(),
-            "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
-        ) || normalized.contains("api-key")
-            || normalized.contains("apikey")
-            || normalized.contains("credential")
-            || normalized.ends_with("-token")
-            || normalized.ends_with("_token");
-        let rendered = if sensitive {
-            "[REDACTED]".to_string()
-        } else {
-            value
-                .to_str()
-                .unwrap_or("[NON_UTF8]")
-                .chars()
-                .take(512)
-                .collect()
-        };
-        values.insert(
-            name.as_str().to_string(),
-            serde_json::Value::String(rendered),
-        );
-    }
-    serde_json::Value::Object(values)
-}
-
-/// Normalize the success envelope used by some OpenAI-compatible gateways.
-///
-/// Some gateways return non-streaming OpenAI or Responses payloads inside
-/// `{"success":true,"data":{...}}`. Normalize only an unambiguous response or
-/// error payload so unrelated provider metadata remains untouched.
-fn normalize_openai_response_body(body: bytes::Bytes) -> bytes::Bytes {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return body;
-    };
-    if value.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
-        return body;
-    }
-    let Some(data) = value.get("data") else {
-        return body;
-    };
-    if data
-        .get("choices")
-        .and_then(serde_json::Value::as_array)
-        .is_none()
-        && data
-            .get("output")
-            .and_then(serde_json::Value::as_array)
-            .is_none()
-        && !data.get("error").is_some_and(|error| !error.is_null())
-    {
-        return body;
-    }
-
-    serde_json::to_vec(data).map_or(body, bytes::Bytes::from)
-}
-
-async fn persist_debug_capture(
-    capture: Option<&Arc<DebugCapture>>,
-    builder: Option<CaptureBuilder>,
-    status: u16,
-    response_body: &str,
-    response_headers: Option<serde_json::Value>,
-    error: Option<String>,
-) {
-    if let (Some(capture), Some(builder)) = (capture, builder) {
-        let interaction = builder.complete(status, response_body, response_headers, error);
-        if let Err(capture_err) = capture.record(interaction).await {
-            warn!("Failed to record debug capture: {}", capture_err);
-        }
-    }
-}
 
 #[cfg(test)]
 use super::precommit::embedded_stream_error;
@@ -732,7 +662,7 @@ fn credential_placeholder_hint(provider: &crate::config::Provider) -> Option<&'s
 fn embedded_or_stream_failure_kind(err: &TryRequestError) -> Option<CircuitFailureKind> {
     match err {
         TryRequestError::RateLimited(_) | TryRequestError::PluginRejected(_) => None,
-        TryRequestError::Rejected(401 | 402 | 404 | 408, _) => {
+        TryRequestError::Rejected(401 | 402 | 404, _) => {
             Some(CircuitFailureKind::EndpointAuthOrMissing)
         }
         TryRequestError::Rejected(_, _) => Some(CircuitFailureKind::ClientRejected),
@@ -980,13 +910,31 @@ pub(super) async fn try_request_via_openai_protocol(
         let body = normalize_openai_response_body(raw_body.clone());
 
         // Check for embedded error in 200 body BEFORE recording success,
-        // otherwise a failed request corrupts tier rate-limit state.
-        if !preserve_responses_response {
-            if let Err(error) = check_body_for_embedded_error_with_tracker(
-                &body,
-                tier_name,
-                Some((ratelimit_key, &ratelimit_tracker)),
-            ) {
+        // otherwise a failed request corrupts tier rate-limit state. Native
+        // Responses passthrough keeps non-rate-limit, non-rejected
+        // `status: "failed"` tracking envelopes as HTTP 200; anything that
+        // tracks a real failure (RateLimited, Rejected, or a non-envelope
+        // body) fails the attempt and cascades.
+        if let Err(error) = check_body_for_embedded_error_with_tracker(
+            &body,
+            tier_name,
+            Some((ratelimit_key, &ratelimit_tracker)),
+        ) {
+            let is_preserved_tracking_envelope = preserve_responses_response
+                && !matches!(
+                    error,
+                    TryRequestError::RateLimited(_) | TryRequestError::Rejected(_, _)
+                )
+                && serde_json::from_slice::<serde_json::Value>(&body)
+                    .map(|value| {
+                        value.get("status").and_then(serde_json::Value::as_str) == Some("failed")
+                            && value
+                                .get("output")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some()
+                    })
+                    .unwrap_or(false);
+            if !is_preserved_tracking_envelope {
                 if let Some(kind) = embedded_or_stream_failure_kind(&error) {
                     circuit_attempt.record_failure(kind);
                 }
@@ -1070,43 +1018,21 @@ pub(super) async fn try_request_via_openai_protocol(
             if provider_overrides::is_gemini_openai_endpoint(provider) {
                 thought_signatures.record_from_openai_response(&openai_resp);
             }
-            // Record usage from the response.
-            if let Some(ref usage) = openai_resp.usage {
-                let cache_read_tokens = usage
-                    .prompt_tokens_details
-                    .as_ref()
-                    .and_then(|details| details.get("cached_tokens"))
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or_default();
-                let reasoning_tokens = crate::router::usage_metrics::openai_reasoning_tokens(usage);
-                record_usage(
-                    tier_name,
-                    usage.prompt_tokens,
-                    usage.completion_tokens,
-                    cache_read_tokens,
-                    0,
-                    Some(model_name),
-                    reasoning_tokens,
-                );
-                verify_token_usage(tier_name, local_estimate, usage.prompt_tokens);
-                if let Some(cost) = provider.pricing_for_model(model_name).and_then(|p| {
-                    // OpenAI-style prompt_tokens already include the cached
-                    // share; bill that share at the cached rate when one is
-                    // configured (zero otherwise, keeping a lower bound).
-                    p.estimate_request_cost_usd_with_cache(
-                        usage.prompt_tokens.saturating_sub(cache_read_tokens),
-                        cache_read_tokens,
-                        0,
-                        usage.completion_tokens,
-                    )
-                }) {
-                    record_cost(tier_name, cost);
-                }
-            }
-
             // Translate to Anthropic format.
+            let usage = openai_resp.usage.as_ref();
+            let raw_prompt_tokens = usage.map_or(0, |u| u.prompt_tokens);
+            let raw_completion_tokens = usage.map_or(0, |u| u.completion_tokens);
+            let cache_read_tokens = usage
+                .and_then(|u| u.prompt_tokens_details.as_ref())
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default();
+            let reasoning_tokens = usage
+                .map(crate::router::usage_metrics::openai_reasoning_tokens)
+                .unwrap_or_default();
             let mut anthropic_resp =
                 translate_response_openai_to_anthropic(openai_resp, model_name);
+
             if render_refusal_as_anthropic_text {
                 let refusal = anthropic_resp.refusal.take();
                 if anthropic_resp.content.is_empty() {
@@ -1116,6 +1042,45 @@ pub(super) async fn try_request_via_openai_protocol(
                             .push(AnthropicContentBlock::Text { text: refusal });
                     }
                 }
+            }
+
+            // Record usage from the response, estimating from the local
+            // pre-request count and translated content when the provider
+            // omitted or zeroed usage.
+            let (input_tokens, output_tokens) = resolve_nonstream_usage_estimates(
+                tier_name,
+                raw_prompt_tokens,
+                raw_completion_tokens,
+                local_estimate,
+                &anthropic_resp.content,
+            );
+            anthropic_resp.usage.input_tokens = input_tokens;
+            anthropic_resp.usage.output_tokens = output_tokens;
+            record_usage(
+                tier_name,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                0,
+                Some(model_name),
+                reasoning_tokens,
+            );
+            // Drift verification receives the raw upstream prompt volume: when
+            // the provider omitted usage there is nothing to compare, and the
+            // substituted estimate would record a false 0% drift sample.
+            verify_token_usage(tier_name, local_estimate, raw_prompt_tokens);
+            if let Some(cost) = provider.pricing_for_model(model_name).and_then(|p| {
+                // OpenAI-style prompt_tokens already include the cached
+                // share; bill that share at the cached rate when one is
+                // configured (zero otherwise, keeping a lower bound).
+                p.estimate_request_cost_usd_with_cache(
+                    input_tokens.saturating_sub(cache_read_tokens),
+                    cache_read_tokens,
+                    0,
+                    output_tokens,
+                )
+            }) {
+                record_cost(tier_name, cost);
             }
 
             // Apply response transformers if chain is not empty.
@@ -1493,41 +1458,13 @@ pub(super) async fn try_request_via_anthropic_protocol(
                 .saturating_add(cache_creation_tokens);
 
             // Estimate tokens when provider returns zeros (common for some Anthropic-compatible APIs)
-            let mut input_tokens = raw_prompt_tokens;
-            let mut output_tokens = anthropic_resp.usage.output_tokens;
-
-            // Use pre-request estimate for input if provider returned 0
-            if input_tokens == 0 && local_estimate > 0 {
-                input_tokens = local_estimate;
-                warn!(
-                    tier = tier_name,
-                    "Provider returned 0 input_tokens, using pre-request estimate: {}",
-                    input_tokens
-                );
-            }
-
-            // Estimate output tokens from response content if provider returned 0
-            if output_tokens == 0 {
-                let content_len: usize = anthropic_resp
-                    .content
-                    .iter()
-                    .map(|block| match block {
-                        AnthropicContentBlock::Text { text } => text.len(),
-                        AnthropicContentBlock::Thinking { thinking, .. } => thinking.len(),
-                        AnthropicContentBlock::RedactedThinking { data } => data.len(),
-                        AnthropicContentBlock::ToolUse { input, .. } => input.to_string().len(),
-                    })
-                    .sum();
-                if content_len > 0 {
-                    output_tokens = (content_len / 4).max(1) as u64;
-                    warn!(
-                        tier = tier_name,
-                        "Provider returned 0 output_tokens, estimated: {} (from {} chars)",
-                        output_tokens,
-                        content_len
-                    );
-                }
-            }
+            let (input_tokens, output_tokens) = resolve_nonstream_usage_estimates(
+                tier_name,
+                raw_prompt_tokens,
+                anthropic_resp.usage.output_tokens,
+                local_estimate,
+                &anthropic_resp.content,
+            );
 
             record_usage(
                 tier_name,

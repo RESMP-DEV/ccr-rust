@@ -535,3 +535,116 @@ fn usage_summary_deserializes_legacy_payload_without_cache_totals() {
     assert_eq!(summary.total_cache_read_tokens, 0);
     assert_eq!(summary.total_cache_creation_tokens, 0);
 }
+
+/// When an OpenAI-compatible upstream omits `usage` entirely, the router must
+/// still record the local input estimate, estimate output tokens from the
+/// translated content, price the request, and skip the false 0% drift sample.
+#[tokio::test]
+async fn openai_nonstream_missing_usage_uses_local_estimates() {
+    if skip_if_localhost_bind_unavailable("openai_nonstream_missing_usage_uses_local_estimates") {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-no-usage",
+            "object": "chat.completion",
+            "created": 1234567890,
+            "model": "claude-sonnet-4-6",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Hello"},
+                "finish_reason": "stop"
+            }]
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let config_json = json!({
+        "Providers": [
+            {
+                "name": "openai-missing-usage-probe",
+                "api_base_url": mock_server.uri(),
+                "api_key": "test-key",
+                "models": ["claude-sonnet-4-6"],
+                "pricing": {
+                    "input_per_million_tokens": 3.0,
+                    "output_per_million_tokens": 15.0
+                }
+            }
+        ],
+        "Router": {
+            "default": "openai-missing-usage-probe,claude-sonnet-4-6"
+        },
+        "API_TIMEOUT_MS": 5000
+    });
+    let config_file = write_config_file(&config_json);
+    let config = ccr_rust::config::Config::from_file(config_file.path().to_str().unwrap()).unwrap();
+    let app = build_app(config);
+
+    let request_body = json!({
+        "model": "openai-missing-usage-probe,claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "Say hello to the usage estimator"}],
+        "max_tokens": 100
+    });
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&request_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let visible_input = resp["usage"]["input_tokens"].as_u64().unwrap();
+    assert!(
+        visible_input > 0,
+        "client-visible usage.input_tokens must use the local estimate, got {visible_input}"
+    );
+    // "Hello" is 5 characters: (5 / 4).max(1) estimated output token.
+    assert_eq!(resp["usage"]["output_tokens"].as_u64().unwrap(), 1);
+
+    let summary = fetch_usage_summary().await;
+    let tier = find_tier(&summary, "openai-missing-usage-probe").expect("tier recorded");
+    let recorded_input = tier["input_tokens"].as_u64().unwrap();
+    assert_eq!(recorded_input, visible_input);
+    assert_eq!(tier["output_tokens"].as_u64().unwrap(), 1);
+    let expected_cost = (recorded_input as f64 * 3.0 + 15.0) / 1_000_000.0;
+    let cost = tier["cost_usd"].as_f64().unwrap();
+    assert!(
+        cost > 0.0 && approx_eq(cost, expected_cost),
+        "expected cost {expected_cost}, got {cost}"
+    );
+
+    let drift_resp =
+        axum::response::IntoResponse::into_response(ccr_rust::metrics::token_drift_handler().await);
+    let drift_bytes = axum::body::to_bytes(drift_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let drift: serde_json::Value = serde_json::from_slice(&drift_bytes).unwrap();
+    let drift_entry = drift
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["tier"]
+                .as_str()
+                .is_some_and(|name| name.contains("openai-missing-usage-probe"))
+        })
+        .cloned();
+    assert!(
+        drift_entry.is_none(),
+        "omitted usage must not record a false 0% drift sample, got {drift_entry:?}"
+    );
+}

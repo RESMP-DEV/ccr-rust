@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 use ccr_rust::circuit_breaker::{CircuitBreaker, CircuitFailureKind, CircuitStateKind};
-use support::{load_config, skip_if_localhost_bind_unavailable, spawn_fixed_upstream};
+use support::{
+    load_config, skip_if_localhost_bind_unavailable, spawn_fixed_upstream, spawn_upstream,
+};
 mod support;
 
 fn build_app_with_breaker(
@@ -549,5 +551,80 @@ async fn hedge_skips_occupied_half_open_probe_on_next_tier() {
         tier1_hits.load(Ordering::SeqCst),
         0,
         "hedge must not launch into an occupied HalfOpen probe"
+    );
+}
+
+/// A single HTTP 408 is a timeout-class failure: it counts toward the default
+/// failure threshold but must not open the circuit immediately, so a retry on
+/// the same tier still reaches a now-healthy upstream.
+#[tokio::test]
+async fn http_408_counts_toward_threshold_without_opening_circuit() {
+    if skip_if_localhost_bind_unavailable(
+        "http_408_counts_toward_threshold_without_opening_circuit",
+    ) {
+        return;
+    }
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let hits = counter.clone();
+            async move {
+                let n = hits.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    (
+                        StatusCode::REQUEST_TIMEOUT,
+                        axum::Json(json!({"error": {"message": "request timeout"}})),
+                    )
+                        .into_response()
+                } else {
+                    axum::Json(json!({
+                        "id": "resp_ok",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": "m",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+                    }))
+                    .into_response()
+                }
+            }
+        }),
+    );
+    let upstream_url = spawn_upstream(app).await;
+    let config = load_config(&json!({
+        "Providers": [
+            {"name": "tier0", "api_base_url": upstream_url, "api_key": "k0", "models": ["m"]}
+        ],
+        "Router": {
+            "default": "tier0,m",
+            "tiers": ["tier0,m"],
+            "tierRetries": {"tier0": {"max_retries": 0}}
+        },
+        "API_TIMEOUT_MS": 5000
+    }));
+    let cb = Arc::new(CircuitBreaker::new());
+    let app = build_app_with_breaker(config, cb.clone());
+
+    let (first_status, first_body) = send_message(&app).await;
+    assert_ne!(first_status, StatusCode::OK, "body: {first_body}");
+    assert_eq!(
+        cb.state_snapshot("tier0,m"),
+        CircuitStateKind::Closed,
+        "one 408 must not open the circuit"
+    );
+
+    let (second_status, second_body) = send_message(&app).await;
+    assert_eq!(second_status, StatusCode::OK, "body: {second_body}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        cb.state_snapshot("tier0,m"),
+        CircuitStateKind::Closed,
+        "a successful retry on the same tier keeps the circuit closed"
     );
 }

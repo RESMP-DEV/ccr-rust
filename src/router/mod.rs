@@ -2,11 +2,9 @@
 mod types;
 pub use types::*;
 
-mod usage_metrics;
-pub use usage_metrics::extract_normalized_usage;
-
 mod reasoning_controls;
 mod translate_request;
+mod usage_metrics;
 
 mod translate_response;
 
@@ -891,66 +889,6 @@ async fn handle_messages_scoped(
 
                 match result {
                     Ok(response) => {
-                        if response.status() == StatusCode::TOO_MANY_REQUESTS {
-                            // 429 passthrough is an intentional non-cascading return path,
-                            // but it must be tracked as a failed attempt for EWMA scoring.
-                            timer.finish_failure_with_limit(effective_timeout_secs);
-                            #[cfg(feature = "gp")]
-                            if let (Some(gp_router), Some(plan)) =
-                                (policy.gp_router.as_ref(), gp_plan.as_ref())
-                            {
-                                gp_router.record_attempt(plan, tier, attempt, None, config);
-                            }
-                            if !sweeps.enabled {
-                                let total_duration = start.elapsed().as_secs_f64();
-                                sync_ewma_gauge(&state.ewma_tracker);
-                                info!(
-                                    "Rate-limit passthrough on {} after {:.2}s",
-                                    tier_name, total_duration
-                                );
-                                let mut response = response;
-                                if strict_model {
-                                    strict_model::mark_response(&mut response);
-                                }
-                                return response;
-                            }
-                            // retrySweeps: returning this 429 hands the harness a
-                            // terminal failure. Track it like any other rate
-                            // limit and keep cascading instead.
-                            let retry_after = response
-                                .headers()
-                                .get("retry-after")
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|s| s.parse::<u64>().ok())
-                                .map(std::time::Duration::from_secs);
-                            state.ratelimit_tracker.record_429(tier, retry_after);
-                            state.admission_tracker.record_rejection(tier);
-                            // Metric parity with dispatch's classified-429 path:
-                            // record the hit and the backoff, keyed by the same
-                            // full route string dispatch uses.
-                            crate::metrics::record_rate_limit_hit(tier);
-                            crate::metrics::record_rate_limit_backoff(tier);
-                            saw_rate_limit = true;
-                            note_rate_limited_tier(
-                                &mut rate_limited_tiers,
-                                tier,
-                                tier_name,
-                                retry_after,
-                            );
-                            retry_after_hint = match (retry_after_hint, retry_after) {
-                                (Some(current), Some(candidate)) => Some(current.max(candidate)),
-                                (None, some) => some,
-                                (some, None) => some,
-                            };
-                            sync_ewma_gauge(&state.ewma_tracker);
-                            record_failure(tier_name, "rate_limited");
-                            warn!(
-                                tier = tier_name,
-                                "Rate-limit passthrough converted to cascade (retrySweeps enabled)"
-                            );
-                            break;
-                        }
-
                         if stream_deferred {
                             let (attempt_start, _) = timer.disarm();
                             #[cfg(feature = "gp")]
