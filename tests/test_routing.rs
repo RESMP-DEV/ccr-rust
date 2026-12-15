@@ -12,18 +12,8 @@ use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use ccr_rust::config::TierRetryConfig;
-use support::skip_if_localhost_bind_unavailable;
+use support::{messages_request, skip_if_localhost_bind_unavailable};
 mod support;
-
-/// Build the `POST /v1/messages` request used by the tests below.
-fn messages_request(body: &serde_json::Value) -> Request<Body> {
-    Request::builder()
-        .method("POST")
-        .uri("/v1/messages")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(body).unwrap()))
-        .unwrap()
-}
 
 // ---------------------------------------------------------------------------
 // Unit-level tests for TierRetryConfig::backoff_duration

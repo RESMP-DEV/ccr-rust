@@ -303,6 +303,16 @@ pub(crate) async fn start_chunked_sse_server(
     format!("http://{}", addr)
 }
 
+/// Build the `POST /v1/messages` request used by the tests below.
+pub(crate) fn messages_request(body: &Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap()
+}
+
 /// Post `body` to `uri` on the app in one shot and return the status with the
 /// JSON body, or the raw text when the body is not JSON.
 pub(crate) async fn send_json(app: &Router, uri: &'static str, body: Value) -> (StatusCode, Value) {

@@ -6,12 +6,12 @@
 //! CCR-Rust must detect these and cascade to the next tier.
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use axum::routing::post;
 use axum::Router;
 use serde_json::json;
 use std::time::{Duration, Instant};
-use support::{skip_if_localhost_bind_unavailable, spawn_upstream};
+use support::{messages_request, skip_if_localhost_bind_unavailable, spawn_upstream};
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -24,16 +24,6 @@ fn build_app(config: ccr_rust::config::Config) -> Router {
     Router::new()
         .route("/v1/messages", post(ccr_rust::router::handle_messages))
         .with_state(state)
-}
-
-/// Build the `POST /v1/messages` request used by the tests below.
-fn messages_request(body: &serde_json::Value) -> Request<Body> {
-    Request::builder()
-        .method("POST")
-        .uri("/v1/messages")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(body).unwrap()))
-        .unwrap()
 }
 
 async fn slow_first_event_response() -> axum::response::Response {
