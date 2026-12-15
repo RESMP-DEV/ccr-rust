@@ -23,6 +23,8 @@ pub use streaming::{
 };
 
 mod strict_model;
+mod web_search;
+use web_search::apply_web_search_route;
 
 mod cache_economics;
 mod compaction;
@@ -268,32 +270,6 @@ async fn execute_attempt<'a>(
 // Request Handler
 // ============================================================================
 
-/// Check if request contains [search] or [web] tags.
-fn needs_web_search(request: &AnthropicRequest) -> bool {
-    for msg in &request.messages {
-        if let Some(text) = msg.content.as_str() {
-            if text.contains("[search]") || text.contains("[web]") {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Remove [search] and [web] tags from message content.
-fn strip_search_tags(request: &mut AnthropicRequest) {
-    for msg in &mut request.messages {
-        if let Some(text) = msg.content.as_str() {
-            let cleaned = text
-                .replace("[search]", "")
-                .replace("[web]", "")
-                .trim()
-                .to_string();
-            msg.content = serde_json::Value::String(cleaned);
-        }
-    }
-}
-
 /// One route observed rate-limited by this request, with the configured
 /// display name used by `x-ccr-tier` and the route's own retry hint.
 type RateLimitedRoute = (String, String, Option<std::time::Duration>);
@@ -506,22 +482,14 @@ async fn handle_messages_scoped(
     );
 
     // Check for web search
-    if config.router().web_search.enabled && needs_web_search(&request) {
-        strip_search_tags(&mut request);
-        if strict_model {
-            info!(
-                "Web search provider suppressed for strict model request; \
-                 the search tier would be a different model"
-            );
-        } else if let Some(ref search_provider) = config.router().web_search.search_provider {
-            // Prepend search provider as first tier
-            ordered.insert(0, (search_provider.clone(), "search".to_string()));
-            #[allow(unused_assignments)]
-            {
-                pinned_prefix_len = pinned_prefix_len.saturating_add(1);
-            }
-            tracing::info!("Web search enabled, prepending {}", search_provider);
-        }
+    if apply_web_search_route(
+        &config.router().web_search,
+        strict_model,
+        &mut request,
+        &mut ordered,
+        &mut pinned_prefix_len,
+    ) {
+        tracing::info!("Web search enabled, prepending {}", ordered[0].0);
     }
 
     #[cfg(feature = "gp")]

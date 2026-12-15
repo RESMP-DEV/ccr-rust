@@ -129,8 +129,8 @@
             "enabled": false,
             "ttftThresholdMs": 10000
         },
+        "_comment_quotaSources": "External quota polls used by tierGates. kind=minimax_remains_percent reads the MiniMax token-plan remaining percentages; apiKey may reference an environment variable.",
         "quotaSources": {
-            "_comment": "External quota polls used by tierGates. kind=minimax_remains_percent reads the MiniMax token-plan remaining percentages; apiKey may reference an environment variable.",
             "minimax_plan": {
                 "kind": "minimax_remains_percent",
                 "url": "https://platform.minimax.io/backend/account/token_plan/remains_percent",
@@ -140,9 +140,9 @@
                 "requestTimeoutMs": 5000
             }
         },
+        "_comment_tierGates": "Gate a tier on prompt size and quota headroom. promoteToFront moves a surviving gated tier ahead of the configured order for friendly-alias requests; explicit provider,model pins and strict: requests stay pinned. bypassOnDirect and bypassOnStrict skip the gate for those requests.",
         "tierGates": {
-            "_comment": "Gate a tier on prompt size and quota headroom. promoteToFront moves a surviving gated tier ahead of the configured order for friendly-alias requests; explicit provider,model pins and strict: requests stay pinned. bypassOnDirect and bypassOnStrict skip the gate for those requests.",
-            "minimax,MiniMax-M4": {
+            "minimax,MiniMax-M2.7": {
                 "maxPromptTokens": 100000,
                 "quotaSource": "minimax_plan",
                 "minIntervalRemainingPct": 50.0,

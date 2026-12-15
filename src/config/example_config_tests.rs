@@ -16,7 +16,14 @@ use super::*;
 /// configs, matching the precedent modules above.
 #[test]
 fn examples_configs_load_with_placeholder_env() {
+    // The example configs expand `${CCR_CLIENT_API_KEY}` and other
+    // placeholders into the process environment, so this test must not run
+    // concurrently with tests that assert an unexpanded placeholder is
+    // rejected (`unexpanded_client_api_key_is_rejected`).
+    let _env_guard = super::env_test_lock();
+    let root_config = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.json");
     let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut paths = vec![root_config];
     let entries =
         std::fs::read_dir(&examples_dir).expect("examples/ directory must exist in the repo");
     let mut checked = 0usize;
@@ -25,6 +32,9 @@ fn examples_configs_load_with_placeholder_env() {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
+        paths.push(path);
+    }
+    for path in paths {
         let raw = std::fs::read_to_string(&path).unwrap();
         let mut vars: Vec<String> = Vec::new();
         let mut rest = raw.as_str();
@@ -52,7 +62,7 @@ fn examples_configs_load_with_placeholder_env() {
         checked += 1;
     }
     assert!(
-        checked >= 4,
+        checked >= 5,
         "expected the shipped example configs under examples/, found {checked}"
     );
 }

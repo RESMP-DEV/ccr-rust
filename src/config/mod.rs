@@ -6,6 +6,22 @@ mod types;
 pub use types::*;
 
 mod plugins;
+
+/// Serializes the config tests that mutate process environment variables.
+///
+/// Environment state is process-wide, so a test that expands `${VAR}`
+/// placeholders (for example the shipped example configs) can otherwise race
+/// a test that asserts an *unexpanded* placeholder is rejected. Both sides
+/// take this lock, so the expectation about `CCR_CLIENT_API_KEY` stays
+/// deterministic.
+#[cfg(test)]
+pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    ENV_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 pub use plugins::*;
 
 pub(crate) mod validate;
@@ -1182,6 +1198,7 @@ mod credential_guard_tests {
 
     #[test]
     fn unexpanded_client_api_key_is_rejected() {
+        let _env_guard = super::env_test_lock();
         let raw = r#"{"CLIENT_API_KEY": "${CCR_CLIENT_API_KEY}", "Providers": [{"name": "p1", "api_base_url": "http://x", "api_key": "real", "models": ["m"]}], "Router": {"default": "p1,m"}}"#;
         let error = expand_and_validate(serde_json::from_str(raw).unwrap(), false).unwrap_err();
         let message = error.to_string();

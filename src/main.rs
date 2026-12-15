@@ -25,9 +25,6 @@ mod config {
 mod dashboard {
     pub use ccr_rust::dashboard::*;
 }
-mod frontend {
-    // frontend module re-exports are used by downstream consumers
-}
 mod metrics {
     pub use ccr_rust::metrics::*;
 }
@@ -65,6 +62,7 @@ Config is read from ~/.claude-code-router/config.json by default
 #[command(
     about = "Multi-provider LLM router with automatic failover, streaming, and observability"
 )]
+#[command(version)]
 #[command(after_help = CLI_EXAMPLES)]
 struct Cli {
     #[command(subcommand)]
@@ -82,7 +80,7 @@ enum Commands {
 Examples:
   ccr-rust start                          Start on 127.0.0.1:3456
   ccr-rust start --host 0.0.0.0 -p 8080   Listen on all interfaces, port 8080
-  ccr-rust start --max-streams 0          Allow unlimited concurrent streams")]
+  ccr-rust start --max-streams 0          GP capacity scale (0 = active streams + 1)")]
     Start {
         /// Server host
         #[arg(long, default_value = "127.0.0.1")]
@@ -92,7 +90,10 @@ Examples:
         #[arg(short, long, default_value = "3456")]
         port: u16,
 
-        /// Maximum concurrent streams (0 = unlimited)
+        /// GP feature normalizer scale for stream capacity; NOT an enforced
+        /// concurrent stream cap (0 sets the normalization capacity to the
+        /// active stream count plus one, so 9 active streams give an idle
+        /// ratio of 0.1)
         #[arg(long, env = "CCR_MAX_STREAMS", default_value = "512")]
         max_streams: usize,
 
@@ -256,13 +257,36 @@ Examples:
     },
 }
 
+/// Enabled Cargo features, matching the `[features]` table in Cargo.toml.
+fn enabled_feature_summary() -> String {
+    let features = [
+        ("dashboard", cfg!(feature = "dashboard")),
+        ("gp", cfg!(feature = "gp")),
+        ("memory-graph", cfg!(feature = "memory-graph")),
+        ("sindexer", cfg!(feature = "sindexer")),
+        ("telemetry", cfg!(feature = "telemetry")),
+    ];
+    let enabled = features
+        .into_iter()
+        .filter(|(_, enabled)| *enabled)
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if enabled.is_empty() {
+        // No Cargo features enabled: keep the `Features:` line non-empty.
+        "(none)".to_string()
+    } else {
+        enabled
+    }
+}
+
 fn show_version() {
     println!("ccr-rust {}", env!("CARGO_PKG_VERSION"));
     #[cfg(debug_assertions)]
     println!("Build: debug");
     #[cfg(not(debug_assertions))]
     println!("Build: release");
-    println!("Features: streaming, ewma-routing, transformers, rate-limiting");
+    println!("Features: {}", enabled_feature_summary());
 }
 
 fn resolve_redis_target(
@@ -440,7 +464,10 @@ async fn run_server(
     config.validate_build_support()?;
     tracing::info!("Loaded config from {}", config_path);
     tracing::info!("Tier order: {:?}", config.backend_tiers());
-    tracing::info!("Max concurrent streams: {}", max_streams);
+    tracing::info!(
+        "GP stream-capacity scale: {} (max_streams; not an enforced concurrent stream cap; 0 = active stream count + 1)",
+        max_streams
+    );
     tracing::info!("Shutdown timeout: {}s", shutdown_timeout);
 
     let ewma_tracker = std::sync::Arc::new(EwmaTracker::new());
@@ -1055,127 +1082,5 @@ async fn latencies_handler(State(state): State<AppState>) -> impl axum::response
 }
 
 #[cfg(test)]
-mod client_listener_tests {
-    use super::*;
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use tower::ServiceExt;
-
-    fn app(authenticated: bool) -> (Router, tempfile::TempDir) {
-        let config_json = serde_json::json!({
-            "CLIENT_API_KEY": "test-client-key",
-            "AUTH_HOST": "127.0.0.1",
-            "AUTH_PORT": 3459,
-            "Providers": [{
-                "name": "mock",
-                "api_base_url": "http://127.0.0.1:9",
-                "api_key": "upstream-key",
-                "models": ["test-model"]
-            }],
-            "Router": {"default": "mock,test-model"}
-        });
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.json");
-        std::fs::write(&path, serde_json::to_vec(&config_json).unwrap()).unwrap();
-        let config = Config::from_file(path.to_str().unwrap()).unwrap();
-        let state = AppState::from_config(config).unwrap();
-        let coordinator = if authenticated {
-            None
-        } else {
-            Some(Arc::new(ccr_rust::reload::ReloadCoordinator::new(
-                path,
-                state.clone(),
-            )))
-        };
-        (
-            build_router(state, authenticated, 1024 * 1024, false, coordinator),
-            directory,
-        )
-    }
-
-    #[tokio::test]
-    async fn local_listener_remains_unauthenticated_and_auth_listener_gates_api() {
-        let (local_router, _local_dir) = app(false);
-        let local = local_router
-            .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(local.status(), StatusCode::OK);
-
-        let (auth_router, _auth_dir) = app(true);
-        let authenticated = auth_router
-            .clone()
-            .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(authenticated.status(), StatusCode::UNAUTHORIZED);
-
-        let admin_reload = auth_router
-            .oneshot(
-                Request::post("/admin/reload")
-                    .header("authorization", "Bearer test-client-key")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(admin_reload.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn local_listener_mounts_admin_reload_only_on_loopback_bind() {
-        let config_json = serde_json::json!({
-            "Providers": [{
-                "name": "mock",
-                "api_base_url": "http://127.0.0.1:9",
-                "api_key": "upstream-key",
-                "models": ["test-model"]
-            }],
-            "Router": {"default": "mock,test-model"}
-        });
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.json");
-        std::fs::write(&path, serde_json::to_vec(&config_json).unwrap()).unwrap();
-        let config = Config::from_file(path.to_str().unwrap()).unwrap();
-        let state = AppState::from_config(config).unwrap();
-        let coordinator = Arc::new(ccr_rust::reload::ReloadCoordinator::new(
-            path,
-            state.clone(),
-        ));
-
-        let non_loopback_addr: SocketAddr = "0.0.0.0:3456".parse().unwrap();
-        let non_loopback_coord = local_reload_coordinator(non_loopback_addr, &coordinator);
-        assert!(non_loopback_coord.is_none());
-        let non_loopback_router =
-            build_router(state.clone(), false, 1024 * 1024, false, non_loopback_coord);
-        let non_loopback_resp = non_loopback_router
-            .oneshot(Request::post("/admin/reload").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(non_loopback_resp.status(), StatusCode::NOT_FOUND);
-
-        let loopback_addr: SocketAddr = "127.0.0.1:3456".parse().unwrap();
-        let loopback_coord = local_reload_coordinator(loopback_addr, &coordinator);
-        assert!(loopback_coord.is_some());
-        let loopback_router = build_router(state, false, 1024 * 1024, false, loopback_coord);
-        let loopback_resp = loopback_router
-            .oneshot(Request::post("/admin/reload").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(loopback_resp.status(), StatusCode::OK);
-
-        coordinator.shutdown().await;
-    }
-
-    #[test]
-    fn boot_auth_listener_rejects_auth_port_without_client_api_key() {
-        let err = validate_boot_auth_listener(Some(3459), false, 3456).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("AUTH_PORT is configured without CLIENT_API_KEY"),
-            "{err}"
-        );
-        validate_boot_auth_listener(Some(3459), true, 3456).unwrap();
-        validate_boot_auth_listener(None, false, 3456).unwrap();
-    }
-}
+#[path = "main_tests.rs"]
+mod client_listener_tests;

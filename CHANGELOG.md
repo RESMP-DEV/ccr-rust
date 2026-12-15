@@ -88,6 +88,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `apply_frame_str_tracked` returns the original frame for an empty chain,
     matching `apply_frame_str`.
 
+- Resolved the remaining review findings on the config/CLI work:
+  - `config.example.json` now gates the tier that the example actually
+    configures: the `tierGates` key is `minimax,MiniMax-M2.7`, matching the
+    `minimax,MiniMax-M2.7` entry in `Router.tiers`.
+  - `--max-streams` help text and `docs/cli.md` now state that `0` sets the
+    GP normalization capacity to the active stream count plus one (9 active
+    streams give an idle ratio of 0.1) instead of calling it unlimited
+    capacity.
+  - The shipped-example config test and the unexpanded-client-key test now
+    share one environment lock, so the `${CCR_CLIENT_API_KEY}` placeholder
+    expansion in the example configs can no longer race the rejection
+    assertion.
+  - `Router.webSearch` tag stripping now scans the text once instead of
+    rescanning the remaining suffix per tag, and it only removes whitespace
+    after a leading routing marker, so inline or trailing tags keep their
+    separator (`latest[search] ` + `news` stays `latest news`).
+
 - Added OpenRabbit to the local anomaly scan. The scanner now probes the
   OpenRabbit listener on `127.0.0.1:8791` at `/healthz`, reads the OpenRabbit
   job queue from `~/.local/state/openrabbit/openrabbit.sqlite3` in
@@ -95,6 +112,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retired queue as absent rather than as a scan failure. The ocr listener on
   `:3458` and the ocr-webhook listener on `:8787` are unchanged, and
   `openrabbit` is allowlisted for `restart-wedged-listener`.
+- Addressed two review findings from the 2026-12-15 audit:
+  - The `ccr_rejected_streams_total` metric help text now reads
+    "Reserved: no concurrent stream cap is enforced; 0 unless restored from a
+    legacy snapshot", because metric persistence restores the counter from
+    stored snapshots.
+  - `Router.webSearch` tag stripping no longer trims the whitespace that
+    separates adjacent Anthropic text content blocks, so `[search] latest `
+    followed by `news` stays `latest news` instead of `latestnews`. String
+    content is still trimmed as before.
+
 
 - Fixed three Kilo review findings on the local delegation docs:
   `docs/worker-inspection.md` now requires a non-zero `--print-timeout` for
@@ -272,6 +299,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   evicted least-recently-used instead of first-in-first-out, the choice index
   is part of the stream key, and a response without a usable `id` uses an
   explicit unkeyed slot instead of colliding with a keyed stream.
+
+- Fixed configuration loading, CLI reporting, and `Router.webSearch` routing
+  found during the 2026-12-15 code audit:
+  - Fixed `config.example.json` by moving `_comment` annotations out of the
+    `Router.quotaSources` and `Router.tierGates` maps onto `Router`-level keys,
+    and extended `example_config_tests` to validate the root
+    `config.example.json` alongside `examples/*.json`.
+  - Fixed `Router.webSearch`: `WebSearchConfig` now uses `camelCase`
+    deserialization (with a `search_provider` alias), `[search]`/`[web]` tag
+    detection and stripping support Anthropic text content-block arrays, and
+    tags are stripped only when an enabled search provider routes the request.
+  - Added Clap `#[command(version)]` so `ccr-rust --version` and `-V` succeed,
+    and updated `ccr-rust version` feature output to reflect the compiled
+    `Cargo.toml` feature flags (`dashboard`, `gp`, `memory-graph`, `sindexer`,
+    `telemetry`).
+  - Updated `--max-streams` / `CCR_MAX_STREAMS` CLI help, startup log,
+    `README.md`, and `docs/cli.md` to state accurately that `max_streams` is a
+    GP router feature normalization scale rather than an enforced concurrent
+    stream cap; documented `ccr_rejected_streams_total` as reserved/always-0
+    for persistence compatibility and removed dead `record_rejected`,
+    `record_request`, `record_request_duration`, and `mod frontend`.
 
 - Added observability and a compaction default to dynamic reasoning
   modulation. Every per-attempt policy evaluation now increments
