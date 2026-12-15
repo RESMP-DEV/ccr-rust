@@ -268,7 +268,7 @@ async fn anthropic_idle_timeout_records_terminal() {
 
 #[tokio::test]
 async fn openai_transport_error_and_clean_end_record_terminals() {
-    let transport_before = terminal_value(ANTHROPIC_TIER, "claude_code", "stream_transport_error");
+    let transport_before = terminal_value(OPENAI_TIER, "codex", "stream_transport_error");
     let clean_before = terminal_value(OPENAI_TIER, "codex", "clean_end");
     let connect_error = reqwest::get("http://127.0.0.1:1/").await.unwrap_err();
     let transport = Box::pin(futures::stream::iter([
@@ -280,7 +280,7 @@ async fn openai_transport_error_and_clean_end_record_terminals() {
     let response = openai_stream(transport, Duration::from_secs(1)).await;
     drain(response).await;
     assert_eq!(
-        terminal_value(ANTHROPIC_TIER, "claude_code", "stream_transport_error"),
+        terminal_value(OPENAI_TIER, "codex", "stream_transport_error"),
         transport_before + 1.0
     );
 

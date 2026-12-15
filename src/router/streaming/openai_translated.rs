@@ -423,7 +423,20 @@ pub async fn stream_response_translated(
         }
 
         if pump.ended_with_timeout {
+            if let Some(c) = pump.completion.take() {
+                c.finish_timeout();
+            }
+            // Record the timeout before sending on `tx`, which can block if
+            // the client stopped reading with a full buffer.
+            record_stream_terminal(&tier_name, frontend, pump.terminal_outcome);
             send_stream_timeout_error(&tx, &tier_name, idle_timeout).await;
+            // An idle timeout is not a clean completion: close the open
+            // content blocks and report truncated tool arguments, but do not
+            // emit a success-shaped `message_delta`/`message_stop` terminal,
+            // and do not record usage or route success for a stream that
+            // never finished.
+            close_translated_blocks(&tx, &mut translation_state).await;
+            return;
         }
 
         pump.upstream_completed_cleanly &= saw_openai_terminal;
@@ -456,20 +469,6 @@ pub async fn stream_response_translated(
             if usage.input_tokens == 0 && ctx.local_estimate > 0 {
                 usage.input_tokens = ctx.local_estimate;
             }
-        }
-
-        if pump.ended_with_timeout {
-            if let Some(c) = pump.completion.take() {
-                c.finish_timeout();
-            }
-            // An idle timeout is not a clean completion: close the open
-            // content blocks and report truncated tool arguments, but do not
-            // emit a success-shaped `message_delta`/`message_stop` terminal,
-            // and do not record usage or route success for a stream that
-            // never finished.
-            close_translated_blocks(&tx, &mut translation_state).await;
-            record_stream_terminal(&tier_name, frontend, pump.terminal_outcome);
-            return;
         }
 
         let mut has_invalid_arguments = false;

@@ -197,8 +197,8 @@ pub async fn stream_anthropic_response_with_tracking(
             if let Some(c) = pump.completion.take() {
                 c.finish_timeout();
             }
-            send_stream_timeout_error(&tx, &tier_name, idle_timeout).await;
             record_stream_terminal(&tier_name, frontend, pump.terminal_outcome);
+            send_stream_timeout_error(&tx, &tier_name, idle_timeout).await;
             return;
         }
 

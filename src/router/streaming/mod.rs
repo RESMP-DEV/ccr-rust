@@ -169,6 +169,7 @@ macro_rules! pump_sse_stream {
                         "CCR stream idle timeout"
                     );
                     crate::metrics::record_failure(&$tier_name, "stream_idle_timeout");
+                    $pump.upstream_completed_cleanly = false;
                     $pump.ended_with_timeout = true;
                     $pump.terminal_outcome = "stream_idle_timeout";
                     break;

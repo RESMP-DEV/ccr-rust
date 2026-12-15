@@ -826,7 +826,9 @@ async fn handle_messages_scoped(
                     // deterministic non-rate-limit failure.
                     saw_admission_deferral = true;
                     saw_retryable_failure = true;
-                    deferred_tiers.push((tier.to_string(), tier_name.to_string()));
+                    if !deferred_tiers.iter().any(|(existing, _)| existing == tier) {
+                        deferred_tiers.push((tier.to_string(), tier_name.to_string()));
+                    }
                     if is_fail_open {
                         break;
                     }
