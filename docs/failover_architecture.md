@@ -93,11 +93,17 @@ Verified against the tree at the revision above.
   Cooldown floor `sweepCooldownMs` (default 2000), stretched to the largest
   rate-limit backoff hint capped at 60s, clamped to remaining hold budget
   (mod.rs:592-605).
-- Terminal response: synthesized 429 (with `retry-after`, `x-ccr-tier`, and
-  `x-ccr-rate-limited-tiers`) only when the final sweep saw exclusively rate
-  limiting; its error body carries a `details` array with each rate-limited
-  route and retry hint. Other exhausted cascades return 503 with an
-  aggregate message carrying tier, attempt, and sweep counts.
+- Terminal response: synthesized 429 (with `retry-after`, `x-ccr-tier`,
+  `x-ccr-rate-limited-tiers`, `x-ccr-deferred-tiers`, `x-ccr-exhausted-tiers`,
+  and `x-ccr-served-route`) only when the final sweep saw exclusively rate
+  limiting or admission deferral; its error body carries a `details` array
+  where every entry uses `route` (the full `provider,model` route),
+  `tier_name` (the configured display name), `reason`
+  (`rate_limited` or `admission_deferred`), and, for rate-limited routes, the
+  retry hint in `retry_after_ms`. Other exhausted cascades return 503 with an
+  aggregate message carrying tier, attempt, and sweep counts; a mixed failure
+  keeps the same `details` array in the 503 body, so a rate-limited tier is
+  still visible next to the server error that ended the cascade.
 
 ### Failure classification (`src/router/dispatch.rs`)
 

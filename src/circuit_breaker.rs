@@ -97,6 +97,9 @@ struct RouteEntry {
     kind: RouteKind,
     gen: u64,
     last_updated: Instant,
+    /// The failure kind that most recently opened this route's circuit, used
+    /// to keep 401/402/404 circuits out of fail-open selection/acquisition.
+    open_kind: Option<CircuitFailureKind>,
 }
 
 impl RouteEntry {
@@ -106,6 +109,10 @@ impl RouteEntry {
 
     fn is_cooling(&self, now: Instant) -> bool {
         matches!(self.kind, RouteKind::Open(until, _) if now < until)
+    }
+
+    fn is_fail_open_blocked(&self, now: Instant) -> bool {
+        self.is_cooling(now) && self.open_kind == Some(CircuitFailureKind::EndpointAuthOrMissing)
     }
 }
 
@@ -447,7 +454,8 @@ impl CircuitBreaker {
                     }
                     Err(_)
                         if allow_cooling_fail_open
-                            && matches!(entry.kind, RouteKind::Open(_, _)) =>
+                            && matches!(entry.kind, RouteKind::Open(_, _))
+                            && !entry.is_fail_open_blocked(now) =>
                     {
                         return Ok(CircuitAttempt {
                             breaker: self.clone(),
@@ -488,7 +496,9 @@ impl CircuitBreaker {
                     });
                 }
                 Err(_)
-                    if allow_cooling_fail_open && matches!(entry.kind, RouteKind::Open(_, _)) =>
+                    if allow_cooling_fail_open
+                        && matches!(entry.kind, RouteKind::Open(_, _))
+                        && !entry.is_fail_open_blocked(now) =>
                 {
                     return Ok(CircuitAttempt {
                         breaker: self.clone(),
@@ -506,12 +516,17 @@ impl CircuitBreaker {
 
         let probe_id = self.inner.next_probe_id.fetch_add(1, Ordering::Relaxed);
         let probe_gen = self.next_gen();
+        let prior_open_kind = match routes.get(route) {
+            Some(entry) => entry.open_kind,
+            None => None,
+        };
         routes.insert(
             route.to_string(),
             RouteEntry {
                 kind: RouteKind::HalfOpen(Some(probe_id), trip_count),
                 gen: probe_gen,
                 last_updated: now,
+                open_kind: prior_open_kind,
             },
         );
         debug!(route = %route, trip_count, "Circuit breaker entering half-open probe");
@@ -547,6 +562,17 @@ impl CircuitBreaker {
         )
     }
 
+    /// Whether the route is currently cooling open because of a deterministic
+    /// 401/402/404 endpoint-auth-or-missing failure. These circuits must not
+    /// be treated as transient fail-open fallback candidates.
+    pub fn is_endpoint_auth_or_missing_open(&self, route: &str) -> bool {
+        self.inner
+            .routes
+            .read()
+            .get(route)
+            .is_some_and(|entry| entry.is_fail_open_blocked(Instant::now()))
+    }
+
     pub fn record_success(&self, route: &str) {
         if matches!(
             self.inner.routes.read().get(route).map(|e| &e.kind),
@@ -561,6 +587,7 @@ impl CircuitBreaker {
                 entry.gen = self.next_gen();
             }
             entry.kind = RouteKind::Closed(0);
+            entry.open_kind = None;
             entry.last_updated = Instant::now();
         }
     }
@@ -573,6 +600,7 @@ impl CircuitBreaker {
             {
                 info!(route = %route, "Circuit breaker closed after successful request");
                 entry.kind = RouteKind::Closed(0);
+                entry.open_kind = None;
                 entry.gen = self.next_gen();
                 entry.last_updated = Instant::now();
             }
@@ -588,11 +616,13 @@ impl CircuitBreaker {
             match entry.kind {
                 RouteKind::Closed(n) if n > 0 => {
                     entry.kind = RouteKind::Closed(0);
+                    entry.open_kind = None;
                     entry.last_updated = Instant::now();
                 }
                 RouteKind::Open(_, _) if fail_open => {
                     info!(route = %route, "Circuit breaker closed after successful request");
                     entry.kind = RouteKind::Closed(0);
+                    entry.open_kind = None;
                     entry.gen = self.next_gen();
                     entry.last_updated = Instant::now();
                 }
@@ -667,6 +697,7 @@ impl CircuitBreaker {
             kind: RouteKind::Closed(0),
             gen: 0,
             last_updated: now,
+            open_kind: None,
         });
         entry.last_updated = now;
         match entry.kind {
@@ -676,6 +707,7 @@ impl CircuitBreaker {
                 let failures = prev.saturating_add(1);
                 if immediate || failures >= cfg.failure_threshold {
                     entry.kind = self.open_route(route, 1, now, kind);
+                    entry.open_kind = Some(kind);
                     entry.gen = self.next_gen();
                 } else {
                     entry.kind = RouteKind::Closed(failures);
@@ -684,6 +716,7 @@ impl CircuitBreaker {
             RouteKind::Open(until, _) if now < until => {}
             RouteKind::Open(_, trips) | RouteKind::HalfOpen(_, trips) => {
                 entry.kind = self.open_route(route, trips.saturating_add(1), now, kind);
+                entry.open_kind = Some(kind);
                 entry.gen = self.next_gen();
             }
         }
@@ -803,14 +836,20 @@ impl CircuitBreaker {
             {
                 continue;
             }
-            match guard.get(tier.as_str()).map(|e| &e.kind) {
-                Some(RouteKind::Open(until, _)) if now < *until => {
-                    let remaining = until.saturating_duration_since(now);
+            match guard.get(tier.as_str()) {
+                Some(entry) if matches!(entry.kind, RouteKind::Open(until, _) if now < until) => {
+                    if entry.is_fail_open_blocked(now) {
+                        continue;
+                    }
+                    let remaining = match entry.kind {
+                        RouteKind::Open(until, _) => until.saturating_duration_since(now),
+                        _ => unreachable!("arm guarantees a cooling Open route"),
+                    };
                     if best.is_none_or(|(_, cur)| remaining < cur) {
                         best = Some((tier.as_str(), remaining));
                     }
                 }
-                Some(RouteKind::HalfOpen(Some(_), _)) => continue,
+                Some(entry) if matches!(entry.kind, RouteKind::HalfOpen(Some(_), _)) => continue,
                 _ => return None,
             }
         }

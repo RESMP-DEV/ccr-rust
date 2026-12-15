@@ -23,6 +23,11 @@ pub use streaming::{
 };
 
 mod strict_model;
+mod terminal;
+use terminal::{
+    attach_ccr_request_id, attach_ccr_served_route, plugin_rejected_response,
+    rate_limit_exhausted_response, service_unavailable_response, DeferredRoute, RateLimitedRoute,
+};
 mod web_search;
 use web_search::apply_web_search_route;
 
@@ -76,9 +81,8 @@ use crate::config::{ModelAliasTarget, RuntimePolicy};
 use crate::frontend::{detect_frontend, FrontendType};
 use crate::metrics::record_deterministic_rejection;
 use crate::metrics::{
-    estimate_request_tokens, record_anthropic_request_tools,
-    record_anthropic_response_tools_from_response, record_failure, record_hedge_launched,
-    record_hedge_win, record_hold_wait, record_pre_request_tokens, record_primary_hedge_win,
+    record_anthropic_request_tools, record_anthropic_response_tools_from_response, record_failure,
+    record_hedge_launched, record_hedge_win, record_hold_wait, record_primary_hedge_win,
     record_request_duration_with_frontend, record_request_with_frontend, record_retry_sweep,
     sync_ewma_gauge,
 };
@@ -270,10 +274,6 @@ async fn execute_attempt<'a>(
 // Request Handler
 // ============================================================================
 
-/// One route observed rate-limited by this request, with the configured
-/// display name used by `x-ccr-tier` and the route's own retry hint.
-type RateLimitedRoute = (String, String, Option<std::time::Duration>);
-
 /// Record that one route was rate-limited, keeping the first observation of
 /// each full `provider,model` route. The terminal 429 reports this list, so a
 /// client-visible failure names every exhausted candidate without conflating
@@ -290,85 +290,6 @@ fn note_rate_limited_tier(
         return;
     }
     tiers.push((route.to_string(), tier_name.to_string(), retry_after));
-}
-
-/// Terminal response for a `on_error: "fail"` transformer rejection.
-///
-/// The payload is refused as a whole: no retry, no cascade to a tier whose
-/// chain may omit the plugin, and no untransformed passthrough.
-fn plugin_rejected_response(error: anyhow::Error) -> Response {
-    let plugin = error
-        .downcast_ref::<crate::transformer::PluginStageError>()
-        .map(|failure| failure.plugin.as_str());
-    // The client response names the plugin but never includes the plugin's
-    // stderr, which can carry the rejected payload or a secret from the
-    // plugin's environment. The server log keeps the full detail.
-    let message = match plugin {
-        Some(plugin) => format!("request rejected by fail-mode plugin '{plugin}'"),
-        None => "request rejected by a fail-mode transformer".to_string(),
-    };
-    let error_resp = serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "message": message,
-            "code": "transform_rejected"
-        }
-    });
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(error_resp)).into_response()
-}
-
-fn rate_limit_exhausted_response(
-    retry_after: Option<std::time::Duration>,
-    rate_limited_tiers: &[RateLimitedRoute],
-    strict_model: bool,
-) -> Response {
-    let details: Vec<_> = rate_limited_tiers
-        .iter()
-        .map(|(tier, _, tier_retry_after)| {
-            serde_json::json!({
-                "tier": tier,
-                "reason": "rate_limited",
-                "retry_after_ms": tier_retry_after.map(|duration| duration.as_millis() as u64),
-            })
-        })
-        .collect();
-    let error_resp = serde_json::json!({
-        "error": {
-            "type": "rate_limit_error",
-            "message": "All candidate backend tiers are currently rate limited",
-            "code": "rate_limited",
-            "details": details
-        }
-    });
-
-    let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(error_resp)).into_response();
-    if let Some(retry_after) = retry_after {
-        if let Ok(value) = retry_after.as_secs().to_string().parse() {
-            response.headers_mut().insert("retry-after", value);
-        }
-    }
-    // `x-ccr-tier` carries the same configured display name dispatch uses, so
-    // a provider with a custom `tier_name` keeps its established value. The
-    // dedicated provenance header below carries the unambiguous full route.
-    if let Some((_, tier_name, _)) = rate_limited_tiers.last() {
-        if let Ok(value) = tier_name.parse() {
-            response.headers_mut().insert("x-ccr-tier", value);
-        }
-    }
-    let provenance = rate_limited_tiers
-        .iter()
-        .map(|(route, _, _)| route.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    if let Ok(value) = provenance.parse::<axum::http::HeaderValue>() {
-        response
-            .headers_mut()
-            .insert("x-ccr-rate-limited-tiers", value);
-    }
-    if strict_model {
-        strict_model::mark_response(&mut response);
-    }
-    response
 }
 
 pub async fn handle_messages(
@@ -442,12 +363,21 @@ async fn handle_messages_scoped(
     let start = std::time::Instant::now();
     let config = &policy.config;
     let tiers = config.backend_tiers();
+    let ccr_request_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    let worker_run_id: Option<String> = headers
+        .get("x-ccr-worker-run-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty() && v.len() <= 128 && v.chars().all(|c| c.is_ascii_graphic()))
+        .map(|v| v.to_string());
 
     let mut request = request;
 
     let resolved_model = match strict_model::resolve(config, &headers, &request.model) {
         Ok(resolved) => resolved,
-        Err(error) => return error.into_response(),
+        Err(error) => {
+            return attach_ccr_request_id(&ccr_request_id, error.into_response());
+        }
     };
     if resolved_model.client_model != request.model {
         request.model = resolved_model.client_model.clone();
@@ -459,15 +389,41 @@ async fn handle_messages_scoped(
     let client_wants_stream = request.stream.unwrap_or(false);
 
     // Serialize messages to JSON values once for pre-request token audit and
-    // context-gated candidate selection.
-    let msg_values: Vec<serde_json::Value> = request
-        .messages
-        .iter()
-        .filter_map(|m| serde_json::to_value(m).ok())
-        .collect();
-    let tool_values: Option<Vec<serde_json::Value>> = request.tools.clone();
-    let admission_token_estimate =
-        estimate_request_tokens(&msg_values, request.system.as_ref(), tool_values.as_deref());
+    // context-gated candidate selection. The BPE estimation is CPU-bound, so
+    // it runs off the async runtime thread in a blocking task with owned
+    // copies of the request payload.
+    let blocking_messages = request.messages.clone();
+    let blocking_system = request.system.clone();
+    let blocking_tools = request.tools.clone();
+    let (_, _, token_components) = tokio::task::spawn_blocking(move || {
+        let msg_values: Vec<serde_json::Value> = blocking_messages
+            .iter()
+            .filter_map(|m| serde_json::to_value(m).ok())
+            .collect();
+        let tool_values: Option<Vec<serde_json::Value>> = blocking_tools;
+        let components = crate::metrics::estimate_request_token_components(
+            &msg_values,
+            blocking_system.as_ref(),
+            tool_values.as_deref(),
+        );
+        (msg_values, tool_values, components)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let msg_values: Vec<serde_json::Value> = request
+            .messages
+            .iter()
+            .filter_map(|m| serde_json::to_value(m).ok())
+            .collect();
+        let tool_values: Option<Vec<serde_json::Value>> = request.tools.clone();
+        let components = crate::metrics::estimate_request_token_components(
+            &msg_values,
+            request.system.as_ref(),
+            tool_values.as_deref(),
+        );
+        (msg_values, tool_values, components)
+    });
+    let admission_token_estimate = token_components.0 + token_components.1 + token_components.2;
 
     let workload = selection::RequestWorkload::from_request(&request, admission_token_estimate);
     let compaction = compaction::detect_compaction(&headers, &request, &passthrough);
@@ -547,6 +503,8 @@ async fn handle_messages_scoped(
     let frontend = detect_frontend(&headers, &body_json);
     record_anthropic_request_tools(&body_json, telemetry_frontend);
     info!(
+        req_id = %ccr_request_id,
+        worker_run_id = worker_run_id.as_deref(),
         "Incoming request for model: {} (frontend: {:?})",
         request.model, frontend
     );
@@ -558,6 +516,8 @@ async fn handle_messages_scoped(
     // deferred-initialized.
     let mut saw_rate_limit = false;
     let mut saw_non_rate_limit_failure = false;
+    let mut saw_admission_deferral = false;
+    let mut deferred_tiers: Vec<DeferredRoute> = Vec::new();
     // Transient failures (5xx, timeouts, connection errors) as opposed to
     // deterministic rejections; only these justify another retry sweep.
     let mut saw_retryable_failure;
@@ -567,6 +527,12 @@ async fn handle_messages_scoped(
     // client-visible failure explains which candidates were exhausted and
     // why, instead of a bare "all candidates rate limited".
     let mut rate_limited_tiers: Vec<RateLimitedRoute> = Vec::new();
+    // The full route of the last tier this request actually reached. Error
+    // responses name it in `x-ccr-served-route` so a client can tell which
+    // backend was tried before the cascade failed. It is deliberately kept
+    // across sweeps: the last route reached by the whole request is what a
+    // client needs, not the last route of the final sweep.
+    let mut last_attempted_route: Option<String> = None;
 
     // One sweep = one full pass over the ordered tier list. With retrySweeps
     // enabled, a sweep that exhausts without success sleeps for a cooldown
@@ -613,9 +579,11 @@ async fn handle_messages_scoped(
         // the last sweep rather than a stale mix across sweeps.
         saw_rate_limit = false;
         saw_non_rate_limit_failure = false;
+        saw_admission_deferral = false;
         saw_retryable_failure = false;
         retry_after_hint = None;
         rate_limited_tiers.clear();
+        deferred_tiers.clear();
         let mut retry_budget_exhausted = false;
 
         // A tier at its AIMD limit is deferred to the end of this pass. This
@@ -736,6 +704,12 @@ async fn handle_messages_scoped(
                             retry_after_secs = retry_after.as_secs(),
                             "Skipping circuit-open tier"
                         );
+                        if state
+                            .circuit_breaker
+                            .is_endpoint_auth_or_missing_open(tier.as_str())
+                        {
+                            continue;
+                        }
                         saw_non_rate_limit_failure = true;
                         saw_retryable_failure = true;
                         circuit_skipped.push((pass_index < ready_len, entry));
@@ -743,13 +717,16 @@ async fn handle_messages_scoped(
                     }
                 }
             }
-            // Pre-request token audit: estimate input tokens before dispatching
-            let local_estimate = record_pre_request_tokens(
-                tier_name,
-                &msg_values,
-                request.system.as_ref(),
-                tool_values.as_deref(),
-            );
+            // Pre-request token audit: record the cached component estimate
+            // per tier rather than re-running the BPE pass on every tier.
+            let local_estimate = {
+                let (input, system, tools) = token_components;
+                crate::metrics::record_pre_request_tokens_from_components(
+                    tier_name,
+                    (input, system, tools),
+                );
+                token_components.0 + token_components.1 + token_components.2
+            };
 
             let retry_config = config.get_tier_retry(tier_name);
             let max_retries = retry_config.max_retries;
@@ -800,6 +777,8 @@ async fn handle_messages_scoped(
                 };
                 info!(
                     sweep,
+                    req_id = %ccr_request_id,
+                    worker_run_id = worker_run_id.as_deref(),
                     "Trying {} ({}), attempt {}/{}",
                     tier,
                     tier_name,
@@ -842,9 +821,12 @@ async fn handle_messages_scoped(
                 .await
                 else {
                     // Admission deferral launched no primary attempt, so it
-                    // must not be reported as an upstream attempt.
-                    saw_non_rate_limit_failure = true;
+                    // must not be reported as an upstream attempt. It is a
+                    // rate-limit-shaped signal for terminal synthesis, not a
+                    // deterministic non-rate-limit failure.
+                    saw_admission_deferral = true;
                     saw_retryable_failure = true;
+                    deferred_tiers.push((tier.to_string(), tier_name.to_string()));
                     if is_fail_open {
                         break;
                     }
@@ -854,6 +836,9 @@ async fn handle_messages_scoped(
                 total_attempts += usize::from(hedge_launched);
                 let tier = tier.as_str();
                 let tier_name = tier_name.as_str();
+                // The attempt reached the upstream transport, so this route is
+                // the one a terminal error response must name.
+                last_attempted_route = Some(tier.to_string());
 
                 match result {
                     Ok(response) => {
@@ -873,6 +858,8 @@ async fn handle_messages_scoped(
                             }
                             record_request_with_frontend(tier_name, telemetry_frontend);
                             info!(
+                                req_id = %ccr_request_id,
+                                worker_run_id = worker_run_id.as_deref(),
                                 "Streaming started on {} after {:.2}s (pre-commit {:.3}s)",
                                 tier_name,
                                 start.elapsed().as_secs_f64(),
@@ -910,6 +897,8 @@ async fn handle_messages_scoped(
                             );
                             sync_ewma_gauge(&state.ewma_tracker);
                             info!(
+                                req_id = %ccr_request_id,
+                                worker_run_id = worker_run_id.as_deref(),
                                 "Success on {} after {:.2}s (attempt {:.3}s)",
                                 tier_name, total_duration, attempt_duration
                             );
@@ -941,6 +930,10 @@ async fn handle_messages_scoped(
                                 );
                             }
                             let guard = guard.with_stream_guard_if_sse(&response);
+                            let response = attach_ccr_served_route(
+                                tier,
+                                attach_ccr_request_id(&ccr_request_id, response),
+                            );
                             return maybe_attach_request_guard(response, guard);
                         }
 
@@ -956,13 +949,19 @@ async fn handle_messages_scoped(
                                 tier,
                             );
                         }
+                        let response = attach_ccr_served_route(
+                            tier,
+                            attach_ccr_request_id(&ccr_request_id, response),
+                        );
                         return maybe_attach_request_guard(response, guard);
                     }
                     Err(TryRequestError::RateLimited(retry_after)) => {
                         // Dispatch records the 429 (tracker, hit and backoff
                         // metrics) before returning this error; only the EWMA
-                        // bookkeeping and tier transition happen here.
-                        timer.finish_failure_with_limit(effective_timeout_secs);
+                        // bookkeeping and tier transition happen here. The
+                        // rejection is sub-second, so a full-timeout failure
+                        // sample would poison the latency tracker.
+                        let _ = timer.disarm();
                         state.admission_tracker.record_rejection(tier);
                         #[cfg(feature = "gp")]
                         if let (Some(gp_router), Some(plan)) =
@@ -984,6 +983,8 @@ async fn handle_messages_scoped(
                         };
                         sync_ewma_gauge(&state.ewma_tracker);
                         warn!(
+                            req_id = %ccr_request_id,
+                            worker_run_id = worker_run_id.as_deref(),
                             "Rate limited on {} attempt {} (retry-after: {:?})",
                             tier_name,
                             attempt + 1,
@@ -994,19 +995,31 @@ async fn handle_messages_scoped(
                         break;
                     }
                     Err(TryRequestError::Rejected(code, e)) => {
-                        timer.finish_failure_with_limit(effective_timeout_secs);
+                        if matches!(code, 401..=404) {
+                            let _ = timer.disarm();
+                        } else {
+                            timer.finish_failure_with_limit(effective_timeout_secs);
+                        }
                         #[cfg(feature = "gp")]
                         if let (Some(gp_router), Some(plan)) =
                             (policy.gp_router.as_ref(), gp_plan.as_ref())
                         {
                             gp_router.record_attempt(plan, tier, attempt, None, config);
                         }
-                        saw_non_rate_limit_failure = true;
+                        if !matches!(code, 401..=404) {
+                            saw_non_rate_limit_failure = true;
+                        }
                         sync_ewma_gauge(&state.ewma_tracker);
-                        warn!("Failed {} attempt {}: {}", tier_name, attempt + 1, e);
+                        warn!(
+                            req_id = %ccr_request_id,
+                            worker_run_id = worker_run_id.as_deref(),
+                            "Failed {} attempt {}: {}", tier_name, attempt + 1, e
+                        );
                         record_failure(tier_name, "provider_rejected");
                         record_deterministic_rejection(tier_name);
                         info!(
+                            req_id = %ccr_request_id,
+                            worker_run_id = worker_run_id.as_deref(),
                             tier = tier_name,
                             code, "deterministic upstream rejection; not retrying this tier"
                         );
@@ -1038,7 +1051,10 @@ async fn handle_messages_scoped(
                         // cascading would reach a tier whose chain may not
                         // include the plugin at all, forwarding the untransformed
                         // payload. Reject the whole request here instead.
-                        return plugin_rejected_response(e);
+                        return attach_ccr_request_id(
+                            &ccr_request_id,
+                            plugin_rejected_response(e, Some(tier)),
+                        );
                     }
                     Err(TryRequestError::Other(e)) => {
                         timer.finish_failure_with_limit(effective_timeout_secs);
@@ -1051,7 +1067,11 @@ async fn handle_messages_scoped(
                         saw_non_rate_limit_failure = true;
                         saw_retryable_failure = true;
                         sync_ewma_gauge(&state.ewma_tracker);
-                        warn!("Failed {} attempt {}: {}", tier_name, attempt + 1, e);
+                        warn!(
+                            req_id = %ccr_request_id,
+                            worker_run_id = worker_run_id.as_deref(),
+                            "Failed {} attempt {}: {}", tier_name, attempt + 1, e
+                        );
                         record_failure(tier_name, "request_failed");
                         if is_probe || is_fail_open || state.circuit_breaker.is_open(tier) {
                             break;
@@ -1152,49 +1172,71 @@ async fn handle_messages_scoped(
     }
 
     record_hold_wait(start.elapsed().as_secs_f64());
-    if saw_rate_limit && !saw_non_rate_limit_failure {
+    if (saw_rate_limit || saw_admission_deferral) && !saw_non_rate_limit_failure {
+        // A terminal 429 must always carry a Retry-After: the upstream hint
+        // when one was seen, otherwise at least the sweep cooldown floor so
+        // clients do not hammer an exhausted router immediately.
+        let effective_retry_after = retry_after_hint
+            .map(|hint| hint.max(std::time::Duration::from_millis(1000)))
+            .unwrap_or_else(|| {
+                std::time::Duration::from_millis(sweeps.sweep_cooldown_ms.max(1000))
+            });
         info!(
-            retry_after = ?retry_after_hint,
+            req_id = %ccr_request_id,
+            worker_run_id = worker_run_id.as_deref(),
+            retry_after = ?effective_retry_after,
             "All candidate tiers exhausted due to rate limits"
         );
-        return rate_limit_exhausted_response(retry_after_hint, &rate_limited_tiers, strict_model);
+        return attach_ccr_request_id(
+            &ccr_request_id,
+            rate_limit_exhausted_response(
+                Some(effective_retry_after),
+                &rate_limited_tiers,
+                strict_model,
+                &deferred_tiers,
+                last_attempted_route.as_deref(),
+            ),
+        );
     }
 
     // All tiers exhausted due to non-rate-limit failures (5xx, timeouts, etc.).
     error!(
+        req_id = %ccr_request_id,
+        worker_run_id = worker_run_id.as_deref(),
         tiers = ordered.len(),
         sweeps = sweep + 1,
         "All tiers exhausted"
     );
 
     if strict_model {
-        let error_resp = serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "message": format!(
-                    "Strict model request for {requested_model} failed; fallback is disabled"
-                ),
-                "code": "strict_model_unavailable"
-            }
-        });
-        let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(error_resp)).into_response();
-        strict_model::mark_response(&mut response);
-        return response;
+        let response = service_unavailable_response(
+            format!("Strict model request for {requested_model} failed; fallback is disabled"),
+            "strict_model_unavailable",
+            &rate_limited_tiers,
+            &deferred_tiers,
+            last_attempted_route.as_deref(),
+            true,
+        );
+        return attach_ccr_request_id(&ccr_request_id, response);
     }
 
-    let error_resp = serde_json::json!({
-        "error": {
-            "type": "server_error",
-            "message": format!(
-                "All {} backend tier(s) failed after {} attempt(s) across {} sweep(s)",
-                ordered.len(),
-                total_attempts,
-                sweep + 1
-            ),
-            "code": "service_unavailable"
-        }
-    });
-    (StatusCode::SERVICE_UNAVAILABLE, Json(error_resp)).into_response()
+    // Server errors take precedence over rate limits for the status code, but
+    // the rate-limit breakdown survives in `details` so a mixed failure (one
+    // tier 429, another 500) still explains which candidates were exhausted.
+    let response = service_unavailable_response(
+        format!(
+            "All {} backend tier(s) failed after {} attempt(s) across {} sweep(s)",
+            ordered.len(),
+            total_attempts,
+            sweep + 1
+        ),
+        "service_unavailable",
+        &rate_limited_tiers,
+        &deferred_tiers,
+        last_attempted_route.as_deref(),
+        false,
+    );
+    attach_ccr_request_id(&ccr_request_id, response)
 }
 
 // ============================================================================

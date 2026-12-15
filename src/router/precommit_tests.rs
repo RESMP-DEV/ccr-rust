@@ -108,6 +108,7 @@ fn embedded_error_classification_covers_rate_limits_rejections_and_context_windo
         embedded_error_to_try_error(
             "authentication_error",
             "Invalid API key",
+            "test-tier",
             "200 body",
             None,
             None

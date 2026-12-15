@@ -23,12 +23,79 @@ use tokio::sync::Notify;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
 
+/// POST a JSON body and return status, response headers, and parsed JSON.
+pub(crate) async fn send_json_with_headers(
+    app: &Router,
+    uri: &'static str,
+    body: &Value,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let parsed = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, headers, parsed)
+}
+
 pub(crate) fn skip_if_localhost_bind_unavailable(test_name: &str) -> bool {
     if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
         return false;
     }
     eprintln!("Skipping {test_name}: cannot bind localhost sockets in this environment");
     true
+}
+
+/// Upstream that holds its first request open until released, then answers
+/// with a valid OpenAI chat completion. `started` fires when the request is
+/// genuinely in flight.
+pub(crate) async fn spawn_blocking_upstream() -> (String, Arc<Notify>, Arc<Notify>) {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let handler_started = started.clone();
+    let handler_release = release.clone();
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let started = handler_started.clone();
+            let release = handler_release.clone();
+            async move {
+                started.notify_one();
+                release.notified().await;
+                axum::Json(json!({
+                    "id": "resp_blocked",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "test-model",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+                }))
+                .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), started, release)
 }
 
 pub(crate) async fn spawn_fixed_upstream(status: u16, body: Value) -> (String, Arc<AtomicUsize>) {

@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 /// Context for token verification on streaming responses.
 pub struct StreamVerifyCtx {
     pub tier_name: String,
+    /// Client surface owning the request, for stream terminal telemetry.
+    pub frontend: crate::frontend::FrontendType,
     /// Model that answered on the wire; may differ from the requested route.
     pub served_model: String,
     /// Rate-limit state key (`provider,model` route). Successes must reset

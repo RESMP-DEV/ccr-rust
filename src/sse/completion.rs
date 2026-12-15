@@ -282,6 +282,7 @@ mod tests {
     fn test_verify_ctx() -> StreamVerifyCtx {
         StreamVerifyCtx {
             tier_name: "provider-a".to_string(),
+            frontend: FrontendType::ClaudeCode,
             served_model: "model-x".to_string(),
             ratelimit_key: "provider-a,model-x".to_string(),
             ratelimit_generation: 0,

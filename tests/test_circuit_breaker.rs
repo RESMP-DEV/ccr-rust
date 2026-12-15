@@ -140,12 +140,16 @@ async fn all_open_routes_fail_open_to_shortest_cooldown_route() {
     let cb = Arc::new(CircuitBreaker::new());
     let now = Instant::now();
     // Open tier1 earlier so its remaining cooldown is shorter than tier0's.
-    cb.record_failure_at("tier1,m", CircuitFailureKind::EndpointAuthOrMissing, now);
-    cb.record_failure_at(
-        "tier0,m",
-        CircuitFailureKind::EndpointAuthOrMissing,
-        now + Duration::from_secs(5),
-    );
+    // Transport-class openings are fail-open candidates; endpoint-auth
+    // openings are deliberately excluded from fail-open fallback.
+    for _ in 0..3 {
+        cb.record_failure_at("tier1,m", CircuitFailureKind::ConnectionOrTransport, now);
+        cb.record_failure_at(
+            "tier0,m",
+            CircuitFailureKind::ConnectionOrTransport,
+            now + Duration::from_secs(5),
+        );
+    }
     assert_eq!(cb.state_snapshot("tier0,m"), CircuitStateKind::Open);
     assert_eq!(cb.state_snapshot("tier1,m"), CircuitStateKind::Open);
 
@@ -434,11 +438,13 @@ async fn mid_cascade_trip_falls_back_to_remaining_open_route() {
         spawn_fixed_upstream(401, json!({"error": {"message": "bad key"}})).await;
     let (tier1_url, tier1_hits) = spawn_fixed_upstream(200, json!({})).await;
     let cb = Arc::new(CircuitBreaker::new());
-    cb.record_failure_at(
-        "tier1,m",
-        CircuitFailureKind::EndpointAuthOrMissing,
-        Instant::now(),
-    );
+    for _ in 0..3 {
+        cb.record_failure_at(
+            "tier1,m",
+            CircuitFailureKind::ConnectionOrTransport,
+            Instant::now(),
+        );
+    }
     let app = build_app_with_breaker(two_tier_config(&tier0_url, &tier1_url), cb.clone());
 
     let (status, body) = send_message(&app).await;

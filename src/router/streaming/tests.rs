@@ -71,6 +71,7 @@ pub(super) fn tracked_context(
     let admission = std::sync::Arc::new(crate::admission::AdmissionTracker::new());
     let context = StreamVerifyCtx {
         tier_name: "provider".to_string(),
+        frontend: crate::frontend::FrontendType::ClaudeCode,
         served_model: "model-v1".to_string(),
         ratelimit_key: "provider,model".to_string(),
         ratelimit_generation: tracker.generation("provider,model"),

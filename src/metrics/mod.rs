@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 mod handlers;
+mod tokens;
 pub use handlers::*;
+use tokens::request_token_components;
+pub use tokens::{estimate_request_token_components, estimate_request_tokens};
 mod tool_telemetry;
 pub use tool_telemetry::{
     record_anthropic_request_tools, record_anthropic_response_tools,
@@ -22,7 +25,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
-use tiktoken_rs::cl100k_base;
 use tracing::info;
 
 use crate::frontend::FrontendType;
@@ -281,6 +283,20 @@ lazy_static! {
     )
     .unwrap();
 
+    static ref RATE_LIMIT_BACKOFFS: CounterVec = register_counter_vec!(
+        "ccr_rate_limit_backoffs_total",
+        "Total number of rate limit backoffs per tier",
+        &["tier"]
+    )
+    .unwrap();
+
+    static ref STREAM_TERMINALS: CounterVec = register_counter_vec!(
+        "ccr_stream_terminals_total",
+        "Terminal outcomes for upstream SSE streams",
+        &["tier", "frontend", "outcome"]
+    )
+    .unwrap();
+
     // Token drift verification: absolute difference between local estimate and upstream reported
     static ref TOKEN_DRIFT_ABS: GaugeVec = register_gauge_vec!(
         "ccr_token_drift_absolute",
@@ -321,7 +337,6 @@ lazy_static! {
     )
     .unwrap();
 
-    static ref BPE: tiktoken_rs::CoreBPE = cl100k_base().expect("failed to load cl100k_base tokenizer");
 }
 
 const METRIC_REQUESTS_TOTAL: &str = "ccr_requests_total";
@@ -358,6 +373,7 @@ const METRIC_TOKEN_DRIFT_PCT: &str = "ccr_token_drift_pct";
 const METRIC_TOKEN_DRIFT_ALERTS_TOTAL: &str = "ccr_token_drift_alerts_total";
 const METRIC_TTFT_SECONDS: &str = "ccr_ttft_seconds";
 const METRIC_OUTPUT_TOKENS_PER_SECOND: &str = "ccr_output_tokens_per_second";
+const METRIC_STREAM_TERMINALS_TOTAL: &str = "ccr_stream_terminals_total";
 
 const REQUEST_DURATION_BUCKETS: &[f64] = &[0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0];
 const PRE_REQUEST_TOKENS_BUCKETS: &[f64] = &[
@@ -653,13 +669,47 @@ pub fn record_stream_backpressure() {
 
 /// Record a 429 rate limit response from a backend tier.
 pub fn record_rate_limit_hit(tier: &str) {
+    let tier = normalized_tier_label(tier);
     RATE_LIMIT_HITS.with_label_values(&[tier]).inc();
     persist_counter_inc(METRIC_RATE_LIMIT_HITS_TOTAL, &[("tier", tier)], 1.0);
 }
 
-/// Persist 429 backoff counter state managed by `ratelimit.rs`.
+/// Record and persist one 429 backoff for a tier. This is the single
+/// registration/increment path for `ccr_rate_limit_backoffs_total`.
 pub fn record_rate_limit_backoff(tier: &str) {
+    let tier = normalized_tier_label(tier);
+    RATE_LIMIT_BACKOFFS.with_label_values(&[tier]).inc();
     persist_counter_inc(METRIC_RATE_LIMIT_BACKOFFS_TOTAL, &[("tier", tier)], 1.0);
+}
+
+/// Restore persisted backoff counters into Prometheus at startup.
+pub fn restore_rate_limit_backoff_counter(tier: &str, value: f64) {
+    if value > 0.0 {
+        RATE_LIMIT_BACKOFFS
+            .with_label_values(&[normalized_tier_label(tier)])
+            .inc_by(value);
+    }
+}
+
+/// Keep rate-limit labels joinable with `ccr_failures_total` and
+/// `ccr_requests_total`: callers may only have the `provider,model`
+/// rate-limit key, while tier telemetry is keyed by provider tier.
+fn normalized_tier_label(tier: &str) -> &str {
+    tier.split(',').next().unwrap_or(tier)
+}
+
+/// Record the terminal outcome of an upstream SSE stream.
+pub fn record_stream_terminal(tier: &str, frontend: crate::frontend::FrontendType, outcome: &str) {
+    let tier = normalized_tier_label(tier);
+    let frontend = frontend_label(frontend);
+    STREAM_TERMINALS
+        .with_label_values(&[tier, frontend, outcome])
+        .inc();
+    persist_counter_inc(
+        METRIC_STREAM_TERMINALS_TOTAL,
+        &[("tier", tier), ("frontend", frontend), ("outcome", outcome)],
+        1.0,
+    );
 }
 
 /// Per-tier throughput sample for the /v1/throughput endpoint.
@@ -744,50 +794,6 @@ pub fn get_throughput_state() -> HashMap<String, VecDeque<ThroughputSample>> {
     guard.as_ref().cloned().unwrap_or_default()
 }
 
-/// Estimate token count for a JSON value by serializing it to a string and
-/// running through the cl100k_base BPE tokenizer.
-fn count_tokens_json(value: &serde_json::Value) -> u64 {
-    let text = match value {
-        serde_json::Value::String(s) => s.clone(),
-        _ => serde_json::to_string(value).unwrap_or_default(),
-    };
-    BPE.encode_ordinary(&text).len() as u64
-}
-
-/// Per-component token counts for one request body.
-///
-/// The audit records the three components separately, but every caller that
-/// needs a total must derive it from these same numbers: the admission
-/// token budget and the pre-request audit have to agree on what a request
-/// costs, or a budget would be checked against a different estimate than the
-/// one the request was admitted on.
-fn request_token_components(
-    messages: &[serde_json::Value],
-    system: Option<&serde_json::Value>,
-    tools: Option<&[serde_json::Value]>,
-) -> (u64, u64, u64) {
-    let msg_tokens: u64 = messages.iter().map(count_tokens_json).sum();
-    let sys_tokens = system.map(count_tokens_json).unwrap_or(0);
-    let tool_tokens = tools
-        .map(|t| t.iter().map(count_tokens_json).sum())
-        .unwrap_or(0);
-    (msg_tokens, sys_tokens, tool_tokens)
-}
-
-/// Estimate a request's input tokens without recording any metric.
-///
-/// The admission pass needs a request-level estimate before any tier is
-/// attempted, while the per-tier audit runs only once a tier is dispatched;
-/// both read the same request body, so both use this estimator.
-pub fn estimate_request_tokens(
-    messages: &[serde_json::Value],
-    system: Option<&serde_json::Value>,
-    tools: Option<&[serde_json::Value]>,
-) -> u64 {
-    let (msg_tokens, sys_tokens, tool_tokens) = request_token_components(messages, system, tools);
-    msg_tokens + sys_tokens + tool_tokens
-}
-
 /// Pre-request token audit: estimate the number of input tokens from the
 /// request body before dispatching to the backend. Logs per-component counts
 /// and records them to Prometheus for observability.
@@ -802,11 +808,15 @@ pub fn record_pre_request_tokens(
     system: Option<&serde_json::Value>,
     tools: Option<&[serde_json::Value]>,
 ) -> u64 {
-    let mut total: u64 = 0;
+    let components = request_token_components(messages, system, tools);
+    record_pre_request_tokens_from_components(tier, components)
+}
 
-    // The same three component counts the pure estimator uses, so the audit
-    // total and an admission-time estimate can never disagree.
-    let (msg_tokens, sys_tokens, tool_tokens) = request_token_components(messages, system, tools);
+/// Record the per-tier pre-request token audit from already estimated
+/// `(messages, system, tools)` components.
+pub fn record_pre_request_tokens_from_components(tier: &str, components: (u64, u64, u64)) -> u64 {
+    let (msg_tokens, sys_tokens, tool_tokens) = components;
+    let mut total: u64 = 0;
 
     // Messages
     if msg_tokens > 0 {
@@ -1116,11 +1126,10 @@ pub fn verify_token_usage(tier: &str, local_estimate: u64, upstream_input: u64) 
 #[cfg(test)]
 mod tests {
     use super::{
-        estimate_request_tokens, key_matches_persistence_prefix, record_pre_request_tokens,
-        record_reasoning_policy_change, record_reasoning_policy_evaluation, record_usage,
-        ActiveStreamGuard, Arc, AtomicUsize, Ordering, AUDIT_LOG, REASONING_POLICY_CHANGES_TOTAL,
-        REASONING_POLICY_EVALUATIONS_TOTAL, REASONING_TOKENS_TOTAL, REJECTED_STREAMS,
-        SERVED_MODEL_REQUESTS_TOTAL,
+        key_matches_persistence_prefix, record_pre_request_tokens, record_reasoning_policy_change,
+        record_reasoning_policy_evaluation, record_usage, ActiveStreamGuard, Arc, AtomicUsize,
+        Ordering, AUDIT_LOG, REASONING_POLICY_CHANGES_TOTAL, REASONING_POLICY_EVALUATIONS_TOTAL,
+        REASONING_TOKENS_TOTAL, REJECTED_STREAMS, SERVED_MODEL_REQUESTS_TOTAL,
     };
 
     /// The router can fall back to another tier, so the served model is
@@ -1306,30 +1315,6 @@ mod tests {
             entry.total_tokens, total,
             "returned total should match audit entry total"
         );
-    }
-
-    /// The admission token budget is checked against the pure estimator,
-    /// while the admitted attempt is measured by the audit. Both must read
-    /// the same request body, so the two totals have to be identical.
-    #[test]
-    fn estimate_request_tokens_matches_the_audit_total() {
-        use serde_json::json;
-
-        let body: serde_json::Value = serde_json::from_value(json!({
-            "messages": [{"role": "user", "content": "Hello there"}],
-            "system": "You are a helpful assistant.",
-            "tools": [{"type": "function", "function": {"name": "calculator"}}]
-        }))
-        .unwrap();
-
-        let messages = body["messages"].as_array().unwrap().clone();
-        let system = Some(&body["system"]);
-        let tools = Some(body["tools"].as_array().unwrap().as_slice());
-
-        let audited = record_pre_request_tokens("estimate_tier", &messages, system, tools);
-        let estimated = estimate_request_tokens(&messages, system, tools);
-
-        assert_eq!(estimated, audited);
     }
 
     #[test]
