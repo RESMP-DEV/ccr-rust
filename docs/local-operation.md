@@ -67,8 +67,8 @@ Antigravity CLI (`agy`) pinned to `gemini-4-neon-high` or
 `claude-opus-5-5-high`, which have their own quotas and no automatic fallback.
 Argon is not a routing target. Check `command -v agy`; the model, timeout, and
 worktree controls are in
-[Worker inspection](worker-inspection.md#judgment-tier-sub-agents). The
-code-review bot's Gemini 3.8 Flash (`gemini-3-8-flash`) profile is retired.
+[Worker inspection](worker-inspection.md#judgment-tier-sub-agents). OpenRabbit uses the
+:3458 CCR reviewer gateway, not Antigravity models.
 
 For MiniMax, follow [MiniMax setup and operations](minimax.md). Its transformer
 must be explicitly configured, source-policy changes must also update the

@@ -118,20 +118,23 @@ class ParkFixTests(unittest.TestCase):
     def setUp(self):
         self._temporary = tempfile.TemporaryDirectory()
         self.root = Path(self._temporary.name)
-        self.db = self.root / "queue.sqlite3"
+        self.db = self.root / "openrabbit.sqlite3"
         conn = sqlite3.connect(self.db)
         conn.execute(
-            "CREATE TABLE jobs (repo TEXT, pr INTEGER, profile TEXT, status TEXT, "
-            "generation INTEGER, retry_at INTEGER, claimed_at INTEGER, claimed_slot INTEGER)"
+            "CREATE TABLE jobs (repo TEXT, pr INTEGER, kind TEXT, status TEXT, "
+            "generation INTEGER, attempts INTEGER, retry_at INTEGER, "
+            "claimed_at INTEGER, run_token TEXT)"
         )
-        conn.execute("INSERT INTO jobs VALUES ('o/r', 7, 'p', 'running', 1, 0, 123, 0)")
         conn.execute(
-            "INSERT INTO jobs VALUES ('o/r', 8, 'p', 'pending', 1, 999, NULL, NULL)"
+            "INSERT INTO jobs VALUES ('o/r', 7, 'review', 'running', 1, 1, 0, 123, 'tok')"
+        )
+        conn.execute(
+            "INSERT INTO jobs VALUES ('o/r', 8, 'review', 'queued', 1, 2, 999, NULL, NULL)"
         )
         conn.commit()
         conn.close()
         self._patches = [
-            mock.patch.object(ccr_anomaly, "QUEUE_DB", self.db),
+            mock.patch.object(ccr_anomaly, "OPENRABBIT_DB", self.db),
             mock.patch.object(ccr_anomaly, "STATE", self.root / "state"),
             mock.patch.object(ccr_anomaly, "AUDIT", self.root / "state/audit.jsonl"),
         ]
@@ -144,16 +147,17 @@ class ParkFixTests(unittest.TestCase):
 
     def test_park_requires_yes(self):
         with self.assertRaises(SystemExit):
-            ccr_anomaly.park_runaway_queue("o/r", 7, "p", yes=False)
+            ccr_anomaly.park_runaway_queue("o/r", 7, "review", yes=False)
 
     def test_park_parks_only_the_named_rows_and_audits(self):
-        result = ccr_anomaly.park_runaway_queue("o/r", 7, "p", yes=True)
+        result = ccr_anomaly.park_runaway_queue("o/r", 7, "review", yes=True)
         self.assertEqual(result["changed"], 1)
+        self.assertEqual(result["queue"], "openrabbit")
         self.assertTrue(Path(result["backup"]).exists())
         conn = sqlite3.connect(self.db)
         rows = dict(conn.execute("SELECT pr, status FROM jobs"))
         conn.close()
-        self.assertEqual(rows, {7: "idle", 8: "pending"})
+        self.assertEqual(rows, {7: "dead", 8: "queued"})
         audit = json.loads(
             (self.root / "state/audit.jsonl").read_text().splitlines()[-1]
         )
@@ -164,11 +168,11 @@ class ParkFixTests(unittest.TestCase):
         writer = sqlite3.connect(self.db)
         writer.execute("PRAGMA journal_mode=WAL")
         writer.execute(
-            "INSERT INTO jobs VALUES ('o/r', 9, 'p', 'pending', 1, 555, NULL, NULL)"
+            "INSERT INTO jobs VALUES ('o/r', 9, 'review', 'queued', 1, 1, 555, NULL, NULL)"
         )
         writer.commit()
         try:
-            result = ccr_anomaly.park_runaway_queue("o/r", 7, "p", yes=True)
+            result = ccr_anomaly.park_runaway_queue("o/r", 7, "review", yes=True)
         finally:
             writer.close()
         backup_conn = sqlite3.connect(result["backup"])
@@ -179,7 +183,7 @@ class ParkFixTests(unittest.TestCase):
         finally:
             backup_conn.close()
         # Backup captured the WAL-resident row 9 and pre-mutation row 7 state.
-        self.assertEqual(backup_rows, {7: "running", 8: "pending", 9: "pending"})
+        self.assertEqual(backup_rows, {7: "running", 8: "queued", 9: "queued"})
 
 
 class CapacityTests(unittest.TestCase):
@@ -485,12 +489,13 @@ class OpenRabbitRegistrationTests(unittest.TestCase):
         self.assertEqual(ccr_anomaly.LISTENERS["openrabbit"], 8791)
         self.assertEqual(ccr_anomaly.HEALTH_PATHS[8791], "/healthz")
 
-    def test_ocr_and_ocr_webhook_stay_registered(self):
+    def test_ocr_stays_registered_and_ocr_webhook_is_removed(self):
         self.assertEqual(ccr_anomaly.LISTENERS["ocr"], 3458)
         self.assertEqual(ccr_anomaly.HEALTH_PATHS[3458], "/health")
-        self.assertEqual(ccr_anomaly.HEALTH_PATHS[8787], "/healthz")
+        self.assertNotIn(8787, ccr_anomaly.HEALTH_PATHS)
+        self.assertNotIn("ocr-webhook", ccr_anomaly.LISTENERS)
 
-    def test_openrabbit_is_allowlisted_for_restart(self):
+    def test_openrabbit_is_allowlisted_and_ocr_webhook_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with (
@@ -504,18 +509,18 @@ class OpenRabbitRegistrationTests(unittest.TestCase):
             run_mock.call_args.args[0],
             ["ccr-service-restart", "openrabbit", "--wait", "5m"],
         )
+        with self.assertRaises(SystemExit):
+            ccr_anomaly.restart_listener("ocr-webhook", yes=True)
 
     def test_unknown_service_is_still_refused(self):
         with self.assertRaises(SystemExit):
             ccr_anomaly.restart_listener("not-a-service", yes=True)
 
-    def test_collect_listeners_reports_openrabbit(self):
-        def fake_status(url: str, timeout: float = 3.0) -> int:
+    def test_collect_listeners_reports_openrabbit_without_ocr_webhook(self):
+        def fake_status(url: str, timeout: float = 3.0) -> int | None:
             if ":8791/healthz" in url:
                 return 200
             if ":3458/health" in url:
-                return 200
-            if ":8787/healthz" in url:
                 return 200
             return None
 
@@ -524,7 +529,7 @@ class OpenRabbitRegistrationTests(unittest.TestCase):
         self.assertTrue(listeners["openrabbit"]["healthy"])
         self.assertEqual(listeners["openrabbit"]["port"], 8791)
         self.assertTrue(listeners["ocr"]["healthy"])
-        self.assertTrue(listeners["ocr-webhook"]["healthy"])
+        self.assertNotIn("ocr-webhook", listeners)
 
     def test_token_audit_probe_skips_the_openrabbit_lane(self):
         self.assertNotIn("openrabbit", ccr_anomaly.TOKEN_AUDIT_LISTENERS)
@@ -591,30 +596,14 @@ class OpenRabbitQueueTests(unittest.TestCase):
         self.assertEqual(queue["running"], [])
         self.assertIn("error", queue)
 
-    def test_retired_ocr_poller_queue_degrades_without_raising(self):
-        retired = self.root / "retired-ocr.sqlite3"
-        conn = sqlite3.connect(retired)
-        conn.execute("CREATE TABLE unrelated (id INTEGER)")
-        conn.commit()
-        conn.close()
-        queue = ccr_anomaly.collect_queue(retired)
-        self.assertTrue(queue["exists"])
-        self.assertEqual(queue["running"], [])
-        self.assertIn("error", queue)
-
-    def test_collect_queues_reports_both_lanes(self):
-        with (
-            mock.patch.object(ccr_anomaly, "QUEUE_DB", self.root / "absent.sqlite3"),
-            mock.patch.object(ccr_anomaly, "OPENRABBIT_DB", self.db),
-        ):
+    def test_collect_queues_reports_openrabbit_only(self):
+        with mock.patch.object(ccr_anomaly, "OPENRABBIT_DB", self.db):
             queues = ccr_anomaly.collect_queues()
-        self.assertEqual(set(queues), {"ocr-poller", "openrabbit"})
-        self.assertFalse(queues["ocr-poller"]["exists"])
+        self.assertEqual(set(queues), {"openrabbit"})
         self.assertTrue(queues["openrabbit"]["exists"])
 
     def test_scan_emits_queue_unreadable_finding_on_sqlite_error(self):
         broken_queues = {
-            "ocr-poller": {"exists": False, "running": [], "pending": [], "counts": {}},
             "openrabbit": {
                 "exists": True,
                 "running": [],
@@ -625,17 +614,22 @@ class OpenRabbitQueueTests(unittest.TestCase):
         }
         with (
             mock.patch.object(ccr_anomaly, "collect_listeners", return_value={}),
-            mock.patch.object(ccr_anomaly, "collect_queues", return_value=broken_queues),
+            mock.patch.object(
+                ccr_anomaly, "collect_queues", return_value=broken_queues
+            ),
             mock.patch.object(ccr_anomaly, "collect_guards", return_value={}),
             mock.patch.object(ccr_anomaly, "collect_quota", return_value={}),
             mock.patch.object(ccr_anomaly, "collect_lane_rates", return_value={}),
             mock.patch.object(ccr_anomaly, "load_served_baseline", return_value={}),
             mock.patch.object(ccr_anomaly, "load_quota_baseline", return_value={}),
             mock.patch.object(ccr_anomaly, "collect_capacity_seats", return_value=[]),
-            mock.patch.object(ccr_anomaly, "collect_provider_outcomes", return_value={}),
+            mock.patch.object(
+                ccr_anomaly, "collect_provider_outcomes", return_value={}
+            ),
             mock.patch.object(ccr_anomaly, "current_hour_quota_delta", return_value={}),
         ):
             result = ccr_anomaly.scan()
+        self.assertEqual(result["signals"]["queue"], broken_queues["openrabbit"])
         unreadable = [
             f for f in result["findings"] if f.get("id") == "queue_unreadable"
         ]
