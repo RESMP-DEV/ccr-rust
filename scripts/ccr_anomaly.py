@@ -34,13 +34,13 @@ SERVED_TSV = (
 WATCH_JSONL = HOME / "ccr-rust/build/reports/zai-quota-watch/watch.jsonl"
 SERVED_LANES = {
     "service.stdout.log": "main",
-    "glm-workers.stdout.log": "worker",
-    "ocr.stdout.log": "ocr",
+    "workers.stdout.log": "worker",
+    "reviewers.stdout.log": "reviewers",
 }
 LISTENERS = {
     "main": 3456,
     "worker": 3457,
-    "ocr": 3458,
+    "reviewers": 3458,
     "auth": 3461,
     "openrabbit": 8791,
 }
@@ -57,7 +57,7 @@ HEALTH_PATHS = {
 TOKEN_AUDIT_LISTENERS = {
     name: port
     for name, port in LISTENERS.items()
-    if name in {"main", "worker", "ocr", "auth"}
+    if name in {"main", "worker", "reviewers", "auth"}
 }
 GUARD_LEDGERS = {
     "zai-quota-watch": (
@@ -84,8 +84,8 @@ TRIAGE_TIMEOUT_SECONDS = {"quick": 930, "review": 1830, "deep": 3630}
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 LANE_STDERR_LOGS = {
     "main": HOME / ".claude-code-router/logs/service.stderr.log",
-    "worker": HOME / ".claude-code-router/logs/glm-workers.stderr.log",
-    "ocr": HOME / ".claude-code-router/logs/ocr.stderr.log",
+    "worker": HOME / ".claude-code-router/logs/workers.stderr.log",
+    "reviewers": HOME / ".claude-code-router/logs/reviewers.stderr.log",
     "auth": HOME / ".claude-code-router/logs/auth-service.stderr.log",
 }
 # The router writes colored stderr: the SGR codes sit inside the line, around
@@ -930,7 +930,7 @@ def restart_listener(service: str, yes: bool) -> dict:
         "main",
         "worker",
         "auth",
-        "ocr",
+        "reviewers",
         "portal",
         "openrabbit",
     }

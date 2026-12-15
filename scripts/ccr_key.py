@@ -49,8 +49,8 @@ LEDGER_FILE_NAME = "credential-rotations.jsonl"
 CONSUMER_CONFIG_NAMES = (
     "config.json",
     "config-auth.json",
-    "glm-workers.json",
-    "ocr-reviewers.json",
+    "workers.json",
+    "reviewers.json",
 )
 SLOT_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")

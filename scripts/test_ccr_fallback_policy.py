@@ -438,15 +438,15 @@ class PolicyTests(unittest.TestCase):
             self.policy["consumers"]["config.json"]["tier_gates"] = original_gates
 
             original_worker_gates = copy.deepcopy(
-                self.policy["consumers"]["glm-workers.json"]["tier_gates"]
+                self.policy["consumers"]["workers.json"]["tier_gates"]
             )
-            self.policy["consumers"]["glm-workers.json"]["tier_gates"] = {
+            self.policy["consumers"]["workers.json"]["tier_gates"] = {
                 "minimax,MiniMax-M4": original_gates["minimax,MiniMax-M4"]
             }
             self.write_policy()
             with self.assertRaisesRegex(ValueError, "tier gates must remain"):
                 policy.load_policy(self.root)
-            self.policy["consumers"]["glm-workers.json"]["tier_gates"] = (
+            self.policy["consumers"]["workers.json"]["tier_gates"] = (
                 original_worker_gates
             )
 
@@ -479,7 +479,7 @@ class PolicyTests(unittest.TestCase):
         # Router.tiers). 2026-12-07: both Strata routes left the automatic
         # chains. 2026-12-15: GLM-5.4 is the task-worker primary (GLM-first).
         self.assertEqual(
-            policy.MACHINE_CONSUMERS["glm-workers.json"],
+            policy.MACHINE_CONSUMERS["workers.json"],
             "zai,glm-5.4",
         )
         self.assertEqual(
@@ -487,7 +487,7 @@ class PolicyTests(unittest.TestCase):
             {
                 "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
                 "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
-                "glm-workers.json": (),
+                "workers.json": (),
             },
         )
         self.assertEqual(
@@ -503,9 +503,9 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("minimax,MiniMax-M3.1-Flash", policy.MACHINE_ROUTE_CHAIN)
         self.assertIn(
             "minimax,MiniMax-M4",
-            policy.MACHINE_CONSUMER_DIRECT_ROUTES["glm-workers.json"],
+            policy.MACHINE_CONSUMER_DIRECT_ROUTES["workers.json"],
         )
-        for consumer in ("config.json", "config-auth.json", "ocr-reviewers.json"):
+        for consumer in ("config.json", "config-auth.json", "reviewers.json"):
             self.assertNotIn(
                 "minimax,MiniMax-M4",
                 policy.MACHINE_CONSUMER_DIRECT_ROUTES[consumer],
@@ -642,17 +642,17 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertIn(
             "sensenova-vision,sensenova-6.8-flash-lite",
-            policy.MACHINE_CONSUMER_DIRECT_ROUTES["glm-workers.json"],
+            policy.MACHINE_CONSUMER_DIRECT_ROUTES["workers.json"],
         )
         self.assertEqual(
-            policy.MACHINE_CONSUMERS["ocr-reviewers.json"],
+            policy.MACHINE_CONSUMERS["reviewers.json"],
             "zai,glm-5.4",
         )
         # 2026-11-23 user direction: the former OCR primary keeps a
         # direct-only seat so an explicit OpenRouter pin still resolves.
         self.assertIn(
             "openrouter,nvidia/nemotron-3-ultra-550b-a55b:free",
-            policy.MACHINE_CONSUMER_DIRECT_ROUTES["ocr-reviewers.json"],
+            policy.MACHINE_CONSUMER_DIRECT_ROUTES["reviewers.json"],
         )
 
     def test_local_fallback_order_and_main_auth_primary_unchanged(
@@ -676,7 +676,7 @@ class PolicyTests(unittest.TestCase):
             [route for route in policy.MACHINE_ROUTE_CHAIN if route.startswith("local")]
         )
         self.assertEqual(
-            policy.MACHINE_CONSUMERS["glm-workers.json"],
+            policy.MACHINE_CONSUMERS["workers.json"],
             "zai,glm-5.4",
         )
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
@@ -701,7 +701,7 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn("minimax,MiniMax-M4", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(
-            policy.MACHINE_CONSUMERS["glm-workers.json"],
+            policy.MACHINE_CONSUMERS["workers.json"],
             "zai,glm-5.4",
         )
 
@@ -758,7 +758,7 @@ class PolicyTests(unittest.TestCase):
             {
                 "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
                 "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
-                "glm-workers.json": (),
+                "workers.json": (),
             },
         )
 
@@ -784,12 +784,12 @@ class PolicyTests(unittest.TestCase):
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
             ],
-            "ocr-reviewers.json": [
+            "reviewers.json": [
                 "zai,glm-5.4",
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
             ],
-            "glm-workers.json": [
+            "workers.json": [
                 "zai,glm-5.4",
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
@@ -802,14 +802,14 @@ class PolicyTests(unittest.TestCase):
                 minimax = next(
                     p for p in derived["Providers"] if p["name"] == "minimax"
                 )
-                if consumer == "ocr-reviewers.json":
+                if consumer == "reviewers.json":
                     self.assertEqual(minimax["models"], ["MiniMax-M3.1-Flash"])
                 else:
                     self.assertEqual(
                         minimax["models"], ["MiniMax-M4", "MiniMax-M3.1-Flash"]
                     )
 
-    def test_m4_gate_is_main_auth_only_and_workers_ocr_carry_own_gates(self) -> None:
+    def test_m4_gate_is_main_auth_only_and_workers_reviewers_carry_own_gates(self) -> None:
         machine_policy = policy.default_policy()
         expected_pin = hashlib.sha256(
             json.dumps(machine_policy, sort_keys=True).encode()
@@ -827,7 +827,7 @@ class PolicyTests(unittest.TestCase):
             policy.MACHINE_CONSUMER_TIER_GATES["config.json"]["minimax,MiniMax-M4"]
         )
         expected_worker_m4_gate = copy.deepcopy(
-            policy.MACHINE_CONSUMER_TIER_GATES["glm-workers.json"]["minimax,MiniMax-M4"]
+            policy.MACHINE_CONSUMER_TIER_GATES["workers.json"]["minimax,MiniMax-M4"]
         )
         expected_source = copy.deepcopy(policy.MACHINE_QUOTA_SOURCES["minimax"])
         for consumer in ("config.json", "config-auth.json"):
@@ -848,7 +848,7 @@ class PolicyTests(unittest.TestCase):
                     {"minimax": expected_source},
                 )
 
-        for consumer in ("glm-workers.json", "ocr-reviewers.json"):
+        for consumer in ("workers.json", "reviewers.json"):
             with self.subTest(consumer=consumer):
                 stale_config = copy.deepcopy(base_config)
                 stale_config["Router"]["tierGates"] = {
@@ -858,7 +858,7 @@ class PolicyTests(unittest.TestCase):
                     "minimax": copy.deepcopy(expected_source)
                 }
                 derived = policy.derive(stale_config, machine_policy, consumer)
-                if consumer == "glm-workers.json":
+                if consumer == "workers.json":
                     worker_m4 = derived["Router"]["tierGates"]["minimax,MiniMax-M4"]
                     self.assertEqual(worker_m4, expected_worker_m4_gate)
                     self.assertNotIn("promoteToFront", worker_m4)
@@ -898,15 +898,15 @@ class PolicyTests(unittest.TestCase):
             ]
         )
         expected_m31_worker = copy.deepcopy(
-            policy.MACHINE_CONSUMER_TIER_GATES["glm-workers.json"][
+            policy.MACHINE_CONSUMER_TIER_GATES["workers.json"][
                 "minimax,MiniMax-M3.1-Flash"
             ]
         )
         expected_m4_worker_direct = copy.deepcopy(
-            policy.MACHINE_CONSUMER_TIER_GATES["glm-workers.json"]["minimax,MiniMax-M4"]
+            policy.MACHINE_CONSUMER_TIER_GATES["workers.json"]["minimax,MiniMax-M4"]
         )
-        expected_m31_ocr = copy.deepcopy(
-            policy.MACHINE_CONSUMER_TIER_GATES["ocr-reviewers.json"][
+        expected_m31_reviewers = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["reviewers.json"][
                 "minimax,MiniMax-M3.1-Flash"
             ]
         )
@@ -922,7 +922,7 @@ class PolicyTests(unittest.TestCase):
                 self.assertIn("minimax", derived["Router"]["quotaSources"])
 
         workers = policy.derive(
-            copy.deepcopy(base_config), machine_policy, "glm-workers.json"
+            copy.deepcopy(base_config), machine_policy, "workers.json"
         )
         w_gates = workers["Router"]["tierGates"]
         self.assertEqual(w_gates["minimax,MiniMax-M3.1-Flash"], expected_m31_worker)
@@ -930,11 +930,11 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("minimax", workers["Router"]["quotaSources"])
 
         ocr = policy.derive(
-            copy.deepcopy(base_config), machine_policy, "ocr-reviewers.json"
+            copy.deepcopy(base_config), machine_policy, "reviewers.json"
         )
-        o_gates = ocr["Router"]["tierGates"]
-        self.assertEqual(o_gates["minimax,MiniMax-M3.1-Flash"], expected_m31_ocr)
-        self.assertNotIn("minimax,MiniMax-M4", o_gates)
+        reviewers_gates = ocr["Router"]["tierGates"]
+        self.assertEqual(reviewers_gates["minimax,MiniMax-M3.1-Flash"], expected_m31_reviewers)
+        self.assertNotIn("minimax,MiniMax-M4", reviewers_gates)
         self.assertIn("minimax", ocr["Router"]["quotaSources"])
 
     def test_phase35e_zai_and_gemini_reasoning_gates(self) -> None:
@@ -950,13 +950,13 @@ class PolicyTests(unittest.TestCase):
             policy.MACHINE_CONSUMER_TIER_GATES["config.json"]["zai,glm-5.4"]
         )
         expected_glm54_worker = copy.deepcopy(
-            policy.MACHINE_CONSUMER_TIER_GATES["glm-workers.json"]["zai,glm-5.4"]
+            policy.MACHINE_CONSUMER_TIER_GATES["workers.json"]["zai,glm-5.4"]
         )
         expected_glm53_flash_main = copy.deepcopy(
             policy.MACHINE_CONSUMER_TIER_GATES["config.json"]["zai,glm-5.3-flash"]
         )
         expected_glm53_flash_worker = copy.deepcopy(
-            policy.MACHINE_CONSUMER_TIER_GATES["glm-workers.json"]["zai,glm-5.3-flash"]
+            policy.MACHINE_CONSUMER_TIER_GATES["workers.json"]["zai,glm-5.3-flash"]
         )
 
         for consumer in ("config.json", "config-auth.json"):
@@ -969,7 +969,7 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(gates["zai,glm-5.3-flash"], expected_glm53_flash_main)
                 self.assertNotIn("gemini-api,gemini-4-hydrogen", gates)
 
-        for consumer in ("glm-workers.json", "ocr-reviewers.json"):
+        for consumer in ("workers.json", "reviewers.json"):
             with self.subTest(consumer=consumer):
                 derived = policy.derive(
                     copy.deepcopy(base_config), machine_policy, consumer
@@ -1338,12 +1338,12 @@ class PolicyTests(unittest.TestCase):
         # task-worker lane is local-first on the two B550 lanes.
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(policy.MACHINE_CONSUMERS["config-auth.json"], "zai,glm-5.4")
-        self.assertEqual(policy.MACHINE_CONSUMERS["ocr-reviewers.json"], "zai,glm-5.4")
+        self.assertEqual(policy.MACHINE_CONSUMERS["reviewers.json"], "zai,glm-5.4")
         self.assertIn("zai,glm-5.4", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn("zai,glm-5.3", policy.MACHINE_ROUTE_CHAIN)
         self.assertIn("zai,glm-5.3-flash", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
-            policy.MACHINE_CONSUMERS["glm-workers.json"],
+            policy.MACHINE_CONSUMERS["workers.json"],
             "zai,glm-5.4",
         )
 
@@ -1370,10 +1370,10 @@ class PolicyTests(unittest.TestCase):
             self.assertNotIn(
                 f"zai,{retired}", policy.MACHINE_CONSUMER_DIRECT_ROUTES.values()
             )
-        for consumer in ("config.json", "config-auth.json", "ocr-reviewers.json"):
+        for consumer in ("config.json", "config-auth.json", "reviewers.json"):
             self.assertEqual(policy.MACHINE_CONSUMERS[consumer], "zai,glm-5.4")
         self.assertEqual(
-            policy.MACHINE_CONSUMERS["glm-workers.json"],
+            policy.MACHINE_CONSUMERS["workers.json"],
             "zai,glm-5.4",
         )
 

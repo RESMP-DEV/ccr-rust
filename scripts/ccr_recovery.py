@@ -67,8 +67,8 @@ MANIFEST_VERSION = 1
 CONFIG_FILES: tuple[str, ...] = (
     "config.json",
     "config-auth.json",
-    "glm-workers.json",
-    "ocr-reviewers.json",
+    "workers.json",
+    "reviewers.json",
     "fallback-policy.json",
     "runtime-credentials.json",
     "ccr-api-key.env",
@@ -78,7 +78,7 @@ CONFIG_FILES: tuple[str, ...] = (
 )
 LAUNCHER_FILES: tuple[str, ...] = (
     "serve.py",
-    "serve-glm-workers.py",
+    "serve-workers.py",
     "shape_probe_auth.py",
 )
 TOOL_MANIFESTS: tuple[str, ...] = (
@@ -104,8 +104,8 @@ CODEX_FILES: tuple[str, ...] = (
 LAUNCH_AGENT_LABELS: tuple[str, ...] = (
     "com.kearm.ccr-rust",
     "com.kearm.ccr-rust-auth",
-    "com.kearm.ccr-glm-workers",
-    "com.kearm.ccr-ocr",
+    "com.kearm.ccr-workers",
+    "com.kearm.ccr-reviewers",
     "com.kearm.ccr-api-tunnel",
     "com.kearm.ccr-cordon-activate",
     "com.kearm.modelctl-guard-minimax",
@@ -124,7 +124,7 @@ BIN_FILES: tuple[str, ...] = (
     "ccr-wait-idle",
     "ccr-fallback-policy",
     "ccr-catalog-sync",
-    "ccr-glm-workers-local",
+    "ccr-workers-local",
     "codex-ccr",
     "ccr-recovery",
 )
@@ -144,9 +144,9 @@ RETIRED_BIN_FILES: tuple[str, ...] = ("claude-ccr",)
 # Live listeners and their launchd labels, used by the restart step.
 LISTENERS: tuple[tuple[str, int, str, str], ...] = (
     ("main", 3456, "com.kearm.ccr-rust", "config.json"),
-    ("worker", 3457, "com.kearm.ccr-glm-workers", "glm-workers.json"),
+    ("worker", 3457, "com.kearm.ccr-workers", "workers.json"),
     ("auth", 3461, "com.kearm.ccr-rust-auth", "config-auth.json"),
-    ("ocr", 3458, "com.kearm.ccr-ocr", "ocr-reviewers.json"),
+    ("reviewers", 3458, "com.kearm.ccr-reviewers", "reviewers.json"),
 )
 LISTENER_BY_NAME = {
     name: (port, label, config_name) for name, port, label, config_name in LISTENERS
@@ -632,8 +632,8 @@ def validate_configs(
     configs: tuple[str, ...] = (
         "config.json",
         "config-auth.json",
-        "glm-workers.json",
-        "ocr-reviewers.json",
+        "workers.json",
+        "reviewers.json",
     ),
 ) -> dict[str, Any]:
     """Syntax-check every restored consumer config before anything restarts.

@@ -71,10 +71,10 @@ scan_file() {
 scan_all() {
   scan_file "$LOGDIR/service.stdout.log" main
   scan_file "$LOGDIR/service.stderr.log" main
-  scan_file "$LOGDIR/glm-workers.stdout.log" worker
-  scan_file "$LOGDIR/glm-workers.stderr.log" worker
-  scan_file "$LOGDIR/ocr.stdout.log" ocr
-  scan_file "$LOGDIR/ocr.stderr.log" ocr
+  scan_file "$LOGDIR/workers.stdout.log" worker
+  scan_file "$LOGDIR/workers.stderr.log" worker
+  scan_file "$LOGDIR/reviewers.stdout.log" reviewers
+  scan_file "$LOGDIR/reviewers.stderr.log" reviewers
   scan_file "$LOGDIR/auth-service.stdout.log" auth
   scan_file "$LOGDIR/auth-service.stderr.log" auth
 }
