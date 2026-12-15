@@ -177,7 +177,8 @@ consolidated result in the project receipt.
 Delegation runs every worker on the governed MiniMax-first CCR chain; there is
 no separate launcher-level primary. A read-only brief runs the Codex engine
 under the `:read-only` permission profile: no filesystem writes, and worker
-network access is on by default (`--no-network` restricts one). A brief
+network access is on by default, so an offline read-only brief passes
+`--no-network` explicitly. A brief
 launched with `--write-workspace` and one or more `--owned-path` declarations
 names the exact files a scoped write may touch; the declaration is validated
 against `--cwd`, recorded in the receipt, and reported back as

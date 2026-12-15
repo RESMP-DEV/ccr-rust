@@ -33,6 +33,7 @@ SHELL_TOOL_NAMES = frozenset({"shell", "exec_command", "container.exec", "local_
 WORKER_COMMAND = "codex-ccr-worker"
 LAUNCHER_COMMANDS = (
     "codex-ccr-worker",
+    "agy-ccr-worker",
     "ccr-worker-lease",
     "ccr-worker",
     "pi-worker",

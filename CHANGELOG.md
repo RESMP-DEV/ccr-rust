@@ -98,6 +98,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed the unwired duplicate `src/transform/deepseek.rs` and
   `src/transform/maxtoken.rs` implementations and repointed tests at the
   registered `ccr_rust::transformer` implementations.
+- Corrected the delegation and tier-gate documentation after review. The
+  MiniMax M4 tier gate now names its reserve floors (`minIntervalRemainingPct:
+  15.0`, `minWeeklyRemainingPct: 10.0`, tapering to 5.0 at interval reset)
+  separately from its promote thresholds (`promoteMinIntervalRemainingPct:
+  50.0`, `promoteMinWeeklyRemainingPct: 20.0`). Offline read-only and scoped
+  write briefs now show `--no-network` explicitly because worker network access
+  is on by default. The `Workers:` definition in
+  `docs/shared-fallback-policy.md` matches AGENTS.md and
+  `docs/worker-inspection.md` and now names the Antigravity `agy-ccr-worker`
+  run. `scripts/ccr_worker_usage.py` recognizes `agy-ccr-worker` as a launcher
+  for `--parent-sessions` attribution. The worker consumer's
+  `sensenova-vision,sensenova-6.8-flash-lite` direct-only seat is documented.
 
 - Added observability and a compaction default to dynamic reasoning
   modulation. Every per-attempt policy evaluation now increments

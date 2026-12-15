@@ -53,6 +53,17 @@ def shell_call(stamp: str, command: str, call_id: str) -> dict[str, object]:
 
 
 class WorkerUsageTests(unittest.TestCase):
+    def test_launcher_attribution_recognizes_agy_ccr_worker(self) -> None:
+        self.assertIn("agy-ccr-worker", usage.LAUNCHER_COMMANDS)
+        counts = usage.count_launcher_launches(
+            "agy-ccr-worker --cwd /repo 'brief' && agy --model gemini-4-neon-high 'x'"
+        )
+        self.assertEqual(counts, {"agy-ccr-worker": 1, "agy": 1})
+        self.assertEqual(
+            usage.count_launcher_launches("echo 'agy-ccr-worker'"),
+            {},
+        )
+
     def test_parse_listener_metrics_reads_active_and_tier_counters(self) -> None:
         metrics = """# HELP ccr_active_requests Current
 ccr_active_requests 2

@@ -76,7 +76,8 @@ consolidated result in the project receipt.
 Delegation runs every worker on the governed MiniMax-first CCR chain; there is
 no separate launcher-level primary. A read-only brief runs the Codex engine
 under the `:read-only` permission profile: no filesystem writes, and worker
-network access is on by default (`--no-network` restricts one). A brief
+network access is on by default, so an offline read-only brief passes
+`--no-network` explicitly. A brief
 launched with `--write-workspace` and one or more `--owned-path` declarations
 names the exact files a scoped write may touch; the declaration is validated
 against `--cwd`, recorded in the receipt, and reported back as
@@ -216,6 +217,10 @@ with one finish line and explicit non-goals:
 <report>Ask for changes, checks with exit codes, unresolved failures, and non-claims.</report>
 ```
 
+Worker network access is on by default, so an offline read-only brief passes
+`--no-network` explicitly; both examples below do so because their scope is
+the local repository only.
+
 ```bash
 run=$(mktemp -d "${TMPDIR:-/tmp}/ccr-task.XXXXXX")
 brief=$(cat <<'BRIEF'
@@ -224,7 +229,7 @@ brief=$(cat <<'BRIEF'
 <report>Return the check result, findings or no findings, and non-claims.</report>
 BRIEF
 )
-codex-ccr-worker --cwd "$PWD" --read-only --output "$run/result.txt" \
+codex-ccr-worker --cwd "$PWD" --read-only --no-network --output "$run/result.txt" \
   "$brief" \
   >"$run/relay.jsonl" 2>"$run/launcher.stderr"
 ```
@@ -240,7 +245,7 @@ write_brief=$(cat <<'BRIEF'
 <report>Return the diff summary, check exit code, and non-claims.</report>
 BRIEF
 )
-codex-ccr-worker --cwd "$PWD" --write-workspace \
+codex-ccr-worker --cwd "$PWD" --write-workspace --no-network \
   --owned-path src/module.rs --owned-path src/module_test.rs \
   --output "$run/result.txt" "$write_brief" \
   >"$run/relay.jsonl" 2>"$run/launcher.stderr"
@@ -296,8 +301,9 @@ selected session is classified from its first `event_msg` payload of type
 equals `user`, and a native child when that trigger is absent or null, so
 `create_thread`-launched child rollouts are not mistaken for roots. It
 reports per-session cwd, turn count, tool calls, shell calls,
-`codex-ccr-worker` launches, `create_thread` launches, legacy ledger-bearing
-assistant messages, and a `native_child` boolean, plus aggregates for
+`codex-ccr-worker` and `agy-ccr-worker` launches, `create_thread` launches,
+legacy ledger-bearing assistant messages, and a `native_child` boolean, plus
+aggregates for
 `root_parent_sessions`, `native_child_sessions`, `native_child_tool_calls`
 (tool calls in native-child sessions), sessions with native child delegation,
 and sessions with no worker launch; `--json` exposes the same data under
@@ -307,8 +313,9 @@ local metadata-only: it does not contact the listener or a provider, and it
 never stores or prints user prompt text. A turn is a `turn_context` record, a
 shell call is a `shell`, `exec_command`, `container.exec`, or `local_shell`
 tool call (including a `local_shell_call` item), a worker launch is a shell
-command containing `codex-ccr-worker`, a native child launch is a
-`create_thread` tool call, and an assistant message is legacy ledger-bearing
+command containing `codex-ccr-worker` or `agy-ccr-worker`, a native child
+launch is a `create_thread` tool call, and an assistant message is legacy
+ledger-bearing
 only when it contains `Workers:`, `Parent-only:`, and `Terminal budget:`;
 current turns keep the split in briefs and receipts instead. Mirrored
 `agent_message` events are not counted twice, and `malformed_lines` counts

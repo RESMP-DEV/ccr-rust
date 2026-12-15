@@ -111,9 +111,15 @@ the worker primary after live calibration measured the legacy Token Plan Max M4
 budget at ~$3.20/5h (~$32/week), which parallel worker bursts exhausted in ~40
 minutes: on `config.json` and `config-auth.json` it sits in `additional_routes`
 behind both Z.AI tiers (`zai,glm-5.4` → `zai,glm-5.3-flash` →
-`minimax,MiniMax-M4`), with a tier gate (`maxPromptTokens: 100000`, 50% 5h /
-20% weekly MiniMax reserve floors, `promoteToFront: true`) that moves it to the
-front for friendly-alias main requests while that headroom holds, so short/fresh
+`minimax,MiniMax-M4`), with a tier gate (`maxPromptTokens: 100000`) whose
+reserve floors are `minIntervalRemainingPct: 15.0` (5h interval) and
+`minWeeklyRemainingPct: 10.0` (weekly), tapering to
+`minIntervalRemainingPctAtReset: 5.0` inside the
+`intervalResetTaperWindowMs: 3600000` reset window, and whose promote
+thresholds are `promoteMinIntervalRemainingPct: 50.0` (25.0 in the off-peak
+`15:00`–`01:00` UTC window) and `promoteMinWeeklyRemainingPct: 20.0`. The
+`promoteToFront: true` gate moves it to the front for friendly-alias main
+requests while that headroom holds, so short/fresh
 primary turns consume the idle MiniMax bar without starving the workers;
 explicit `provider,model` pins and `strict:` requests stay pinned. On
 `glm-workers.json` it remains a direct-only first judgment seat and
@@ -244,9 +250,10 @@ network-authorized or broad-write worker. The split is internal launch context:
 it belongs in the briefs and the project receipt, never in the conversation,
 and no decomposition ledger or policy markup is emitted as an artifact. The
 parent or a separately authorized network worker fetches the primary evidence
-first; an offline read-only worker then digests, compares, or synthesizes it,
-or generates a scoped patch; a `--write-workspace` brief names the exact
-task-owned paths through `--owned-path`; and the parent runs the acceptance
+first; an offline read-only worker launched with `--no-network` then digests,
+compares, or synthesizes it, or generates a scoped patch; a
+`--write-workspace` brief with `--no-network` names the exact task-owned paths
+through `--owned-path`; and the parent runs the acceptance
 command and inspects the diff only as the final accept/reject step. A worker
 never writes production configuration, model routing, credentials, git remotes,
 or live services, and a worker result is evidence for parent acceptance, never
@@ -261,7 +268,7 @@ worker tier, never the decision to delegate: a command-requiring verify or
 repair brief runs on the MiniMax-first chain, and offline source audits and
 scoped patch generation use that chain. `create_thread` and native Codex child
 tasks are never a delegation mechanism; `Workers:` means a `codex-ccr-worker`
-run or the named judgment tier.
+or Antigravity `agy-ccr-worker` run, or the named judgment tier.
 
 Before changing or restarting a shared provider route, run:
 
@@ -309,10 +316,11 @@ per-tier counters.
 
 Mixed tasks keep the governed MiniMax-first chain usable. When a task needs
 live web or account access, the parent or a separately authorized network
-worker fetches the primary evidence, then an offline read-only worker performs
-source digestion, comparison, or synthesis. For implementation work, a
-discovery worker maps the exact files, then a write worker generates a scoped
-patch with declared owned paths; the parent replays only the named acceptance
+worker fetches the primary evidence, then an offline read-only worker launched
+with `--no-network` performs source digestion, comparison, or synthesis. For
+implementation work, a discovery worker maps the exact files, then a write
+worker with `--no-network` generates a scoped patch with declared owned paths;
+the parent replays only the named acceptance
 command. Do not turn a whole mixed task into one network-authorized or
 broad-write worker merely because one component needs that privilege.
 
@@ -324,8 +332,9 @@ worker work. Every actionable user turn starts a fresh
 the selected worker tier, never the decision to delegate: command-bearing
 verify or repair briefs run on the MiniMax-first chain, and offline audits and
 scoped patch generation use that chain. `create_thread` and native Codex child
-tasks are never a delegation mechanism; `Workers:` means `codex-ccr-worker` or
-the named judgment tier. This changes no provider policy: provider selection is
+tasks are never a delegation mechanism; `Workers:` means a `codex-ccr-worker`
+or Antigravity `agy-ccr-worker` run, or the named judgment tier. This changes
+no provider policy: provider selection is
 governed solely by `Router.tiers` or the shared fallback chain.
 
 The module is validated against `MACHINE_SHARED_PROVIDERS` on every load, so an

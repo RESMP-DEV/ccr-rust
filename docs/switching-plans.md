@@ -79,12 +79,19 @@ server on `127.0.0.1:8082` was retired and removed from the chain on
 2026-12-09; it stays registered-unrouted, superseded by `strata-b550` when
 that lane returns.
 `minimax,MiniMax-M4` sits in `config.json` / `config-auth.json` behind both
-Z.AI tiers with a tier gate (`tierGates`: `maxPromptTokens: 100000`, 50% 5h /
-20% weekly MiniMax reserve floors, `promoteToFront: true`) that promotes it to
-the front for headroom-gated main requests while that headroom holds, while
-remaining direct-only on `glm-workers.json`. On that worker consumer,
-`minimax,MiniMax-M3.1-Flash` is the task-worker primary ahead of
-`zai,glm-5.3-flash`, `zai,glm-5.4`, and `gemini-api,gemini-4-hydrogen`. The
+Z.AI tiers with a tier gate (`tierGates`: `maxPromptTokens: 100000`) whose
+reserve floors are `minIntervalRemainingPct: 15.0` (5h interval) and
+`minWeeklyRemainingPct: 10.0` (weekly), tapering to
+`minIntervalRemainingPctAtReset: 5.0` inside the
+`intervalResetTaperWindowMs: 3600000` reset window, and whose promote
+thresholds are `promoteMinIntervalRemainingPct: 50.0` (25.0 in the off-peak
+`15:00`–`01:00` UTC window) and `promoteMinWeeklyRemainingPct: 20.0`. The
+`promoteToFront: true` gate promotes M4 to the front for friendly-alias
+headroom-gated main requests while that headroom holds, while remaining
+direct-only on `glm-workers.json`. On that worker consumer,
+`minimax,MiniMax-M4` and `sensenova-vision,sensenova-6.8-flash-lite` are
+direct-only seats, and `minimax,MiniMax-M3.1-Flash` is the task-worker primary
+ahead of `zai,glm-5.3-flash`, `zai,glm-5.4`, and `gemini-api,gemini-4-hydrogen`. The
 keyed B550 Strata Coder left the automatic chain on 2026-12-04 to uplift the
 sub-agent floor (staying registered for explicit pins).
 

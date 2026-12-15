@@ -54,8 +54,9 @@ are registered but unrouted, not part of the active chain, and remain available
 for explicit pins. Worker sessions use the governed MiniMax-first CCR chain for
 every task, including scoped writes with declared `--owned-path` entries:
 `glm-workers.json` routes `minimax,MiniMax-M3.1-Flash` → `zai,glm-5.3-flash` →
-`zai,glm-5.4` → `gemini-api,gemini-4-hydrogen`, with `minimax,MiniMax-M4`
-direct-only. OCR reviewers keep `zai,glm-5.4` as primary over
+`zai,glm-5.4` → `gemini-api,gemini-4-hydrogen`, with `minimax,MiniMax-M4` and
+`sensenova-vision,sensenova-6.8-flash-lite` direct-only. OCR reviewers keep
+`zai,glm-5.4` as primary over
 `zai,glm-5.3-flash`, `minimax,MiniMax-M3.1-Flash`, and
 `gemini-api,gemini-4-hydrogen`, plus an OpenRouter direct-only seat. FlashX remains absent after its coding-plan
 trial expired. Inspect the active config, worker receipt, and live route
