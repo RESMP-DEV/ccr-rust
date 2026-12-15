@@ -18,6 +18,8 @@ use tracing::error;
 
 use crate::sse::SseFrameDecoder;
 
+use super::streaming::apply_sse_headers;
+
 #[cfg(test)]
 mod agent_message_tests;
 mod content_part_events;
@@ -1189,19 +1191,7 @@ async fn convert_openai_stream_response_to_responses(response: Response) -> Resp
         }
     }
 
-    parts.headers.insert(
-        axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("text/event-stream"),
-    );
-    parts.headers.insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-cache"),
-    );
-    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-    parts.headers.remove(axum::http::header::CONTENT_ENCODING);
-    parts.headers.remove(axum::http::header::TRANSFER_ENCODING);
-    parts.headers.remove(axum::http::header::ETAG);
-    parts.headers.remove(axum::http::header::LAST_MODIFIED);
+    apply_sse_headers(&mut parts);
     parts.status = StatusCode::OK;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(100);

@@ -4,12 +4,15 @@ use super::super::translate_response::{
     translate_stream_chunk_to_anthropic, StreamTranslationState,
 };
 use super::super::types::*;
-use super::{send_stream_timeout_error, BoxByteStream};
-use crate::metrics::{
-    record_cost, record_failure, record_stream_backpressure, record_throughput, record_ttft,
-    record_usage, verify_token_usage, ActiveStreamGuard,
+use super::{
+    pump_sse_stream, send_sse_payload, send_sse_payload_passthrough, send_stream_timeout_error,
+    BoxByteStream, SsePump,
 };
-use crate::sse::{SseFrameDecoder, StreamVerifyCtx};
+use crate::metrics::{
+    record_cost, record_throughput, record_ttft, record_usage, verify_token_usage,
+    ActiveStreamGuard,
+};
+use crate::sse::StreamVerifyCtx;
 use crate::transformer::TransformerChain;
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -17,7 +20,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{trace, warn};
+use tracing::trace;
 
 // ============================================================================
 // Streaming Response Translation
@@ -93,7 +96,7 @@ pub async fn stream_response_translated(
     let _model_name = model_name.to_string();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(buffer_size);
     let active_stream_guard = ActiveStreamGuard::from_current_scope();
-    let mut completion = crate::sse::take_stream_completion(
+    let completion = crate::sse::take_stream_completion(
         verify_ctx
             .as_mut()
             .and_then(|ctx| ctx.circuit_attempt.take()),
@@ -102,7 +105,6 @@ pub async fn stream_response_translated(
     tokio::spawn(async move {
         let _active_stream_guard = active_stream_guard;
         let mut stream = byte_stream;
-        let mut decoder = SseFrameDecoder::new();
         let mut translation_state = StreamTranslationState::new();
         let mut accumulated_content = String::new();
         let mut accumulated_reasoning = String::new();
@@ -121,17 +123,32 @@ pub async fn stream_response_translated(
             .as_ref()
             .map(|ctx| ctx.stream_idle_timeout)
             .unwrap_or_else(|| std::time::Duration::from_secs(120));
-        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
         let mut first_token_time: Option<std::time::Instant> = None;
         let mut last_token_time: Option<std::time::Instant> = None;
-        let mut ended_with_timeout = false;
         let mut saw_openai_terminal = false;
-        let mut upstream_completed_cleanly = true;
         let mut transport_error = false;
+        let mut pump = SsePump::new(idle_timeout, completion);
 
-        macro_rules! handle_openai_frame {
-            ($frame:expr, $forwarded:ident) => {{
-                let frame = $frame;
+        pump_sse_stream! {
+            pump: pump,
+            stream: stream,
+            tx: tx,
+            tier_name: tier_name,
+            frame: frame,
+            forwarded: forwarded,
+            disconnect_log: "Client disconnected, aborting upstream",
+            on_transport_error: {
+                // Close the blocks the tail opened before the
+                // body error, so the client does not keep a tool
+                // block open across a failed stream. The message
+                // terminal stays unsent: this stream did not
+                // complete.
+                close_translated_blocks(&tx, &mut translation_state).await;
+            },
+            after_transport_error: {
+                transport_error = true;
+            },
+            handle_frame: {
                 let json_str = frame.data.trim();
                 if json_str == "[DONE]" {
                     saw_openai_terminal = true;
@@ -175,15 +192,10 @@ pub async fn stream_response_translated(
                         let sse_data =
                             format!("event: {}\ndata: {}\n\n", event.event_type, event_json);
 
-                        if tx.capacity() == 0 {
-                            record_stream_backpressure();
-                        }
-                        if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
-                            upstream_completed_cleanly = false;
-                            completion = None;
+                        if !send_sse_payload(&tx, Bytes::from(sse_data), &mut pump).await {
                             break;
                         }
-                        $forwarded = true;
+                        forwarded = true;
                     }
 
                     if let Some(choice) = chunk.choices.first() {
@@ -220,92 +232,19 @@ pub async fn stream_response_translated(
                 } else {
                     // Pass through frames that don't parse as OpenAI chunks.
                     let sse_data = frame.to_sse_string();
-                    if tx.send(Ok(Bytes::from(sse_data))).await.is_err() {
-                        upstream_completed_cleanly = false;
-                        completion = None;
+                    if !send_sse_payload_passthrough(&tx, Bytes::from(sse_data), &mut pump).await {
                         break;
                     }
-                    $forwarded = true;
+                    forwarded = true;
                 }
-            }};
+            },
         }
 
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(idle_deadline) => {
-                    warn!(
-                        tier = %tier_name,
-                        idle_timeout_ms = idle_timeout.as_millis(),
-                        "CCR stream idle timeout"
-                    );
-                    record_failure(&tier_name, "stream_idle_timeout");
-                    ended_with_timeout = true;
-                    break;
-                }
-                chunk = stream.next() => {
-                    let Some(chunk) = chunk else {
-                        break;
-                    };
-                    match chunk {
-                        Ok(bytes) => {
-                            let mut forwarded = false;
-                            for frame in decoder.push(&bytes) {
-                                handle_openai_frame!(frame, forwarded);
-                            }
-                            if forwarded {
-                                idle_deadline = tokio::time::Instant::now() + idle_timeout;
-                            }
-                        }
-                        Err(e) => {
-                            upstream_completed_cleanly = false;
-                            if let Some(c) = completion.take() {
-                                c.finish(false);
-                            }
-                            // Recover the pending final frame before the
-                            // transport error reaches the client, so a
-                            // newline-terminated tail is not dropped.
-                            let mut finish_forwarded;
-                            for frame in decoder.finish() {
-                                handle_openai_frame!(frame, finish_forwarded);
-                                let _ = finish_forwarded;
-                            }
-                            // Close the blocks the tail opened before the
-                            // body error, so the client does not keep a tool
-                            // block open across a failed stream. The message
-                            // terminal stays unsent: this stream did not
-                            // complete.
-                            close_translated_blocks(&tx, &mut translation_state).await;
-                            let _ = tx
-                                .send(Err(std::io::Error::other(e.to_string())))
-                                .await;
-                            transport_error = true;
-                            break;
-                        }
-                    }
-                }
-                _ = tx.closed() => {
-                    tracing::debug!("Client disconnected, aborting upstream");
-                    upstream_completed_cleanly = false;
-                    completion = None;
-                    break;
-                }
-            }
-        }
-
-        // Every end-of-stream branch flushes the decoder: `push` only emits
-        // blank-line-terminated frames, so a newline-terminated tail is
-        // recovered here instead of being dropped.
-        let mut finish_forwarded;
-        for frame in decoder.finish() {
-            handle_openai_frame!(frame, finish_forwarded);
-            let _ = finish_forwarded;
-        }
-
-        if ended_with_timeout {
+        if pump.ended_with_timeout {
             send_stream_timeout_error(&tx, &tier_name, idle_timeout).await;
         }
 
-        upstream_completed_cleanly &= saw_openai_terminal;
+        pump.upstream_completed_cleanly &= saw_openai_terminal;
 
         // Send final stop events (estimate output from content if no usage reported)
         let resolved_output_tokens = if input_tokens > 0 || output_tokens > 0 {
@@ -370,8 +309,8 @@ pub async fn stream_response_translated(
             }
         }
 
-        if ended_with_timeout {
-            if let Some(c) = completion.take() {
+        if pump.ended_with_timeout {
+            if let Some(c) = pump.completion.take() {
                 c.finish_timeout();
             }
             // An idle timeout is not a clean completion: close the open
@@ -442,7 +381,7 @@ pub async fn stream_response_translated(
                 }
             }
 
-            if upstream_completed_cleanly && !has_invalid_arguments {
+            if pump.upstream_completed_cleanly && !has_invalid_arguments {
                 if let Some(permit) = ctx.admission_permit.as_ref() {
                     permit.record_success();
                 }
@@ -457,8 +396,8 @@ pub async fn stream_response_translated(
                 }
             }
         }
-        if let Some(c) = completion.take() {
-            c.finish_outcome(upstream_completed_cleanly, has_invalid_arguments);
+        if let Some(c) = pump.completion.take() {
+            c.finish_outcome(pump.upstream_completed_cleanly, has_invalid_arguments);
         }
     });
 
