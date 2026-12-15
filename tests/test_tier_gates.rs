@@ -34,12 +34,8 @@ async fn spawn_zai_429_upstream() -> (String, Arc<AtomicUsize>) {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), hits)
+    let url = support::spawn_upstream(app).await;
+    (url, hits)
 }
 
 /// A healthy Z.AI upstream: without `promoteToFront` it would serve the
@@ -69,12 +65,8 @@ async fn spawn_zai_ok_upstream() -> (String, Arc<AtomicUsize>) {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), hits)
+    let url = support::spawn_upstream(app).await;
+    (url, hits)
 }
 
 #[derive(Clone)]
@@ -125,12 +117,8 @@ async fn spawn_minimax_upstream() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>
     let app = Router::new()
         .route("/chat/completions", post(handle))
         .with_state(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), m4_hits, m31_hits)
+    let url = support::spawn_upstream(app).await;
+    (url, m4_hits, m31_hits)
 }
 
 #[derive(Clone)]
@@ -168,12 +156,11 @@ async fn spawn_remains_percent_server(
     let app = Router::new()
         .route("/remains_percent", get(handle))
         .with_state(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}/remains_percent"), hits, auth_headers)
+    (
+        format!("{}/remains_percent", support::spawn_upstream(app).await),
+        hits,
+        auth_headers,
+    )
 }
 
 fn load_config(zai_url: &str, minimax_url: &str, quota_url: &str) -> ccr_rust::config::Config {
@@ -846,25 +833,7 @@ async fn utc_window_override_e2e_enforces_peak_vs_offpeak_even_on_direct_pin() {
 }
 
 async fn send_payload(app: &Router, payload: Value) -> (StatusCode, Value) {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let value = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|_| json!({"raw_body": String::from_utf8_lossy(&bytes).to_string()}));
-    (status, value)
+    support::send_json(app, "/v1/messages", payload).await
 }
 
 #[tokio::test]
@@ -1167,12 +1136,8 @@ async fn spawn_capturing_openai_upstream() -> (String, Arc<Mutex<Vec<Value>>>) {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), captured)
+    let url = support::spawn_upstream(app).await;
+    (url, captured)
 }
 
 async fn spawn_capturing_anthropic_upstream() -> (String, Arc<Mutex<Vec<Value>>>) {
@@ -1196,12 +1161,8 @@ async fn spawn_capturing_anthropic_upstream() -> (String, Arc<Mutex<Vec<Value>>>
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), captured)
+    let url = support::spawn_upstream(app).await;
+    (url, captured)
 }
 
 #[tokio::test]
@@ -1502,12 +1463,7 @@ async fn spawn_streaming_capable_openai_upstream() -> String {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    format!("http://{addr}")
+    support::spawn_upstream(app).await
 }
 
 #[tokio::test]
@@ -1692,12 +1648,7 @@ async fn spawn_zai_500_upstream() -> String {
                 .into_response()
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    format!("http://{addr}")
+    support::spawn_upstream(app).await
 }
 
 #[tokio::test]

@@ -141,21 +141,12 @@ async fn start_gated_anthropic_sse_server(
                     upstream_closed.store(true, Ordering::SeqCst);
                 });
 
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/event-stream")
-                    .body(Body::from_stream(ReceiverStream::new(rx)))
-                    .unwrap()
+                support::sse_response(ReceiverStream::new(rx))
             }
         }),
     );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    format!("http://{addr}")
+    support::spawn_upstream(app).await
 }
 
 async fn wait_for_guards_to_settle(state: &AppState, req_baseline: f64, stream_baseline: f64) {
