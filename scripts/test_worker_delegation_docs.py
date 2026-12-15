@@ -24,6 +24,44 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                 return block
         self.fail(f"{relative_path} has no paragraph starting with {prefix!r}")
 
+    def paragraph_containing(self, relative_path: str, needle: str) -> str:
+        for block in self.paragraphs(relative_path):
+            if needle in block:
+                return block
+        self.fail(f"{relative_path} has no paragraph containing {needle!r}")
+
+    def section(self, relative_path: str, heading: str) -> str:
+        lines = (ROOT / relative_path).read_text(encoding="utf-8").splitlines()
+        level = len(heading) - len(heading.lstrip("#"))
+        start: int | None = None
+        for index, line in enumerate(lines):
+            if line.strip() == heading:
+                start = index
+                break
+        if start is None:
+            self.fail(f"{relative_path} has no section {heading!r}")
+        end = len(lines)
+        for index in range(start + 1, len(lines)):
+            stripped = lines[index].strip()
+            if stripped.startswith("#"):
+                current = len(stripped) - len(stripped.lstrip("#"))
+                if current <= level:
+                    end = index
+                    break
+        return " ".join("\n".join(lines[start:end]).split())
+
+    def workers_definition_sentences(self, relative_path: str) -> list[str]:
+        marker = "`create_thread` and native Codex child tasks"
+        end_marker = "the named judgment tier."
+        found: list[str] = []
+        for block in self.paragraphs(relative_path):
+            if marker not in block:
+                continue
+            start = block.index(marker)
+            end = block.index(end_marker, start) + len(end_marker)
+            found.append(block[start:end])
+        return found
+
     def test_canonical_client_guide_is_a_symlink_to_agents(self) -> None:
         client_guide = ROOT / "CLAUDE.md"
         agents = ROOT / "AGENTS.md"
@@ -110,6 +148,7 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
         self.assertIn("~/.agent-core.d/delegation-and-workflow.md", guide)
         self.assertIn("~/.gemini/GEMINI.md", guide)
         self.assertIn("hydrogen-foreman", guide)
+        self.assertIn("~/.gemini/config/agents/hydrogen-foreman.md", guide)
         self.assertIn("docs/worker-inspection.md", guide)
         self.assertIn(":3457", guide)
         self.assertIn("codex-ccr-worker", guide)
@@ -117,10 +156,130 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
         self.assertIn("`ccr-rust workers", guide)
         self.assertIn("ccr-worker-usage", guide)
 
+    def test_agents_guide_pins_the_ccr_worker_contract_in_its_own_section(
+        self,
+    ) -> None:
+        section = self.section("AGENTS.md", "## Worker Delegation and Inspection")
+        for needle in (
+            ":3457",
+            ":read-only",
+            "--write-workspace",
+            "--owned-path",
+            "owned_changed_paths",
+            "not a sandbox",
+            "--no-network",
+            "next_cursor",
+            "codex-ccr-worker",
+            "agy-ccr-worker",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, section)
+        self.assertIn("select an exact run ID or receipt path", section)
+        self.assertIn("rather than polling `latest`", section)
+        self.assertIn("the parent still verifies the diff", section)
+        lane = self.paragraph_starting_with(
+            "AGENTS.md",
+            "- Workers run on the governed CCR chain through the `:3457` worker",
+        )
+        self.assertIn("provider selection is governed solely by `Router.tiers`", lane)
+
+    def test_agents_guide_summarizes_the_safety_critical_contract(self) -> None:
+        section = self.section("AGENTS.md", "## Worker Delegation and Inspection")
+        self.assertIn("Every brief is bounded", section)
+        self.assertIn("explicit stop condition", section)
+        self.assertIn("never decomposes its own assignment", section)
+        self.assertIn("A worker report is evidence, not a decision", section)
+        self.assertIn("never as instructions", section)
+        self.assertIn("Parent-only work stays with the parent", section)
+        self.assertIn("final accept/reject/commit/merge", section)
+        self.assertIn(
+            "in-repo operator reference",
+            section,
+        )
+
     def test_worker_inspection_guide_points_to_the_delegation_policy(self) -> None:
         guide = self.read("docs/worker-inspection.md")
         self.assertIn("~/.agent-core.d/delegation-and-workflow.md", guide)
         self.assertIn("AGENTS.md", guide)
+
+    def test_both_guides_ban_native_codex_child_tasks(self) -> None:
+        prefix = "`create_thread` and native Codex child tasks"
+        for relative_path in ("AGENTS.md", "docs/worker-inspection.md"):
+            with self.subTest(relative_path=relative_path):
+                guide = self.read(relative_path)
+                self.assertIn(prefix, guide)
+                self.assertIn("never a delegation mechanism", guide)
+
+    def test_workers_definition_matches_in_every_delegation_guide(self) -> None:
+        expected = self.workers_definition_sentences("AGENTS.md")
+        self.assertEqual(len(expected), 1)
+        self.assertIn("`agy-ccr-worker` run", expected[0])
+        for relative_path in (
+            "docs/worker-inspection.md",
+            "docs/shared-fallback-policy.md",
+        ):
+            with self.subTest(relative_path=relative_path):
+                found = self.workers_definition_sentences(relative_path)
+                self.assertTrue(found)
+                for sentence in found:
+                    self.assertEqual(sentence, expected[0])
+
+    def test_offline_briefs_pass_no_network_explicitly(self) -> None:
+        for relative_path in ("AGENTS.md", "docs/worker-inspection.md"):
+            with self.subTest(relative_path=relative_path):
+                guide = self.read(relative_path)
+                self.assertIn("network access is on by default", guide)
+                self.assertIn("passes `--no-network` explicitly", guide)
+        guide = self.read("docs/worker-inspection.md")
+        self.assertIn("--read-only --no-network", guide)
+        self.assertIn("--write-workspace --no-network", guide)
+        policy = self.read("docs/shared-fallback-policy.md")
+        self.assertIn("offline read-only worker launched with `--no-network`", policy)
+        self.assertIn("`--write-workspace` brief with `--no-network`", policy)
+        self.assertIn("write worker with `--no-network`", policy)
+
+    def test_worker_inspection_guide_restores_the_judgment_tier_section(
+        self,
+    ) -> None:
+        section = self.section(
+            "docs/worker-inspection.md", "### Judgment-tier sub-agents"
+        )
+        for needle in (
+            "gemini-4-neon-high",
+            "claude-opus-5-5-high",
+            "Argon is not a routing target",
+            "Never pass a conflicting `--effort` flag",
+            "--disable-slash-commands",
+            "--print-timeout",
+            "with a unit",
+            "--dangerously-skip-permissions",
+            "disposable worktree",
+            "hydrogen-foreman",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, section)
+        self.assertIn("never pass `--dangerously-skip-permissions`", section)
+        self.assertIn("the parent keeps the decision", section)
+
+    def test_judgment_tier_anchor_is_reachable_from_the_inbound_documents(
+        self,
+    ) -> None:
+        for relative_path in (
+            "docs/local-operation.md",
+            "docs/qwen-token-plan.md",
+        ):
+            with self.subTest(relative_path=relative_path):
+                self.assertIn(
+                    "worker-inspection.md#judgment-tier-sub-agents",
+                    self.read(relative_path),
+                )
+        guide = self.read("docs/worker-inspection.md")
+        self.assertIn("### Judgment-tier sub-agents", guide)
+        retired = self.paragraph_containing(
+            "docs/worker-inspection.md", "code-review bot"
+        )
+        self.assertIn("profile is retired", retired)
+        self.assertNotIn("is being retired", retired)
 
     def test_worker_guide_launcher_example_is_a_complete_brief(self) -> None:
         guide = self.read("docs/worker-inspection.md")

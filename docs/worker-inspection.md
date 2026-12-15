@@ -7,7 +7,9 @@ local helper; this feature does not install or modify it.
 
 ## Delegation policy
 
-Generic delegation policy, deterministic brief contracts, judgment-tier sub-agents, and worker report authority boundaries are owned by `~/.agent-core.d/delegation-and-workflow.md`; the repository-level summary lives in [AGENTS.md](../AGENTS.md). This document is the operator reference for the CCR-specific launcher and inspection surface.
+Generic delegation policy, deterministic brief contracts, judgment-tier sub-agents, and worker report authority boundaries are owned by `~/.agent-core.d/delegation-and-workflow.md`; the repository-level summary of the safety-critical contract lives in [AGENTS.md](../AGENTS.md). This document is the operator reference for the CCR-specific launcher and inspection surface.
+
+`create_thread` and native Codex child tasks are never a delegation mechanism; `Workers:` means a `codex-ccr-worker` or Antigravity `agy-ccr-worker` run, or the named judgment tier. Worker network access is on by default, so an offline read-only brief passes `--no-network` explicitly. A worker report is evidence, not a decision: the parent verifies the diff, the acceptance command's exit code, and the receipt before accepting work.
 
 ## Worker invocation and usage
 
@@ -41,14 +43,15 @@ brief=$(cat <<'BRIEF'
 <report>Return the check result, findings or no findings, and non-claims.</report>
 BRIEF
 )
-codex-ccr-worker --cwd "$PWD" --read-only --output "$run/result.txt" \
+codex-ccr-worker --cwd "$PWD" --read-only --no-network --output "$run/result.txt" \
   "$brief" \
   >"$run/relay.jsonl" 2>"$run/launcher.stderr"
 ```
 
 For a narrowly scoped write, declare every writable path; the declaration is
 validated against the workspace and reported back as `owned_changed_paths` for
-parent verification:
+parent verification. The declaration is a receipt contract, not a sandbox, and
+the parent still verifies the diff and the acceptance command:
 
 ```bash
 write_brief=$(cat <<'BRIEF'
@@ -57,7 +60,7 @@ write_brief=$(cat <<'BRIEF'
 <report>Return the diff summary, check exit code, and non-claims.</report>
 BRIEF
 )
-codex-ccr-worker --cwd "$PWD" --write-workspace \
+codex-ccr-worker --cwd "$PWD" --write-workspace --no-network \
   --owned-path src/module.rs --owned-path src/module_test.rs \
   --output "$run/result.txt" "$write_brief" \
   >"$run/relay.jsonl" 2>"$run/launcher.stderr"
@@ -130,6 +133,33 @@ only when it contains `Workers:`, `Parent-only:`, and `Terminal budget:`;
 current turns keep the split in briefs and receipts instead. Mirrored
 `agent_message` events are not counted twice, and `malformed_lines` counts
 unreadable JSONL records in the selected sessions.
+
+### Judgment-tier sub-agents
+
+The Antigravity CLI (`agy`) judgment models form an opt-in judgment tier for
+delegated sub-agents, not a bulk work tier and not a CCR route: they never
+enter `Router.tiers` or the shared fallback policy, so they cannot silently
+become a fallback. Use them for bounded review, architecture and tradeoff
+analysis, adjudicating conflicting evidence, and independent verification.
+The wider Antigravity surface is documented by `~/.gemini/GEMINI.md` and by
+`hydrogen-foreman` (`~/.gemini/config/agents/hydrogen-foreman.md`).
+
+Pin the model per call to `gemini-4-neon-high` or `claude-opus-5-5-high`;
+Argon is not a routing target. The two models draw from separate quota
+buckets, so choose by task fit and live `agy usage` headroom. Never pass a
+conflicting `--effort` flag, always pass `--disable-slash-commands`, always
+set an explicit `--print-timeout` with a unit, and never pass
+`--dangerously-skip-permissions`:
+
+```bash
+agy --model gemini-4-neon-high --disable-slash-commands --print-timeout 600s "<bounded question>"
+```
+
+Use a disposable worktree when the judgment call must not write, and treat the
+structured report as evidence: the parent keeps the decision and the final
+integration. The code-review bot's Gemini 3.8 Flash (`gemini-3-8-flash`)
+profile is retired; neither Gemini 4 nor Opus 5.5 substitutes for that bulk
+review volume.
 
 ## Commands and output budgets
 
