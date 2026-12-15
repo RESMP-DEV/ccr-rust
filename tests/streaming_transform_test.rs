@@ -643,3 +643,44 @@ async fn anthropic_passthrough_keeps_a_raw_stop_frame_unchanged() {
         "the raw payload was not preserved: {sse}"
     );
 }
+
+#[tokio::test]
+async fn done_flushes_pending_text_for_nonzero_upstream_choice_index() {
+    let body = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({
+            "id": "chatcmpl-choice1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "test-model",
+            "choices": [{"index": 1, "delta": {"role": "assistant", "content": "answer <thi"}}]
+        }),
+        json!({
+            "id": "chatcmpl-choice1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "test-model",
+            "choices": [],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+        })
+    );
+    let sse = run_stream(thinktag_chain(), body).await;
+
+    assert_eq!(
+        anthropic_text_deltas(&sse),
+        vec!["answer ", "<thi"],
+        "choice 1 carry was lost across usage chunk and [DONE]: {sse}"
+    );
+}
+
+#[tokio::test]
+async fn eof_without_done_flushes_pending_visible_text() {
+    let body = format!("data: {}\n\n", chunk(json!({"content": "answer <thi"})));
+    let sse = run_stream(thinktag_chain(), body).await;
+
+    assert_eq!(
+        anthropic_text_deltas(&sse),
+        vec!["answer ", "<thi"],
+        "held-back text was lost on EOF without [DONE]: {sse}"
+    );
+}

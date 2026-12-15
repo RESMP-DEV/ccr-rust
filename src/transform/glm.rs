@@ -91,8 +91,8 @@ impl StreamStates {
 struct GlmSnapshot {
     /// State of every stream the frame touched.
     entries: Vec<(StreamKey, Option<StreamState>)>,
-    /// Recency position of every stream the frame touched.
-    order: Vec<(StreamKey, usize)>,
+    /// Monotonic recency sequence of every stream the frame touched.
+    order: Vec<(StreamKey, Option<u64>)>,
 }
 
 #[derive(Debug)]
@@ -249,8 +249,28 @@ impl GlmTransformer {
         };
 
         // Modern GLM-5.2+ API returns native reasoning_content field.
-        // Preserve both content and reasoning_content as-is.
+        // Preserve both content and reasoning_content as-is, but resolve any
+        // earlier carry before returning so buffered text precedes this delta.
         if obj.contains_key("reasoning_content") {
+            if is_streaming_delta {
+                let carry = {
+                    let mut states = self
+                        .stream_states
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    states.map.get_mut(stream_key).and_then(|state| {
+                        let pending = std::mem::take(&mut state.pending);
+                        if state.in_think || pending.is_empty() {
+                            None
+                        } else {
+                            Some(pending)
+                        }
+                    })
+                };
+                if let Some(pending) = carry {
+                    prepend_delta_object_content(obj, &pending);
+                }
+            }
             trace!("Modern GLM API detected - preserving content and reasoning_content");
             return;
         }
@@ -331,10 +351,11 @@ impl Transformer for GlmTransformer {
 
     fn snapshot_state(&self, frame: &Value) -> Option<Box<dyn std::any::Any + Send>> {
         let keys = self.frame_keys(frame);
-        let states = self
+        let mut states = self
             .stream_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        states.map.begin_tracked();
         Some(Box::new(GlmSnapshot {
             entries: states.map.snapshot_entries(&keys),
             order: states.map.snapshot_order(&keys),
@@ -352,6 +373,7 @@ impl Transformer for GlmTransformer {
         guard
             .map
             .restore(snapshot.entries.clone(), snapshot.order.clone());
+        guard.map.end_tracked(false);
     }
 
     fn commit_state(&self, _snapshot: Box<dyn std::any::Any + Send>) {
@@ -362,7 +384,7 @@ impl Transformer for GlmTransformer {
             .stream_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.map.evict_over_capacity();
+        guard.map.end_tracked(true);
     }
 
     fn transform_request(&self, mut request: Value) -> Result<Value> {
@@ -461,25 +483,89 @@ impl Transformer for GlmTransformer {
             self.process_parent(&mut response, false, &stream_key);
         }
 
+        {
+            let mut states = self
+                .stream_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            states.map.evict_if_untracked();
+        }
+
         trace!(response = ?response, "Finished GLM transform");
         Ok(response)
     }
 }
 
+/// Prepend carried text before existing content on a delta object that
+/// bypassed streaming tag parsing (e.g. a delta carrying `reasoning_content`).
+fn prepend_delta_object_content(delta: &mut serde_json::Map<String, Value>, prefix: &str) {
+    match delta.get_mut("content") {
+        Some(Value::String(existing)) => {
+            let mut merged = String::with_capacity(prefix.len() + existing.len());
+            merged.push_str(prefix);
+            merged.push_str(existing);
+            *existing = merged;
+        }
+        Some(Value::Array(blocks)) => {
+            if let Some(first_block) = blocks
+                .iter_mut()
+                .find(|block| block.get("text").and_then(Value::as_str).is_some())
+            {
+                if let Some(existing) = first_block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                {
+                    if let Some(obj) = first_block.as_object_mut() {
+                        obj.insert(
+                            "text".to_string(),
+                            Value::String(format!("{prefix}{existing}")),
+                        );
+                    }
+                }
+            } else {
+                blocks.insert(0, serde_json::json!({"type": "text", "text": prefix}));
+            }
+        }
+        _ => {
+            delta.insert("content".to_string(), Value::String(prefix.to_string()));
+        }
+    }
+}
+
 /// Append flushed text to the `delta.content` of one OpenAI choice.
 ///
-/// The field is created when the terminal delta carries no content or a null
-/// content.
+/// Preserves array content when present and creates the field when absent or null.
 fn append_delta_content(choice: &mut Value, text: &str) {
     let Some(obj) = choice.as_object_mut() else {
         return;
     };
     match obj.get_mut("delta").and_then(Value::as_object_mut) {
-        Some(delta) => match delta.get("content") {
+        Some(delta) => match delta.get_mut("content") {
             Some(Value::String(existing)) => {
-                let mut merged = existing.clone();
-                merged.push_str(text);
-                delta.insert("content".to_string(), Value::String(merged));
+                existing.push_str(text);
+            }
+            Some(Value::Array(blocks)) => {
+                if let Some(last_block) = blocks
+                    .iter_mut()
+                    .rev()
+                    .find(|block| block.get("text").and_then(Value::as_str).is_some())
+                {
+                    if let Some(existing) = last_block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    {
+                        if let Some(block_obj) = last_block.as_object_mut() {
+                            block_obj.insert(
+                                "text".to_string(),
+                                Value::String(format!("{existing}{text}")),
+                            );
+                        }
+                    }
+                } else {
+                    blocks.push(serde_json::json!({"type": "text", "text": text}));
+                }
             }
             _ => {
                 delta.insert("content".to_string(), Value::String(text.to_string()));
@@ -1125,6 +1211,59 @@ Then, I recall the answer from my knowledge base.</think>";
         assert_eq!(
             observed["choices"][0]["delta"]["content"], "",
             "the state of an untouched stream was replaced by the snapshot"
+        );
+    }
+
+    #[test]
+    fn glm_preserves_order_of_carry_before_bypassed_delta() {
+        let transformer = GlmTransformer::default();
+
+        let first = transformer
+            .transform_response(json!({
+                "id": "stream-bypass",
+                "choices": [{"index": 0, "delta": {"content": "answer <thi"}}]
+            }))
+            .unwrap();
+        assert_eq!(first["choices"][0]["delta"]["content"], "answer ");
+
+        let second = transformer
+            .transform_response(json!({
+                "id": "stream-bypass",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "tail", "reasoning_content": null},
+                    "finish_reason": "stop"
+                }]
+            }))
+            .unwrap();
+        assert_eq!(
+            second["choices"][0]["delta"]["content"], "<thitail",
+            "carried text must precede content from a delta that bypasses tag parsing"
+        );
+    }
+
+    #[test]
+    fn glm_direct_calls_enforce_max_tracked_streams_bound() {
+        let transformer = GlmTransformer::default();
+        for i in 0..=MAX_TRACKED_STREAMS {
+            transformer
+                .transform_response(json!({
+                    "id": format!("stream-{i}"),
+                    "choices": [{"index": 0, "delta": {"content": "<think>hidden"}}]
+                }))
+                .unwrap();
+        }
+
+        let count = transformer
+            .stream_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map
+            .keys()
+            .count();
+        assert_eq!(
+            count, MAX_TRACKED_STREAMS,
+            "direct transform_response calls must enforce the capacity limit"
         );
     }
 }

@@ -1000,19 +1000,23 @@ fn thinktag_flushes_pending_text_at_an_anthropic_block_stop() {
         .unwrap();
     assert_eq!(first["delta"]["text"], "hello ");
 
-    let stop = transformer
-        .transform_response(serde_json::json!({
-            "type": "content_block_stop",
-            "index": 0
-        }))
+    let (stop, flush) = transformer
+        .transform_streaming_frame_with_hint(
+            serde_json::json!({
+                "type": "content_block_stop",
+                "index": 0
+            }),
+            None,
+        )
         .unwrap();
     assert_eq!(
-        stop["_ccr_flushed_text"], "<thi",
+        flush.block_text.as_deref(),
+        Some("<thi"),
         "the held-back text was dropped at the end of the block"
     );
     assert!(
-        stop.get("text").is_none(),
-        "flushed text must not use the upstream `text` field: {stop}"
+        stop.get("text").is_none() && stop.get("_ccr_flushed_text").is_none(),
+        "flushed text must not be injected into the JSON frame: {stop}"
     );
 }
 
@@ -1031,20 +1035,26 @@ fn thinktag_flushes_every_block_at_a_message_stop() {
             .unwrap();
     }
 
-    let stop = transformer
-        .transform_response(serde_json::json!({"type": "message_stop"}))
+    let (stop, flush) = transformer
+        .transform_streaming_frame_with_hint(serde_json::json!({"type": "message_stop"}), None)
         .unwrap();
     assert_eq!(
-        stop["_ccr_flushed_blocks"],
-        serde_json::json!([
-            {"index": 0, "text": "<thi"},
-            {"index": 1, "text": "<th"}
-        ]),
-        "the pending text of a block was lost at the message stop: {stop}"
+        flush.pending_blocks,
+        vec![
+            crate::transformer::FlushedTextBlock {
+                index: 0,
+                text: "<thi".to_string()
+            },
+            crate::transformer::FlushedTextBlock {
+                index: 1,
+                text: "<th".to_string()
+            }
+        ],
+        "the pending text of a block was lost at the message stop: {flush:?}"
     );
     assert!(
-        stop.get("text").is_none(),
-        "flushed text must not be attached to the message_stop: {stop}"
+        stop.get("text").is_none() && stop.get("_ccr_flushed_blocks").is_none(),
+        "flushed text must not be injected into the message_stop JSON: {stop}"
     );
 }
 
@@ -1067,13 +1077,16 @@ fn thinktag_message_stop_drops_reasoning_of_a_block() {
         }))
         .unwrap();
 
-    let stop = transformer
-        .transform_response(serde_json::json!({"type": "message_stop"}))
+    let (_stop, flush) = transformer
+        .transform_streaming_frame_with_hint(serde_json::json!({"type": "message_stop"}), None)
         .unwrap();
     assert_eq!(
-        stop["_ccr_flushed_blocks"],
-        serde_json::json!([{"index": 1, "text": "<thi"}]),
-        "reasoning content was flushed as text: {stop}"
+        flush.pending_blocks,
+        vec![crate::transformer::FlushedTextBlock {
+            index: 1,
+            text: "<thi".to_string()
+        }],
+        "reasoning content was flushed as text: {flush:?}"
     );
 }
 
@@ -1081,16 +1094,23 @@ fn thinktag_message_stop_drops_reasoning_of_a_block() {
 fn thinktag_restores_the_anthropic_message_id_when_a_start_is_rejected() {
     let transformer = ThinkTagTransformer::default();
 
-    // The stream of message A is active.
+    // The stream of message A is active and buffers a partial tag before B arrives.
     transformer
         .transform_response(serde_json::json!({
             "type": "message_start",
             "message": {"id": "msg_a"}
         }))
         .unwrap();
+    transformer
+        .transform_response(serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "hello <thi"}
+        }))
+        .unwrap();
 
     // A message_start for message B is rejected: the router rolls the
-    // frame back, so the next block of message A must still find its state.
+    // frame back, so the block stop of message A must still find its buffered text.
     let start_b = serde_json::json!({
         "type": "message_start",
         "message": {"id": "msg_b"}
@@ -1099,21 +1119,18 @@ fn thinktag_restores_the_anthropic_message_id_when_a_start_is_rejected() {
     transformer.transform_response(start_b).unwrap();
     transformer.restore_state(snapshot);
 
-    transformer
-        .transform_response(serde_json::json!({
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "text_delta", "text": "hello <thi"}
-        }))
-        .unwrap();
-    let stop = transformer
-        .transform_response(serde_json::json!({
-            "type": "content_block_stop",
-            "index": 0
-        }))
+    let (_stop, flush) = transformer
+        .transform_streaming_frame_with_hint(
+            serde_json::json!({
+                "type": "content_block_stop",
+                "index": 0
+            }),
+            None,
+        )
         .unwrap();
     assert_eq!(
-        stop["_ccr_flushed_text"], "<thi",
+        flush.block_text.as_deref(),
+        Some("<thi"),
         "the rejected message_start corrupted the active message id"
     );
 }
@@ -1344,4 +1361,50 @@ fn rollback_restores_the_earliest_snapshot_of_a_repeated_transformer() {
         visible["choices"][0]["delta"]["content"], "visible",
         "the rollback restored the later snapshot of the repeated transformer"
     );
+}
+
+#[test]
+fn thinktag_preserves_array_content_when_flushing_pending_text() {
+    let transformer = ThinkTagTransformer::default();
+
+    let first = transformer
+        .transform_response(json!({
+            "id": "chatcmpl-array",
+            "choices": [{"index": 0, "delta": {"content": "answer <thi"}}]
+        }))
+        .unwrap();
+    assert_eq!(first["choices"][0]["delta"]["content"], "answer ");
+
+    let last = transformer
+        .transform_response(json!({
+            "id": "chatcmpl-array",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": [{"type": "text", "text": "tail"}]},
+                "finish_reason": "stop"
+            }]
+        }))
+        .unwrap();
+    assert_eq!(
+        last["choices"][0]["delta"]["content"],
+        json!([{"type": "text", "text": "<thitail"}]),
+        "array content was overwritten or lost its earlier carry"
+    );
+}
+
+#[test]
+fn thinktag_uses_sse_event_hint_for_snapshot_and_flush() {
+    let transformer = ThinkTagTransformer::default();
+
+    transformer
+        .transform_streaming_frame_with_hint(
+            json!({"index": 0, "delta": {"type": "text_delta", "text": "hello <thi"}}),
+            Some("content_block_delta"),
+        )
+        .unwrap();
+
+    let (_stop, flush) = transformer
+        .transform_streaming_frame_with_hint(json!({"index": 0}), Some("content_block_stop"))
+        .unwrap();
+    assert_eq!(flush.block_text.as_deref(), Some("<thi"));
 }

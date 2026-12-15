@@ -5,8 +5,7 @@
 //! (Anthropic ↔ OpenAI), token limits, reasoning tags, and tool metadata.
 
 use super::uuid_nopanic;
-use super::Transformer;
-use super::{LruStateMap, FLUSHED_BLOCKS_KEY, FLUSHED_TEXT_KEY};
+use super::{FlushedTextBlock, FrameFlush, LruStateMap, Transformer};
 use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
@@ -832,8 +831,9 @@ enum AnthropicFrameKind {
     Other,
 }
 
-/// Classify one frame of an Anthropic event stream.
-fn anthropic_frame_kind(frame: &Value) -> AnthropicFrameKind {
+/// Classify one frame of an Anthropic event stream, using payload `type` first
+/// and falling back to the SSE `event:` header when absent.
+fn anthropic_frame_kind(frame: &Value, event_hint: Option<&str>) -> AnthropicFrameKind {
     let delta_type = frame
         .get("delta")
         .and_then(|delta| delta.get("type"))
@@ -841,7 +841,7 @@ fn anthropic_frame_kind(frame: &Value) -> AnthropicFrameKind {
     if delta_type == Some("text_delta") {
         return AnthropicFrameKind::TextDelta;
     }
-    match frame.get("type").and_then(Value::as_str) {
+    match frame.get("type").and_then(Value::as_str).or(event_hint) {
         Some("content_block_start") => AnthropicFrameKind::BlockStart,
         Some("content_block_stop") => AnthropicFrameKind::BlockStop,
         Some("message_stop") => AnthropicFrameKind::MessageStop,
@@ -854,8 +854,8 @@ fn anthropic_frame_kind(frame: &Value) -> AnthropicFrameKind {
 struct ThinkTagSnapshot {
     /// State of every stream the frame touched.
     entries: Vec<(String, Option<ThinkTagState>)>,
-    /// Recency position of every stream the frame touched.
-    order: Vec<(String, usize)>,
+    /// Monotonic recency sequence of every stream the frame touched.
+    order: Vec<(String, Option<u64>)>,
     /// Id of the Anthropic message the events belong to.
     anthropic_stream_id: Option<String>,
 }
@@ -874,11 +874,20 @@ impl Transformer for ThinkTagTransformer {
     }
 
     fn snapshot_state(&self, frame: &Value) -> Option<Box<dyn std::any::Any + Send>> {
-        let keys = self.frame_keys(frame);
-        let states = self
+        self.snapshot_state_with_hint(frame, None)
+    }
+
+    fn snapshot_state_with_hint(
+        &self,
+        frame: &Value,
+        event_hint: Option<&str>,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        let keys = self.frame_keys(frame, event_hint);
+        let mut states = self
             .states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        states.map.begin_tracked();
         let anthropic_stream_id = self
             .anthropic_stream_id
             .lock()
@@ -902,6 +911,7 @@ impl Transformer for ThinkTagTransformer {
         guard
             .map
             .restore(snapshot.entries.clone(), snapshot.order.clone());
+        guard.map.end_tracked(false);
         drop(guard);
         let mut id_guard = self
             .anthropic_stream_id
@@ -918,13 +928,23 @@ impl Transformer for ThinkTagTransformer {
             .states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.map.evict_over_capacity();
+        guard.map.end_tracked(true);
     }
 
-    fn transform_response(&self, mut response: Value) -> Result<Value> {
+    fn transform_response(&self, response: Value) -> Result<Value> {
+        self.transform_streaming_frame_with_hint(response, None)
+            .map(|(value, _)| value)
+    }
+
+    fn transform_streaming_frame_with_hint(
+        &self,
+        mut response: Value,
+        event_hint: Option<&str>,
+    ) -> Result<(Value, FrameFlush)> {
         let frame_type = response
             .get("type")
             .and_then(Value::as_str)
+            .or(event_hint)
             .unwrap_or_default()
             .to_string();
 
@@ -944,24 +964,26 @@ impl Transformer for ThinkTagTransformer {
             *guard = id;
         }
 
-        match anthropic_frame_kind(&response) {
+        let kind = anthropic_frame_kind(&response, event_hint);
+        match kind {
             AnthropicFrameKind::TextDelta | AnthropicFrameKind::BlockStart => {
                 let key = self.anthropic_key(response.get("index").and_then(Value::as_u64));
                 let mut states = self
                     .states
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if anthropic_frame_kind(&response) == AnthropicFrameKind::TextDelta {
+                if kind == AnthropicFrameKind::TextDelta {
                     strip_anthropic_delta_streaming(&mut response, &key, &mut states);
                 } else {
                     strip_anthropic_block_start(&mut response, &key, &mut states);
                 }
-                return Ok(response);
+                states.map.evict_if_untracked();
+                return Ok((response, FrameFlush::default()));
             }
             AnthropicFrameKind::BlockStop => {
-                // The block ends: the held-back text is flushed (unless it
-                // is inside a thinking block, which stays dropped) and the
-                // parse position is released.
+                // The block ends: the held-back text is returned out-of-band
+                // (unless it is inside a thinking block, which stays dropped)
+                // and the parse position is released.
                 let flushed = {
                     let mut states = self
                         .states
@@ -971,19 +993,16 @@ impl Transformer for ThinkTagTransformer {
                     states.take_pending(&key).into_iter().collect::<Vec<_>>()
                 };
                 let text = flushed.concat();
-                if !text.is_empty() {
-                    // The flushed text is handed to the router through a
-                    // private extension key: a raw upstream frame that
-                    // carries a `text` field is never turned into visible
-                    // assistant text.
-                    response[FLUSHED_TEXT_KEY] = Value::String(text);
-                }
-                return Ok(response);
+                let flush = FrameFlush {
+                    block_text: (!text.is_empty()).then_some(text),
+                    pending_blocks: Vec::new(),
+                };
+                return Ok((response, flush));
             }
             AnthropicFrameKind::MessageStop => {
                 // The message ended before every content block was closed:
-                // the held-back text of each block is flushed so the router
-                // can deliver it before it closes the block.
+                // the held-back text of each block is returned out-of-band so
+                // the router can deliver it before closing the block.
                 let flushed = {
                     let mut states = self
                         .states
@@ -992,28 +1011,24 @@ impl Transformer for ThinkTagTransformer {
                     let prefix = self.anthropic_prefix();
                     states.take_pending_with_prefix(&prefix)
                 };
-                let mut flushed: Vec<Value> = flushed
+                let mut pending_blocks: Vec<FlushedTextBlock> = flushed
                     .into_iter()
                     .filter(|(_, text)| !text.is_empty())
-                    .map(|(index, text)| {
-                        serde_json::json!({
-                            "index": index,
-                            "text": text,
-                        })
+                    .map(|(index, text)| FlushedTextBlock {
+                        index: index.unwrap_or(0),
+                        text,
                     })
                     .collect();
                 // The blocks are flushed in index order, so every block
                 // receives its delta before its own `content_block_stop`.
-                flushed.sort_by_key(|block| {
-                    block
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(u64::MAX)
-                });
-                if !flushed.is_empty() {
-                    response[FLUSHED_BLOCKS_KEY] = Value::Array(flushed);
-                }
-                return Ok(response);
+                pending_blocks.sort_by_key(|block| block.index);
+                return Ok((
+                    response,
+                    FrameFlush {
+                        block_text: None,
+                        pending_blocks,
+                    },
+                ));
             }
             AnthropicFrameKind::Other => {}
         }
@@ -1049,7 +1064,8 @@ impl Transformer for ThinkTagTransformer {
                     }
                 }
             }
-            return Ok(response);
+            states.map.evict_if_untracked();
+            return Ok((response, FrameFlush::default()));
         }
 
         // Whole-document responses: the tags are complete in the document,
@@ -1065,7 +1081,7 @@ impl Transformer for ThinkTagTransformer {
                 }
             }
         }
-        Ok(response)
+        Ok((response, FrameFlush::default()))
     }
 }
 
@@ -1116,8 +1132,8 @@ impl ThinkTagTransformer {
     ///
     /// Only these keys are snapshotted for a frame, so a rollback never
     /// clones or replaces the state of unrelated streams.
-    fn frame_keys(&self, frame: &Value) -> Vec<String> {
-        match anthropic_frame_kind(frame) {
+    fn frame_keys(&self, frame: &Value, event_hint: Option<&str>) -> Vec<String> {
+        match anthropic_frame_kind(frame, event_hint) {
             AnthropicFrameKind::TextDelta
             | AnthropicFrameKind::BlockStart
             | AnthropicFrameKind::BlockStop => {
@@ -1156,17 +1172,38 @@ impl ThinkTagTransformer {
     }
 }
 
-/// Append flushed text to the delta content of one OpenAI choice.
+/// Append flushed text to the delta content of one OpenAI choice, preserving
+/// array content when present.
 fn append_choice_content(choice: &mut Value, text: &str) {
     let Some(obj) = choice.as_object_mut() else {
         return;
     };
     match obj.get_mut("delta").and_then(Value::as_object_mut) {
-        Some(delta) => match delta.get("content") {
+        Some(delta) => match delta.get_mut("content") {
             Some(Value::String(existing)) => {
-                let mut merged = existing.clone();
-                merged.push_str(text);
-                delta.insert("content".to_string(), Value::String(merged));
+                existing.push_str(text);
+            }
+            Some(Value::Array(blocks)) => {
+                if let Some(last_block) = blocks
+                    .iter_mut()
+                    .rev()
+                    .find(|block| block.get("text").and_then(Value::as_str).is_some())
+                {
+                    if let Some(existing) = last_block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    {
+                        if let Some(block_obj) = last_block.as_object_mut() {
+                            block_obj.insert(
+                                "text".to_string(),
+                                Value::String(format!("{existing}{text}")),
+                            );
+                        }
+                    }
+                } else {
+                    blocks.push(serde_json::json!({"type": "text", "text": text}));
+                }
             }
             _ => {
                 delta.insert("content".to_string(), Value::String(text.to_string()));
@@ -1225,12 +1262,41 @@ fn strip_openai_delta_streaming(
     };
     if let Some(blocks) = obj.get_mut("content").and_then(Value::as_array_mut) {
         // Content arrays are not expected in a streaming delta; strip the
-        // complete blocks of such a delta.
-        for block in blocks {
+        // complete blocks and prepend any earlier non-thinking carry before
+        // the array content so it is neither dropped nor reordered.
+        for block in blocks.iter_mut() {
             if let Some(text) = block.get_mut("text") {
                 if let Some(s) = text.as_str() {
                     *text = Value::String(strip_think_tags(s, false));
                 }
+            }
+        }
+        if let Some(carry) = states.map.get_mut(&key.to_string()).and_then(|state| {
+            let pending = std::mem::take(&mut state.pending);
+            if state.in_think || pending.is_empty() {
+                None
+            } else {
+                Some(pending)
+            }
+        }) {
+            if let Some(first_block) = blocks
+                .iter_mut()
+                .find(|block| block.get("text").and_then(Value::as_str).is_some())
+            {
+                if let Some(existing) = first_block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                {
+                    if let Some(block_obj) = first_block.as_object_mut() {
+                        block_obj.insert(
+                            "text".to_string(),
+                            Value::String(format!("{carry}{existing}")),
+                        );
+                    }
+                }
+            } else {
+                blocks.insert(0, serde_json::json!({"type": "text", "text": carry}));
             }
         }
         return;

@@ -211,17 +211,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parse position is tracked per stream, per choice, and per Anthropic content
   block in a bounded map.
 - Delivered the text a transformer held back for a possible tag instead of
-  dropping it: it is flushed at `finish_reason`, at `content_block_stop`, and
-  when `[DONE]` arrives with no `finish_reason` chunk, always as a
-  `content_block_delta` before the block is closed, while text held inside a
-  thinking block stays dropped and the stop reason of the stream is left
-  unchanged. When `message_stop` arrives before `content_block_stop`, the
-  held-back text of every block is delivered and that block is closed before
-  the message terminal, and the Anthropic passthrough frames of the
-  OpenAI-protocol route use the same handling. The flushed text travels under
-  a private extension key, so a raw upstream stop frame that carries a
-  top-level `text` field is forwarded unchanged and is never turned into
-  visible assistant text.
+  dropping it: it is flushed at `finish_reason`, at `content_block_stop`,
+  when `[DONE]` arrives with no `finish_reason` chunk, and on clean EOF,
+  always as a `content_block_delta` before the block is closed, while text
+  held inside a thinking block stays dropped and the stop reason of the
+  stream is left unchanged. When `message_stop` arrives before
+  `content_block_stop`, the held-back text of every block is delivered and
+  that block is closed before the message terminal, and the Anthropic
+  passthrough frames of the OpenAI-protocol route use the same handling.
+  The flushed text travels in out-of-band `FrameFlush` metadata separate from
+  the JSON payload (with SSE `event:` fallback when JSON `type` is absent),
+  so a raw upstream stop frame that carries a `text` or extension field is
+  forwarded unchanged and is never turned into visible assistant text.
 - Estimated the output tokens of an OpenAI-protocol stream from the original
   upstream chunk when the provider reports no usage, so a transformer that
   strips reasoning no longer zeroes the estimate.

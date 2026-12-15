@@ -277,14 +277,38 @@ async fn anthropic_message_stop_flushes_and_closes_pending_blocks() {
         "a block lost its held-back text: {body}"
     );
     let events = anthropic_events(&body);
-    let stops: Vec<&serde_json::Value> = events
+    let delta0_pos = events
         .iter()
-        .filter(|(event, _)| event == "content_block_stop")
-        .map(|(_, data)| data)
-        .collect();
-    assert_eq!(stops.len(), 2, "every flushed block must be closed: {body}");
-    assert_eq!(stops[0]["index"], 0);
-    assert_eq!(stops[1]["index"], 1);
+        .position(|(event, data)| {
+            event == "content_block_delta" && data["index"] == 0 && data["delta"]["text"] == "<thi"
+        })
+        .expect("block 0 flushed delta missing");
+    let stop0_pos = events
+        .iter()
+        .position(|(event, data)| event == "content_block_stop" && data["index"] == 0)
+        .expect("block 0 stop missing");
+    let delta1_pos = events
+        .iter()
+        .position(|(event, data)| {
+            event == "content_block_delta" && data["index"] == 1 && data["delta"]["text"] == "<th"
+        })
+        .expect("block 1 flushed delta missing");
+    let stop1_pos = events
+        .iter()
+        .position(|(event, data)| event == "content_block_stop" && data["index"] == 1)
+        .expect("block 1 stop missing");
+    assert!(
+        delta0_pos < stop0_pos,
+        "block 0 delta must precede its stop: {body}"
+    );
+    assert!(
+        delta1_pos < stop1_pos,
+        "block 1 delta must precede its stop: {body}"
+    );
+    assert!(
+        stop0_pos < stop1_pos,
+        "blocks must close in index order: {body}"
+    );
     assert_eq!(
         events.last().unwrap().0,
         "message_stop",
@@ -294,6 +318,49 @@ async fn anthropic_message_stop_flushes_and_closes_pending_blocks() {
         !body.contains("_ccr_flushed"),
         "the private flush key leaked to the client: {body}"
     );
+}
+
+#[tokio::test]
+async fn anthropic_header_only_event_types_strip_and_flush_text() {
+    let payload = concat!(
+        "event: content_block_delta\n",
+        "data: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello <think>secret</think><thi\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"index\":0}\n\n"
+    );
+    let body = run_anthropic_stream(
+        TransformerChain::new().with_transformer(std::sync::Arc::new(
+            crate::transformer::ThinkTagTransformer::default(),
+        )),
+        payload,
+    )
+    .await;
+
+    assert_eq!(anthropic_text_deltas(&body), vec!["hello ", "<thi"]);
+    assert!(!body.contains("secret"));
+}
+
+#[tokio::test]
+async fn anthropic_spoofed_flushed_key_with_identity_transformer_is_ignored() {
+    let payload = concat!(
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0,\"_ccr_flushed_text\":\"spoof\",\"text\":\"ext\"}\n\n"
+    );
+    let body = run_anthropic_stream(
+        TransformerChain::new().with_transformer(std::sync::Arc::new(
+            crate::transform::GlmTransformer::default(),
+        )),
+        payload,
+    )
+    .await;
+
+    assert!(
+        anthropic_text_deltas(&body).is_empty(),
+        "spoofed flush key emitted assistant text: {body}"
+    );
+    let events = anthropic_events(&body);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].1["text"], "ext");
 }
 
 /// A transformer whose output the stream validator rejects.
