@@ -527,3 +527,143 @@ mod tool_argument_tests {
         );
     }
 }
+
+mod truncation_tests {
+    use super::*;
+
+    fn data_events(output: &str) -> Vec<serde_json::Value> {
+        output
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str(data).ok())
+            .collect()
+    }
+
+    fn terminal_event<'a>(
+        events: &'a [serde_json::Value],
+        event_type: &str,
+    ) -> Option<&'a serde_json::Value> {
+        events.iter().find(|event| event["type"] == event_type)
+    }
+
+    fn push(converter: &mut ResponsesStreamConverter, frame: serde_json::Value) -> String {
+        converter.push_frame(None, &frame.to_string())
+    }
+
+    fn assert_incomplete_reason(output: &str, reason: &str) {
+        let events = data_events(output);
+        let incomplete =
+            terminal_event(&events, "response.incomplete").expect("stream must end incomplete");
+        assert_eq!(incomplete["response"]["status"], "incomplete");
+        assert_eq!(
+            incomplete["response"]["incomplete_details"]["reason"],
+            reason
+        );
+    }
+
+    #[test]
+    fn openai_length_finish_reason_maps_to_incomplete_max_output_tokens() {
+        let mut converter = ResponsesStreamConverter::new(None);
+        converter.push_frame(
+            None,
+            &serde_json::json!({
+                "id": "resp_len",
+                "choices": [{"delta": {"content": "hi"}, "finish_reason": "length"}]
+            })
+            .to_string(),
+        );
+        assert_incomplete_reason(&converter.finish(), "max_output_tokens");
+    }
+
+    #[test]
+    fn openai_content_filter_finish_reason_maps_to_incomplete_content_filter() {
+        let mut converter = ResponsesStreamConverter::new(None);
+        converter.push_frame(
+            None,
+            &serde_json::json!({
+                "id": "resp_filter",
+                "choices": [{"delta": {}, "finish_reason": "content_filter"}]
+            })
+            .to_string(),
+        );
+        assert_incomplete_reason(&converter.finish(), "content_filter");
+    }
+
+    #[test]
+    fn anthropic_max_tokens_stop_reason_maps_to_incomplete_max_output_tokens() {
+        let mut converter = ResponsesStreamConverter::new(None);
+        converter.push_frame(
+            None,
+            &serde_json::json!({
+                "type": "message_start",
+                "message": {"id": "msg_max", "model": "claude", "usage": {}}
+            })
+            .to_string(),
+        );
+        converter.push_frame(
+            Some("message_delta"),
+            &serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "max_tokens"},
+                "usage": {"output_tokens": 4}
+            })
+            .to_string(),
+        );
+        assert_incomplete_reason(&converter.finish(), "max_output_tokens");
+    }
+
+    #[test]
+    fn anthropic_refusal_stop_reason_maps_to_incomplete_content_filter() {
+        let mut converter = ResponsesStreamConverter::new(None);
+        converter.push_frame(
+            Some("message_delta"),
+            &serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "refusal"}
+            })
+            .to_string(),
+        );
+        assert_incomplete_reason(&converter.finish(), "content_filter");
+    }
+
+    #[test]
+    fn anthropic_error_frame_fails_and_finish_does_not_complete() {
+        let mut converter = ResponsesStreamConverter::new(None);
+        let mut output = push(
+            &mut converter,
+            serde_json::json!({
+                "type": "error",
+                "error": {"type": "overloaded_error", "message": "upstream overloaded"}
+            }),
+        );
+        output.push_str(&converter.finish());
+        let events = data_events(&output);
+        let failed = terminal_event(&events, "response.failed")
+            .expect("error frame must emit response.failed");
+        assert_eq!(failed["response"]["status"], "failed");
+        assert_eq!(
+            failed["response"]["error"]["message"],
+            "upstream overloaded"
+        );
+        assert_eq!(failed["response"]["error"]["code"], "overloaded_error");
+        assert!(events.iter().all(|e| e["type"] != "response.completed"));
+    }
+
+    #[test]
+    fn openai_error_chunk_fails_when_choices_are_absent() {
+        let mut converter = ResponsesStreamConverter::new(None);
+        let mut output = push(
+            &mut converter,
+            serde_json::json!({
+                "error": {"code": "server_error", "message": "backend exploded"}
+            }),
+        );
+        output.push_str(&converter.finish());
+        let events = data_events(&output);
+        let failed = terminal_event(&events, "response.failed")
+            .expect("error chunk must emit response.failed");
+        assert_eq!(failed["response"]["error"]["message"], "backend exploded");
+        assert_eq!(failed["response"]["error"]["code"], "server_error");
+        assert!(events.iter().all(|e| e["type"] != "response.completed"));
+    }
+}

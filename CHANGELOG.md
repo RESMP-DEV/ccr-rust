@@ -13,6 +13,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Hardened `/v1/responses` streaming and provider error translation:
+  non-200 HTTP responses (including `429`) are preserved before streaming,
+  incomplete stop reasons map to `response.incomplete`, Anthropic error frames
+  map to `response.failed`, and mid-stream upstream reads emit a structured SSE
+  error and close cleanly.
+  A mid-stream upstream read error in the OpenAI-compatible chat streaming
+  translation no longer emits a `data: [DONE]` terminal, so clients do not
+  read the truncated, errored stream as a normal completion, and the
+  client-visible SSE error frame now carries the fixed generic message
+  `upstream stream read error` instead of the raw transport error text, which
+  could disclose internal upstream URL or host details; the full error is
+  logged server-side.
+
+- MiniMax transport-corruption detection now matches all four observed
+  spellings of the provider delimiter: with and without the `U+200B`
+  zero-width marker, in the full form and in the truncated head form. A
+  delimiter only counts as corruption when it is transport-shaped (the whole
+  frame is the artifact, the marker carries its zero-width marker, or the
+  marker is glued to transport-artifact characters such as quotes and
+  brackets), so an assistant message that merely mentions the delimiter in
+  technical prose is no longer discarded. The rule applies to
+  assistant-history request sanitization, non-streaming response content, and
+  stream text deltas. Detection is per frame because the transformer is
+  stateless, so a delimiter split across two consecutive stream deltas is not
+  recognised.
+
 - Fixed the streaming think-tag parse position, the fallback of a rejected
   streaming frame, and the per-stream state snapshots:
   - `ThinkTagTransformer` now emits the visible text that precedes a `<`

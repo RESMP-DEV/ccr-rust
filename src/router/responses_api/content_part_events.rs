@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use super::ResponseOutputItemIdentity;
+use super::{map_openai_usage_to_responses_usage, ResponseOutputItemIdentity};
 
 fn append_event(output: &mut String, event_type: &str, event: serde_json::Value) {
     output.push_str("event: ");
@@ -75,4 +75,92 @@ pub(super) fn append_content_part_done(
             .unwrap_or_else(|| content_part(content_type, completed_content));
         append_event(output, "response.content_part.done", event);
     }
+}
+
+pub(super) fn append_output_item_done(
+    output: &mut String,
+    output_index: usize,
+    item: &serde_json::Value,
+) {
+    append_event(
+        output,
+        "response.output_item.done",
+        serde_json::json!({
+            "type": "response.output_item.done",
+            "output_index": output_index,
+            "item": item
+        }),
+    );
+}
+
+pub(super) fn anthropic_usage_to_responses_usage(usage: &serde_json::Value) -> serde_json::Value {
+    let input_tokens = usage
+        .get("input_tokens")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let output_tokens = usage
+        .get("output_tokens")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let cached_tokens = usage
+        .get("cache_read_input_tokens")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let reasoning_tokens = usage
+        .get("reasoning_tokens")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    map_openai_usage_to_responses_usage(&serde_json::json!({
+        "prompt_tokens": input_tokens,
+        "completion_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "prompt_tokens_details": {"cached_tokens": cached_tokens},
+        "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}
+    }))
+}
+
+pub(super) fn merge_anthropic_usage(
+    current: &serde_json::Value,
+    update: &serde_json::Value,
+) -> serde_json::Value {
+    let input_tokens = update
+        .get("input_tokens")
+        .and_then(|value| value.as_u64())
+        .or_else(|| current.get("input_tokens").and_then(|value| value.as_u64()))
+        .unwrap_or(0);
+    let output_tokens = update
+        .get("output_tokens")
+        .and_then(|value| value.as_u64())
+        .or_else(|| {
+            current
+                .get("output_tokens")
+                .and_then(|value| value.as_u64())
+        })
+        .unwrap_or(0);
+    let cached_tokens = update
+        .get("cache_read_input_tokens")
+        .and_then(|value| value.as_u64())
+        .or_else(|| {
+            current
+                .get("input_tokens_details")
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(|value| value.as_u64())
+        })
+        .unwrap_or(0);
+    let reasoning_tokens = update
+        .get("reasoning_tokens")
+        .and_then(|value| value.as_u64())
+        .or_else(|| {
+            current
+                .get("output_tokens_details")
+                .and_then(|details| details.get("reasoning_tokens"))
+                .and_then(|value| value.as_u64())
+        })
+        .unwrap_or(0);
+    anthropic_usage_to_responses_usage(&serde_json::json!({
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_input_tokens": cached_tokens,
+        "reasoning_tokens": reasoning_tokens
+    }))
 }

@@ -1129,47 +1129,13 @@ async fn convert_openai_stream_response_to_responses(response: Response) -> Resp
         .map(|response| response.0.clone());
 
     if parts.status != StatusCode::OK {
-        // Exhausted-tier rate limits are an HTTP contract, not a successful SSE
-        // stream. Preserve the synthesized status, headers, and structured body
-        // so Responses clients can apply their normal retry policy.
-        if parts.status == StatusCode::TOO_MANY_REQUESTS {
-            return Response::from_parts(parts, body);
-        }
-
-        let body_bytes = match to_bytes(body, body_budget).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                error!("Failed to read OpenAI stream error body: {}", err);
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({"error": "Failed to read upstream stream"})),
-                )
-                    .into_response();
-            }
-        };
-        let mut output = String::new();
-        let error_text = String::from_utf8_lossy(&body_bytes).to_string();
-        let failed_event = serde_json::json!({
-            "type": "response.failed",
-            "response": {
-                "id": "resp_failed",
-                "object": "response",
-                "status": "failed",
-                "error": {
-                    "message": error_text,
-                    "code": "upstream_error"
-                }
-            }
-        });
-        output.push_str("event: response.failed\ndata: ");
-        output.push_str(&failed_event.to_string());
-        output.push_str("\n\n");
-        parts.status = StatusCode::OK;
-        parts.headers.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("text/event-stream"),
+        // A non-200 upstream status is an HTTP contract, not a successful SSE
+        // stream. Preserve the status, headers, and body verbatim so Responses
+        // clients apply their normal retry and backoff policy.
+        return super::types::reattach_request_guard(
+            Response::from_parts(parts, body),
+            request_guard,
         );
-        return Response::from_parts(parts, Body::from(output));
     }
 
     if let Some(content_encoding) = parts.headers.get(axum::http::header::CONTENT_ENCODING) {
