@@ -197,7 +197,13 @@ Per run:
   with commas, so the header for two routes reads
   `zai,glm-5.4,minimax,MiniMax-M3.1-Flash`. The header is only set on a
   terminal 429, so an empty list means no terminal rate limit, not that no
-  tier was rate limited during the request.
+  tier was rate limited during the request. It names only routes that were
+  actually rate limited: admission-deferred routes are reported separately in
+  `x-ccr-deferred-tiers`, and the union of both is in
+  `x-ccr-exhausted-tiers`.
+- A terminal failure also carries `x-ccr-served-route`, the full route the
+  request reached last, so a failed request can be attributed to the backend
+  that was tried before the cascade ended.
 
 Per route, `summary.tier_provenance` holds:
 

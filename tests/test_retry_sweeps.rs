@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use support::skip_if_localhost_bind_unavailable;
-use tokio::sync::Notify;
+use support::spawn_blocking_upstream;
 use tower::ServiceExt;
 mod support;
 
@@ -61,41 +61,6 @@ async fn spawn_flaky_upstream(failures: usize, failure_status: u16) -> (String, 
     );
     let url = support::spawn_upstream(app).await;
     (url, hits)
-}
-
-/// Upstream that holds its first request open until released, then answers.
-/// The `started` notification fires once the request is genuinely in flight.
-async fn spawn_blocking_upstream() -> (String, Arc<Notify>, Arc<Notify>) {
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let handler_started = started.clone();
-    let handler_release = release.clone();
-    let app = Router::new().route(
-        "/chat/completions",
-        post(move || {
-            let started = handler_started.clone();
-            let release = handler_release.clone();
-            async move {
-                started.notify_one();
-                release.notified().await;
-                axum::Json(json!({
-                    "id": "resp_blocked",
-                    "object": "chat.completion",
-                    "created": 1234567890,
-                    "model": "test-model",
-                    "choices": [{
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "released"},
-                        "finish_reason": "stop"
-                    }],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1}
-                }))
-                .into_response()
-            }
-        }),
-    );
-    let url = support::spawn_upstream(app).await;
-    (url, started, release)
 }
 
 /// Upstream that always answers 429 with a Retry-After header.
@@ -518,8 +483,16 @@ async fn admission_deferral_ignores_another_tier_retry_after() {
     let (first_status, _) = first.await.unwrap();
 
     assert_eq!(first_status, StatusCode::OK);
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["error"]["code"], "service_unavailable");
+    // Admission deferral is a rate-limit-shaped signal: the terminal
+    // response is the synthesized 429, not a generic 503.
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "rate_limited");
+    let reasons: Vec<&str> = body["error"]["details"]
+        .as_array()
+        .map(|d| d.iter().filter_map(|e| e["reason"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(reasons.contains(&"rate_limited"));
+    assert!(reasons.contains(&"admission_deferred"));
     assert_eq!(limited_hits.load(Ordering::SeqCst), 1);
     assert!(
         elapsed < std::time::Duration::from_millis(1500),

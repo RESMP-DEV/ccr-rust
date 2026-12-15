@@ -2,8 +2,8 @@
 use super::super::types::*;
 use super::{pump_sse_stream, send_sse_payload, send_stream_timeout_error, BoxByteStream, SsePump};
 use crate::metrics::{
-    record_cost, record_throughput, record_ttft, record_usage, verify_token_usage,
-    ActiveStreamGuard,
+    record_cost, record_stream_terminal, record_throughput, record_ttft, record_usage,
+    verify_token_usage, ActiveStreamGuard,
 };
 use crate::sse::{SseFrame, StreamVerifyCtx};
 use crate::transformer::{FrameFlush, TransformerChain};
@@ -14,7 +14,6 @@ use bytes::Bytes;
 use futures::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::warn;
-
 /// Stream Anthropic protocol response with token tracking.
 ///
 /// Parses Anthropic SSE events (`message_delta` with usage) to track tokens.
@@ -31,9 +30,9 @@ pub async fn stream_anthropic_response_with_tracking(
     let local_estimate = verify_ctx.local_estimate;
     let pricing = verify_ctx.pricing;
     let served_model = verify_ctx.served_model.clone();
+    let frontend = verify_ctx.frontend;
     let active_stream_guard = ActiveStreamGuard::from_current_scope();
     let completion = crate::sse::take_stream_completion(verify_ctx.circuit_attempt.take());
-
     tokio::spawn(async move {
         let _active_stream_guard = active_stream_guard;
         let mut stream = byte_stream;
@@ -80,14 +79,9 @@ pub async fn stream_anthropic_response_with_tracking(
                 saw_message_stop |= frame.event.as_deref() == Some("message_stop")
                     && stop_payload_valid
                     || event_kind.as_deref() == Some("message_stop");
-
-                // Parse Anthropic SSE events to extract usage.
-                // message_start reports usage under
-                // `message.usage` (input plus cache splits);
-                // message_delta reports a top-level `usage`
-                // (cumulative output, and input or cache fields
-                // on some providers). Positive values win so a
-                // later event never zeroes an earlier report.
+                // Parse usage: message_start uses `message.usage`, while
+                // message_delta uses top-level `usage` (with cache splits on
+                // some providers). Positive values win.
                 if let Some(event) = parsed_event.as_ref() {
                     let usage_sources = [
                         event.get("usage"),
@@ -124,7 +118,6 @@ pub async fn stream_anthropic_response_with_tracking(
                             crate::router::usage_metrics::anthropic_reasoning_tokens(usage);
                         reasoning_tokens = reasoning_tokens.max(reported);
                     }
-
                     // Also track content length for estimation fallback
                     for field in ["delta", "content_block"] {
                         if let Some(text) = event
@@ -204,11 +197,15 @@ pub async fn stream_anthropic_response_with_tracking(
             if let Some(c) = pump.completion.take() {
                 c.finish_timeout();
             }
+            record_stream_terminal(&tier_name, frontend, pump.terminal_outcome);
             send_stream_timeout_error(&tx, &tier_name, idle_timeout).await;
             return;
         }
 
         pump.upstream_completed_cleanly &= saw_message_stop;
+        if pump.upstream_completed_cleanly {
+            pump.terminal_outcome = "clean_end";
+        }
 
         // Anthropic-style usage reports the uncached prompt slice in
         // input_tokens with cache reads and writes as separate fields.
@@ -303,6 +300,7 @@ pub async fn stream_anthropic_response_with_tracking(
         if let Some(c) = pump.completion.take() {
             c.finish(pump.upstream_completed_cleanly);
         }
+        record_stream_terminal(&tier_name, frontend, pump.terminal_outcome);
     });
 
     let body = Body::from_stream(ReceiverStream::new(rx));

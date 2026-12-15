@@ -89,6 +89,7 @@ pub(super) struct TryRequestArgs<'a> {
     pub(super) circuit_attempt: CircuitAttempt,
     pub(super) thought_signatures: Arc<super::ThoughtSignatureCache>,
     pub(super) admission_permit: crate::admission::AdmissionPermit,
+    pub(super) frontend: crate::frontend::FrontendType,
     pub(super) debug_capture: Option<Arc<DebugCapture>>,
     /// Render refusal-only Responses results as text for native Anthropic clients.
     pub(super) render_refusal_as_anthropic_text: bool,
@@ -259,6 +260,7 @@ pub(super) async fn dispatch_attempt<'a, 'b>(
             circuit_attempt: params.circuit_attempt,
             thought_signatures: params.state.thought_signatures.clone(),
             admission_permit: params.admission_permit,
+            frontend: params.telemetry_frontend,
             debug_capture: params.state.debug_capture.clone(),
             render_refusal_as_anthropic_text: params.frontend
                 == crate::frontend::FrontendType::ClaudeCode,
@@ -337,6 +339,7 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
         circuit_attempt,
         thought_signatures,
         admission_permit,
+        frontend,
         debug_capture,
         render_refusal_as_anthropic_text,
         workload,
@@ -404,6 +407,7 @@ pub(super) async fn try_request(args: TryRequestArgs<'_>) -> Result<Response, Tr
         circuit_attempt,
         thought_signatures,
         admission_permit,
+        frontend,
         chain,
         debug_capture,
         render_refusal_as_anthropic_text,
@@ -438,6 +442,7 @@ pub(super) struct TryRequestProtocolArgs<'a> {
     pub(super) circuit_attempt: CircuitAttempt,
     pub(super) thought_signatures: Arc<super::ThoughtSignatureCache>,
     pub(super) admission_permit: crate::admission::AdmissionPermit,
+    pub(super) frontend: crate::frontend::FrontendType,
     pub(super) chain: TransformerChain,
     pub(super) debug_capture: Option<Arc<DebugCapture>>,
     pub(super) render_refusal_as_anthropic_text: bool,
@@ -697,6 +702,7 @@ pub(super) async fn try_request_via_openai_protocol(
         circuit_attempt,
         thought_signatures,
         admission_permit,
+        frontend,
         chain,
         debug_capture,
         render_refusal_as_anthropic_text,
@@ -814,9 +820,9 @@ pub(super) async fn try_request_via_openai_protocol(
         .await;
 
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            record_rate_limit_hit(ratelimit_key);
+            record_rate_limit_hit(tier_name);
             ratelimit_tracker.record_429(ratelimit_key, retry_after);
-            record_rate_limit_backoff(ratelimit_key);
+            record_rate_limit_backoff(tier_name);
 
             return Err(TryRequestError::RateLimited(retry_after));
         }
@@ -871,6 +877,7 @@ pub(super) async fn try_request_via_openai_protocol(
 
         let ctx = StreamVerifyCtx {
             tier_name: tier_name.to_string(),
+            frontend,
             served_model: model_name.to_string(),
             ratelimit_key: ratelimit_key.to_string(),
             ratelimit_generation,
@@ -1160,6 +1167,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
         circuit_attempt,
         thought_signatures: _,
         admission_permit,
+        frontend,
         chain,
         debug_capture,
         render_refusal_as_anthropic_text: _,
@@ -1275,9 +1283,9 @@ pub(super) async fn try_request_via_anthropic_protocol(
 
         // For 429 rate limit, pass through to let coordinator/client handle routing
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            record_rate_limit_hit(ratelimit_key);
+            record_rate_limit_hit(tier_name);
             ratelimit_tracker.record_429(ratelimit_key, retry_after);
-            record_rate_limit_backoff(ratelimit_key);
+            record_rate_limit_backoff(tier_name);
 
             return Err(TryRequestError::RateLimited(retry_after));
         }
@@ -1325,6 +1333,7 @@ pub(super) async fn try_request_via_anthropic_protocol(
 
         let ctx = StreamVerifyCtx {
             tier_name: tier_name.to_string(),
+            frontend,
             served_model: model_name.to_string(),
             ratelimit_key: ratelimit_key.to_string(),
             ratelimit_generation,

@@ -256,6 +256,7 @@ fn rejected_status_code(code: &str) -> u16 {
 fn embedded_error_to_try_error(
     code: &str,
     msg: &str,
+    tier_name: &str,
     context_label: &str,
     retry_after_hint: Option<Duration>,
     ratelimit_ctx: Option<(&str, &RateLimitTracker)>,
@@ -264,9 +265,9 @@ fn embedded_error_to_try_error(
         EmbeddedErrorClass::RateLimited { retry_after } => {
             let effective_retry_after = retry_after.or(retry_after_hint);
             if let Some((ratelimit_key, tracker)) = ratelimit_ctx {
-                record_rate_limit_hit(ratelimit_key);
+                record_rate_limit_hit(tier_name);
                 tracker.record_429(ratelimit_key, effective_retry_after);
-                record_rate_limit_backoff(ratelimit_key);
+                record_rate_limit_backoff(tier_name);
             }
             TryRequestError::RateLimited(effective_retry_after)
         }
@@ -299,6 +300,7 @@ pub(super) fn check_body_for_embedded_error(
             return Err(embedded_error_to_try_error(
                 &code,
                 &msg,
+                tier_name,
                 "200 body",
                 None,
                 ratelimit_ctx,
@@ -377,6 +379,7 @@ pub(super) async fn peek_until_semantic_commit(
                             return Err(embedded_error_to_try_error(
                                 &code,
                                 &msg,
+                                tier_name,
                                 "200 stream",
                                 retry_after_hint,
                                 Some((ratelimit_key, ratelimit_tracker)),
@@ -417,6 +420,7 @@ pub(super) async fn peek_until_semantic_commit(
                         return Err(embedded_error_to_try_error(
                             &code,
                             &msg,
+                            tier_name,
                             "200 stream",
                             retry_after_hint,
                             Some((ratelimit_key, ratelimit_tracker)),
@@ -501,6 +505,7 @@ fn evaluate_sse_frame(
                 return Err(embedded_error_to_try_error(
                     &code,
                     &msg,
+                    tier_name,
                     "200 stream",
                     retry_after_hint,
                     ratelimit_ctx,
@@ -519,6 +524,7 @@ fn evaluate_sse_frame(
         return Err(embedded_error_to_try_error(
             &code,
             &msg,
+            tier_name,
             "200 stream",
             retry_after_hint,
             ratelimit_ctx,
@@ -546,6 +552,7 @@ fn evaluate_sse_frame(
         return Err(embedded_error_to_try_error(
             code,
             msg,
+            tier_name,
             "200 stream",
             retry_after_hint,
             ratelimit_ctx,

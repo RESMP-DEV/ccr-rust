@@ -123,6 +123,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     content is still trimmed as before.
 
 
+- Fixed router resilience and observability in `src/router/mod.rs`:
+  - Admission deferral is now rate-limit-shaped: terminal exhaustion with only
+    429s and/or deferred tiers synthesizes `429 Too Many Requests` with a
+    `Retry-After` floor (>= 1s) instead of masking exhaustion behind `503`;
+    pure `401`/`402`/`404` cascades still surface `503`.
+  - Open `EndpointAuthOrMissing` (`401`/`402`/`404`) circuits are skipped
+    silently without fail-open hammering and without suppressing terminal 429
+    synthesis (`CircuitBreaker::is_endpoint_auth_or_missing_open`).
+  - Fast deterministic rejections (`401`-`404`) and `429`s disarm the attempt
+    latency timer instead of recording a full-timeout failure EWMA sample.
+  - The synchronous tiktoken BPE request-token estimation moved into
+    `spawn_blocking`, and per-tier pre-request audits reuse the cached
+    component estimate instead of re-running BPE per tier.
+  - Every response carries `x-ccr-request-id`; successes also carry
+    `x-ccr-served-route` (`provider,model`); logs include the request id and
+    optional `x-ccr-worker-run-id` inbound header.
+  - Terminal failures now name the route the request reached last in
+    `x-ccr-served-route` as well: the synthesized 429, the fail-mode plugin
+    rejection, and the exhausted-cascade 503.
+  - The terminal 429/503 `details` array uses one field vocabulary for every
+    entry: `route` (the full `provider,model` route), `tier_name` (the
+    configured display name), `reason`, and `retry_after_ms` for rate-limited
+    routes.
+  - The provenance headers now separate the two unavailable reasons:
+    `x-ccr-rate-limited-tiers` names only true 429 routes, the new
+    `x-ccr-deferred-tiers` names the admission-deferred routes, and the new
+    `x-ccr-exhausted-tiers` names the union.
+  - A cascade that failed for mixed reasons (one tier 429, another 500) still
+    returns 503, and now keeps the rate-limit breakdown in `details` instead
+    of dropping it.
+  - Request-token estimation skips every base64 `data:` URI, not only
+    `data:image/` payloads, so binary attachments (PDF, video, audio) no
+    longer cost a full BPE pass.
+  - Terminal response contracts were tightened in `src/router/terminal.rs`:
+    `x-ccr-rate-limited-tiers` and `x-ccr-deferred-tiers` are now omitted
+    when no route was observed for that reason, instead of publishing an
+    empty list; `x-ccr-exhausted-tiers` remains the always-present union.
+    Admission-deferred `details` entries carry the same
+    `retry_after_ms: null` field as rate-limited entries, so clients can
+    parse the array without branching on the reason. A strict-model refusal
+    (503, `strict_model_unavailable`) now reports `type: "api_error"`,
+    while a generic exhausted cascade keeps `type: "server_error"`.
+
 - Fixed three Kilo review findings on the local delegation docs:
   `docs/worker-inspection.md` now requires a non-zero `--print-timeout` for
   judgment-tier `agy` calls (never `0`/`0s`, which waits indefinitely) and the

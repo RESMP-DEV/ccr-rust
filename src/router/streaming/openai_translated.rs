@@ -10,8 +10,8 @@ use super::{
     BoxByteStream, SsePump,
 };
 use crate::metrics::{
-    record_cost, record_throughput, record_ttft, record_usage, verify_token_usage,
-    ActiveStreamGuard,
+    record_cost, record_stream_terminal, record_throughput, record_ttft, record_usage,
+    verify_token_usage, ActiveStreamGuard,
 };
 use crate::sse::{SseFrame, StreamVerifyCtx};
 use crate::transformer::TransformerChain;
@@ -22,16 +22,11 @@ use bytes::Bytes;
 use futures::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::debug;
-
 // ============================================================================
 // Streaming Response Translation
 // ============================================================================
-
-/// Close every open content block and report truncated tool arguments.
-///
-/// Returns true when at least one tool block had invalid arguments. The
-/// caller uses that outcome to decide whether the message may report a
-/// normal terminal and whether the attempt counts as a route success.
+/// Close open blocks, report truncated tool arguments, and return whether
+/// any invalid arguments prevent a normal terminal and route success.
 async fn close_translated_blocks(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     state: &mut StreamTranslationState,
@@ -41,7 +36,6 @@ async fn close_translated_blocks(
         let sse_data = format!("event: {}\ndata: {}\n\n", event.event_type, event_json);
         let _ = tx.send(Ok(Bytes::from(sse_data))).await;
     }
-
     let invalid_arguments = invalid_tool_arguments(state);
     for (index, arguments) in &invalid_arguments {
         let payload = serde_json::json!({
@@ -173,7 +167,6 @@ async fn send_translated_terminal_events(
     // Tool arguments that never formed valid JSON mean the message did not
     // complete normally, so the terminal never reports a mapped stop reason.
     let finish_reason = state.effective_finish_reason(has_invalid_arguments);
-
     for event in create_stream_stop_events(Some(usage), finish_reason) {
         let event_json = serde_json::to_string(&event).unwrap_or_default();
         let sse_data = format!("event: {}\ndata: {}\n\n", event.event_type, event_json);
@@ -181,7 +174,6 @@ async fn send_translated_terminal_events(
     }
     has_invalid_arguments
 }
-
 /// Stream response with OpenAI -> Anthropic translation.
 pub async fn stream_response_translated(
     byte_stream: BoxByteStream,
@@ -199,7 +191,6 @@ pub async fn stream_response_translated(
             .as_mut()
             .and_then(|ctx| ctx.circuit_attempt.take()),
     );
-
     tokio::spawn(async move {
         let _active_stream_guard = active_stream_guard;
         let mut stream = byte_stream;
@@ -215,6 +206,10 @@ pub async fn stream_response_translated(
             .as_ref()
             .map(|ctx| ctx.tier_name.clone())
             .unwrap_or_else(|| "unknown".to_string());
+        let frontend = verify_ctx
+            .as_ref()
+            .map(|ctx| ctx.frontend)
+            .unwrap_or(crate::frontend::FrontendType::Codex);
         let idle_timeout = verify_ctx
             .as_ref()
             .map(|ctx| ctx.stream_idle_timeout)
@@ -344,7 +339,6 @@ pub async fn stream_response_translated(
                             .and_then(|value| value.as_u64())
                             .or(reasoning_tokens);
                     }
-
                     let was_first = translation_state.is_first;
                     let events =
                         translate_stream_chunk_to_anthropic(&chunk, &mut translation_state);
@@ -353,7 +347,6 @@ pub async fn stream_response_translated(
                         first_token_time = Some(std::time::Instant::now());
                     }
                     last_token_time = Some(std::time::Instant::now());
-
                     for event in events {
                         // The chain already ran on the OpenAI chunk above,
                         // so the translated Anthropic event is forwarded
@@ -364,7 +357,6 @@ pub async fn stream_response_translated(
                             "event: {}\ndata: {}\n\n",
                             event.event_type, event_json
                         );
-
                         if !send_sse_payload(&tx, Bytes::from(sse_data), &mut pump).await {
                             if let Some(handle) = rollback.take() {
                                 handle.rollback();
@@ -431,10 +423,26 @@ pub async fn stream_response_translated(
         }
 
         if pump.ended_with_timeout {
+            if let Some(c) = pump.completion.take() {
+                c.finish_timeout();
+            }
+            // Record the timeout before sending on `tx`, which can block if
+            // the client stopped reading with a full buffer.
+            record_stream_terminal(&tier_name, frontend, pump.terminal_outcome);
             send_stream_timeout_error(&tx, &tier_name, idle_timeout).await;
+            // An idle timeout is not a clean completion: close the open
+            // content blocks and report truncated tool arguments, but do not
+            // emit a success-shaped `message_delta`/`message_stop` terminal,
+            // and do not record usage or route success for a stream that
+            // never finished.
+            close_translated_blocks(&tx, &mut translation_state).await;
+            return;
         }
 
         pump.upstream_completed_cleanly &= saw_openai_terminal;
+        if pump.upstream_completed_cleanly {
+            pump.terminal_outcome = "clean_end";
+        }
 
         // Send final stop events (estimate output from content if no usage reported)
         let resolved_output_tokens = if input_tokens > 0 || output_tokens > 0 {
@@ -461,19 +469,6 @@ pub async fn stream_response_translated(
             if usage.input_tokens == 0 && ctx.local_estimate > 0 {
                 usage.input_tokens = ctx.local_estimate;
             }
-        }
-
-        if pump.ended_with_timeout {
-            if let Some(c) = pump.completion.take() {
-                c.finish_timeout();
-            }
-            // An idle timeout is not a clean completion: close the open
-            // content blocks and report truncated tool arguments, but do not
-            // emit a success-shaped `message_delta`/`message_stop` terminal,
-            // and do not record usage or route success for a stream that
-            // never finished.
-            close_translated_blocks(&tx, &mut translation_state).await;
-            return;
         }
 
         let mut has_invalid_arguments = false;
@@ -564,6 +559,7 @@ pub async fn stream_response_translated(
         if let Some(c) = pump.completion.take() {
             c.finish_outcome(pump.upstream_completed_cleanly, has_invalid_arguments);
         }
+        record_stream_terminal(&tier_name, frontend, pump.terminal_outcome);
     });
 
     let body = Body::from_stream(ReceiverStream::new(rx));

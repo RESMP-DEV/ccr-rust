@@ -10,8 +10,15 @@ async fn plugin_rejection_response_names_the_plugin() {
         plugin: "redact-pii".to_string(),
         message: "plugin 'redact-pii': request stage timed out".to_string(),
     });
-    let response = plugin_rejected_response(error);
+    let response = plugin_rejected_response(error, Some("primary,m"));
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-ccr-served-route")
+            .and_then(|value| value.to_str().ok()),
+        Some("primary,m")
+    );
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();

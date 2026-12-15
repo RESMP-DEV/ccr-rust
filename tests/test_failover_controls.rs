@@ -441,15 +441,44 @@ async fn terminal_rate_limit_response_reports_tier_provenance() {
             .and_then(|value| value.to_str().ok()),
         Some("first,m,second,m")
     );
+    // The provenance headers separate true rate limits from admission
+    // deferrals, and the union is available under its own name.
+    assert_eq!(
+        response
+            .headers()
+            .get("x-ccr-exhausted-tiers")
+            .and_then(|value| value.to_str().ok()),
+        Some("first,m,second,m")
+    );
+    // The terminal failure names the route the request reached last.
+    assert_eq!(
+        response
+            .headers()
+            .get("x-ccr-served-route")
+            .and_then(|value| value.to_str().ok()),
+        Some("second,m")
+    );
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
     let payload: Value = serde_json::from_slice(&bytes).unwrap();
+    // Every detail entry uses the same field names: `route` is the full
+    // `provider,model` route and `tier_name` is the configured display name.
     assert_eq!(
         payload["error"]["details"],
         json!([
-            {"tier": "first,m", "reason": "rate_limited", "retry_after_ms": Value::Null},
-            {"tier": "second,m", "reason": "rate_limited", "retry_after_ms": Value::Null}
+            {
+                "route": "first,m",
+                "tier_name": "first",
+                "reason": "rate_limited",
+                "retry_after_ms": Value::Null
+            },
+            {
+                "route": "second,m",
+                "tier_name": "second",
+                "reason": "rate_limited",
+                "retry_after_ms": Value::Null
+            }
         ])
     );
     assert_eq!(first_hits.load(Ordering::SeqCst), 1);
@@ -471,7 +500,7 @@ async fn terminal_rate_limit_response_reports_tier_provenance() {
         .iter()
         .zip(["first,m", "second,m"])
     {
-        assert_eq!(detail["tier"], route);
+        assert_eq!(detail["route"], route);
         assert_eq!(detail["reason"], "rate_limited");
         assert!(
             detail["retry_after_ms"]

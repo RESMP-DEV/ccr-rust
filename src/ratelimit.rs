@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-use lazy_static::lazy_static;
 use parking_lot::RwLock;
-use prometheus::{register_counter_vec, CounterVec};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-
-lazy_static! {
-    static ref RATE_LIMIT_BACKOFFS_TOTAL: CounterVec = register_counter_vec!(
-        "ccr_rate_limit_backoffs_total",
-        "Total number of rate limit backoffs per tier",
-        &["tier"]
-    )
-    .unwrap();
-}
 
 /// A route whose most recent success is older than this (or that has never
 /// succeeded) is treated as starved. Coding-plan endpoints reject some
@@ -171,9 +160,6 @@ impl RateLimitTracker {
             retry_after = ?retry_after,
             "Rate limited, backing off"
         );
-
-        // Record to Prometheus metric
-        RATE_LIMIT_BACKOFFS_TOTAL.with_label_values(&[tier]).inc();
     }
 
     /// Success recording with overlap protection: clears the route's backoff
@@ -240,9 +226,5 @@ impl RateLimitTracker {
 
 /// Restore persisted backoff counters into Prometheus at startup.
 pub fn restore_rate_limit_backoff_counter(tier: &str, value: f64) {
-    if value > 0.0 {
-        RATE_LIMIT_BACKOFFS_TOTAL
-            .with_label_values(&[tier])
-            .inc_by(value);
-    }
+    crate::metrics::restore_rate_limit_backoff_counter(tier, value);
 }

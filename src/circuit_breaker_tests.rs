@@ -180,7 +180,7 @@ fn http_status_classification_covers_429_4xx_auth_and_5xx() {
 
 #[test]
 fn fail_open_selects_shortest_open_route_only_when_all_eligible_are_open() {
-    let (cb, t0) = (CircuitBreaker::new(), Instant::now());
+    let (cb, t0) = (fast_cb(15), Instant::now());
     let rl = crate::ratelimit::RateLimitTracker::new();
     let r0 = ("p0,m".to_string(), "t0".to_string());
     let r1 = ("p1,m".to_string(), "t1".to_string());
@@ -188,10 +188,10 @@ fn fail_open_selects_shortest_open_route_only_when_all_eligible_are_open() {
     let routes = [&r0, &r1, &r2];
     let mut rejected = HashSet::new();
 
-    cb.record_failure_at("p0,m", CircuitFailureKind::EndpointAuthOrMissing, t0);
+    cb.record_failure_at("p0,m", CircuitFailureKind::ConnectionOrTransport, t0);
     cb.record_failure_at(
         "p1,m",
-        CircuitFailureKind::EndpointAuthOrMissing,
+        CircuitFailureKind::ConnectionOrTransport,
         t0 + sec(5),
     );
     // p2,m is still closed -> do not fail open.
@@ -312,10 +312,10 @@ fn occupied_probe_does_not_block_fail_open_to_cooling_route() {
     let routes = [&r0, &r1];
     let rejected = HashSet::new();
 
-    cb.record_failure_at("p0,m", CircuitFailureKind::EndpointAuthOrMissing, t0);
+    cb.record_failure_at("p0,m", CircuitFailureKind::ConnectionOrTransport, t0);
     cb.record_failure_at(
         "p1,m",
-        CircuitFailureKind::EndpointAuthOrMissing,
+        CircuitFailureKind::ConnectionOrTransport,
         t0 + sec(12),
     );
     let _active_probe = cb.acquire_attempt_at("p0,m", t0 + sec(13)).unwrap();
@@ -346,4 +346,117 @@ fn context_window_flag_overrides_server_error_to_client_rejected() {
         classify_http_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR, true),
         Some(CircuitFailureKind::ClientRejected)
     );
+}
+
+fn config_with_mock_provider() -> crate::config::Config {
+    let raw = r#"{"Providers":[{"name":"mock","api_base_url":"http://localhost:9999/v1/chat/completions","api_key":"x","models":["m"]}],"Router":{"default":"mock,m","tiers":["mock,m"]}}"#;
+    let temp = tempfile::NamedTempFile::new().expect("temp config file");
+    std::fs::write(temp.path(), raw).expect("write config file");
+    crate::config::Config::from_file(temp.path().to_str().expect("config path"))
+        .expect("load Config from file")
+}
+
+#[test]
+fn fail_open_skips_endpoint_auth_or_missing_open_circuit() {
+    let (cb, t0) = (fast_cb(15), Instant::now());
+    let rl = crate::ratelimit::RateLimitTracker::new();
+    let auth = ("pauth,m".to_string(), "tauth".to_string());
+    let transient = ("ptr,m".to_string(), "ttr".to_string());
+    let routes = [&auth, &transient];
+    let mut rejected = HashSet::new();
+
+    // 402-style circuit opened first with a shorter remaining cooldown.
+    cb.record_failure_at("pauth,m", CircuitFailureKind::EndpointAuthOrMissing, t0);
+    cb.record_failure_at(
+        "ptr,m",
+        CircuitFailureKind::ConnectionOrTransport,
+        t0 + sec(9),
+    );
+
+    // Even though pauth,m has the shortest cooldown, only the transient route
+    // is a fail-open candidate.
+    assert_eq!(
+        cb.fail_open_candidate_at(&routes, &rejected, &rl, |_| true, t0 + sec(10)),
+        Some("ptr,m")
+    );
+
+    // Rejecting the transient route leaves only the 402-style circuit, so
+    // fail-open must report no candidate at all.
+    rejected.insert("ptr,m".to_string());
+    assert_eq!(
+        cb.fail_open_candidate_at(&routes, &rejected, &rl, |_| true, t0 + sec(10)),
+        None
+    );
+
+    // A rate-limited transient tier is likewise skipped, and the 402-style
+    // circuit must not be selected as a substitute.
+    let rejected = HashSet::new();
+    rl.record_429("ptr,m", Some(sec(30)));
+    assert_eq!(
+        cb.fail_open_candidate_at(&routes, &rejected, &rl, |_| true, t0 + sec(10)),
+        None
+    );
+}
+
+#[test]
+fn fail_open_acquisition_rejects_endpoint_auth_or_missing_route() {
+    let (cb, t0) = (fast_cb(10), Instant::now());
+    cb.record_failure_at("pauth,m", CircuitFailureKind::EndpointAuthOrMissing, t0);
+    cb.record_failure_at(
+        "ptr,m",
+        CircuitFailureKind::ConnectionOrTransport,
+        t0 + sec(1),
+    );
+
+    // A cooling 402-style circuit can never be acquired via fail-open.
+    assert!(cb
+        .acquire_fail_open_attempt_at("pauth,m", t0 + sec(2))
+        .is_err());
+
+    // A cooling transient circuit remains fail-open eligible.
+    let attempt = cb
+        .acquire_fail_open_attempt_at("ptr,m", t0 + sec(2))
+        .unwrap();
+    assert!(attempt.is_fail_open());
+    assert!(!attempt.is_probe());
+
+    // Once the 402-style circuit's cooldown expires, normal (non-fail-open)
+    // probing still applies through acquire_attempt.
+    let probe = cb.acquire_attempt_at("pauth,m", t0 + sec(11)).unwrap();
+    assert!(probe.is_probe());
+}
+
+#[test]
+fn fallback_acquisition_skips_endpoint_auth_or_missing_route() {
+    let (cb, t0) = (fast_cb(15), Instant::now());
+    let config = config_with_mock_provider();
+    let rl = crate::ratelimit::RateLimitTracker::new();
+    let auth = ("pauth,m".to_string(), "ta".to_string());
+    let transient = ("ptr,m".to_string(), "tt".to_string());
+    let rejected = HashSet::new();
+
+    cb.record_failure_at("pauth,m", CircuitFailureKind::EndpointAuthOrMissing, t0);
+    cb.record_failure_at(
+        "ptr,m",
+        CircuitFailureKind::ConnectionOrTransport,
+        t0 + sec(1),
+    );
+
+    // While both circuits cool, fallback skips the 402-style tier and
+    // fail-opens the transient tier.
+    let mut skipped = vec![(true, &auth), (true, &transient)];
+    let picked = cb
+        .acquire_fallback_attempt(&mut skipped, &rejected, &rl, &config)
+        .expect("fallback must pick the transient tier");
+    assert_eq!(picked.0 .0, "ptr,m");
+    assert!(picked.1.is_fail_open());
+
+    // With only the 402-style tier available, fallback returns nothing
+    // instead of hammering it on every sweep.
+    let (cb2, t1) = (fast_cb(15), Instant::now());
+    cb2.record_failure_at("pauth,m", CircuitFailureKind::EndpointAuthOrMissing, t1);
+    let mut skipped = vec![(true, &auth)];
+    assert!(cb2
+        .acquire_fallback_attempt(&mut skipped, &rejected, &rl, &config)
+        .is_none());
 }

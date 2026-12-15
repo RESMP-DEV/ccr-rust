@@ -64,6 +64,8 @@ pub(super) struct SsePump {
     pub completion: Option<StreamCompletionHook>,
     /// True when the stream ended on the idle timeout.
     pub ended_with_timeout: bool,
+    /// Bounded terminal classification recorded in `record_stream_terminal`.
+    pub terminal_outcome: &'static str,
 }
 
 impl SsePump {
@@ -79,6 +81,7 @@ impl SsePump {
             upstream_completed_cleanly: true,
             completion,
             ended_with_timeout: false,
+            terminal_outcome: "missing_terminal",
         }
     }
 }
@@ -118,6 +121,7 @@ async fn send_sse_payload_with_backpressure(
     }
     if tx.send(Ok(payload)).await.is_err() {
         pump.upstream_completed_cleanly = false;
+        pump.terminal_outcome = "client_disconnect";
         pump.completion = None;
         return false;
     }
@@ -165,7 +169,9 @@ macro_rules! pump_sse_stream {
                         "CCR stream idle timeout"
                     );
                     crate::metrics::record_failure(&$tier_name, "stream_idle_timeout");
+                    $pump.upstream_completed_cleanly = false;
                     $pump.ended_with_timeout = true;
+                    $pump.terminal_outcome = "stream_idle_timeout";
                     break;
                 }
                 chunk = $stream.next() => {
@@ -184,6 +190,8 @@ macro_rules! pump_sse_stream {
                         }
                         Err(e) => {
                             $pump.upstream_completed_cleanly = false;
+                            $pump.terminal_outcome = "stream_transport_error";
+                            crate::metrics::record_failure(&$tier_name, "stream_transport_error");
                             if let Some(c) = $pump.completion.take() {
                                 c.finish(false);
                             }
@@ -205,6 +213,7 @@ macro_rules! pump_sse_stream {
                 _ = $tx.closed() => {
                     tracing::debug!($disconnect_log);
                     $pump.upstream_completed_cleanly = false;
+                    $pump.terminal_outcome = "client_disconnect";
                     $pump.completion = None;
                     break;
                 }
