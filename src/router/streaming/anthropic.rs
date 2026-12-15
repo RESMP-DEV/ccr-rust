@@ -152,12 +152,27 @@ pub async fn stream_anthropic_response_with_tracking(
                         .is_some()
                 });
 
-                // Reconstruct SSE frame. `to_sse_string` prefixes every line
-                // of a multi-line payload with `data: `, so a recovered
-                // multi-line tool argument is not silently truncated.
+                // Reconstruct SSE frame. If a transformer flushed trailing
+                // pending text onto a stop event, emit it as a schema-valid
+                // content_block_delta before sending the clean stop frame.
+                let (flushed_delta, clean_frame) = split_flushed_anthropic_stop(&output_frame);
+                if let Some(delta_json) = flushed_delta {
+                    let delta_sse = SseFrame {
+                        event: Some("content_block_delta".to_string()),
+                        data: delta_json,
+                    }
+                    .to_sse_string();
+                    if !send_sse_payload(&tx, Bytes::from(delta_sse), &mut pump).await {
+                        break;
+                    }
+                }
+
+                // `to_sse_string` prefixes every line of a multi-line payload
+                // with `data: `, so a recovered multi-line tool argument is
+                // not silently truncated.
                 let sse_data = SseFrame {
                     event: frame.event.clone(),
-                    data: output_frame,
+                    data: clean_frame,
                 }
                 .to_sse_string();
 
@@ -492,4 +507,78 @@ pub(super) fn emit_anthropic_sse_events(
     events.push(format!("event: message_stop\ndata: {}\n\n", message_stop));
 
     events
+}
+
+/// Extract any flushed trailing `text` attached by a transformer to an
+/// Anthropic stop event, returning an optional `content_block_delta` JSON
+/// payload plus the stop event with the non-standard `"text"` key removed.
+pub(super) fn split_flushed_anthropic_stop(json_str: &str) -> (Option<String>, String) {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return (None, json_str.to_string());
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return (None, json_str.to_string());
+    };
+    let is_stop = matches!(
+        obj.get("type").and_then(serde_json::Value::as_str),
+        Some("content_block_stop" | "message_stop")
+    );
+    if !is_stop {
+        return (None, json_str.to_string());
+    }
+    let Some(flushed) = obj.remove("text") else {
+        return (None, json_str.to_string());
+    };
+    let delta = flushed
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            let index = obj
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            serde_json::json!({
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {
+                    "type": "text_delta",
+                    "text": text
+                }
+            })
+            .to_string()
+        });
+    let clean_stop = serde_json::to_string(&value).unwrap_or_else(|_| json_str.to_string());
+    (delta, clean_stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_flushed_anthropic_stop;
+
+    #[test]
+    fn split_flushed_anthropic_stop_emits_delta_and_cleans_stop_frame() {
+        let stop = serde_json::json!({
+            "type": "content_block_stop",
+            "index": 2,
+            "text": "<thi"
+        })
+        .to_string();
+
+        let (delta, clean) = split_flushed_anthropic_stop(&stop);
+        let delta_val: serde_json::Value =
+            serde_json::from_str(delta.as_deref().expect("delta should be emitted")).unwrap();
+        assert_eq!(
+            delta_val,
+            serde_json::json!({
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": {"type": "text_delta", "text": "<thi"}
+            })
+        );
+        let clean_val: serde_json::Value = serde_json::from_str(&clean).unwrap();
+        assert_eq!(
+            clean_val,
+            serde_json::json!({"type": "content_block_stop", "index": 2})
+        );
+    }
 }

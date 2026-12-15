@@ -217,8 +217,22 @@ pub async fn stream_response_translated(
                         let event_json = chain.apply_frame_str(&original_event, |frame| {
                             frame.get("type").is_some_and(serde_json::Value::is_string)
                         });
-                        let sse_data =
-                            format!("event: {}\ndata: {}\n\n", event.event_type, event_json);
+                        let (flushed_delta, clean_event_json) =
+                            super::anthropic::split_flushed_anthropic_stop(&event_json);
+                        if let Some(delta_json) = flushed_delta {
+                            let delta_sse = format!(
+                                "event: content_block_delta\ndata: {}\n\n",
+                                delta_json
+                            );
+                            if !send_sse_payload(&tx, Bytes::from(delta_sse), &mut pump).await {
+                                break;
+                            }
+                            forwarded = true;
+                        }
+                        let sse_data = format!(
+                            "event: {}\ndata: {}\n\n",
+                            event.event_type, clean_event_json
+                        );
 
                         if !send_sse_payload(&tx, Bytes::from(sse_data), &mut pump).await {
                             break;

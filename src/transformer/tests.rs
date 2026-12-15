@@ -1060,3 +1060,31 @@ fn thinktag_snapshot_covers_only_the_touched_stream() {
         "the state of an untouched stream was replaced by the snapshot"
     );
 }
+
+#[test]
+fn thinktag_snapshot_covers_anthropic_content_block_delta() {
+    let transformer = ThinkTagTransformer::default();
+    let delta_frame = serde_json::json!({
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": "<think>hidden"}
+    });
+
+    let snapshot = transformer
+        .snapshot_state(&delta_frame)
+        .expect("content_block_delta frames must be snapshotted");
+    transformer.transform_response(delta_frame).unwrap();
+    transformer.restore_state(snapshot);
+
+    let after_restore = transformer
+        .transform_response(serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "visible"}
+        }))
+        .unwrap();
+    assert_eq!(
+        after_restore["delta"]["text"], "visible",
+        "restoring the content_block_delta snapshot failed to revert in_think"
+    );
+}

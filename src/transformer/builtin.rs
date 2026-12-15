@@ -1001,7 +1001,7 @@ impl ThinkTagTransformer {
             .unwrap_or_default();
         if matches!(
             frame_type,
-            "text_delta" | "content_block_start" | "content_block_stop"
+            "content_block_delta" | "content_block_start" | "content_block_stop"
         ) {
             return vec![self.anthropic_key(frame.get("index").and_then(Value::as_u64))];
         }
