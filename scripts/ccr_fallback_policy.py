@@ -54,8 +54,7 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # returns as the scoped-worker primary and flat-rate cloud tier (~15-17x
     # more tokens per unit of MiniMax quota than M4), ahead of GLM-5.4;
     # GLM-5.3-Flash sits ahead of M3.1-Flash for main/auth/OCR overflow and
-    # right behind M3.1-Flash on workers; paid-per-query Gemini 4 Hydrogen is
-    # the last cloud fallback.
+    # right behind M3.1-Flash on workers.
     # 2026-12-09: the two dead seats left the chain. `zai-alt,glm-5.4` and
     # `local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4` are now
     # registered-not-routed; MACHINE_REGISTERED_NOT_ROUTED records the exact
@@ -103,16 +102,14 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # every attempt returned a rate limit instead of an answer. The provider
     # stays registered so a dated re-approval restores it without rewiring
     # credentials.
-    # 2026-12-02 user direction: Gemini 4 Hydrogen is the cheap, high-context
-    # cloud fallback. 2026-12-04 user direction: because Hydrogen is paid per
-    # query, it sits below all flat-rate cloud tiers as the last cloud fallback.
-    # 2026-12-09: with the dead local35 crawl-back gone, it is now the final
-    # fallback tier. Dynamic per-request reasoning_effort is left untouched;
-    # do not set force_reasoning_effort on this provider. The `gemini-4-neon`
-    # model is deliberately excluded for now because existing Neon utilization
-    # is already high. Evidence:
+    # 2026-12-02 user direction: Gemini 4 Hydrogen was the paid-per-query
+    # cloud fallback, placed below all flat-rate tiers on 2026-12-04 and
+    # made the final tier on 2026-12-09. Evidence:
     # evidence/google-gemini-fallback-baseline-20261202.md.
-    "gemini-api,gemini-4-hydrogen",
+    # 2026-12-14: gemini-api,gemini-4-hydrogen left the chain. Its
+    # prepayment is unfunded, so every attempt answered 402 and was counted
+    # as a tracked failure that pushed each 429 cascade on to a 503. The
+    # provider stays registered; see MACHINE_REGISTERED_NOT_ROUTED.
 )
 
 # Providers that stay registered in MACHINE_SHARED_PROVIDERS but are not
@@ -141,6 +138,14 @@ MACHINE_REGISTERED_NOT_ROUTED: dict[str, str] = {
     "zai-alt": (
         "restore after the Z.AI weekly window resets on 2026-12-12 11:25 and a"
         " live probe returns 200"
+    ),
+    # 2026-12-14: the paid-per-query Gemini key is unfunded. Every attempt
+    # answered HTTP 402, which the retry model counts as a tracked failure,
+    # so each all-rate-limited cascade turned its synthesized 429 into a
+    # 503. The provider definition is untouched so funding restores it
+    # without rewiring credentials.
+    "gemini-api": (
+        "restore once the Gemini API prepayment is funded and a live probe returns 200"
     ),
 }
 
@@ -245,6 +250,10 @@ _M4_MAIN_TIER_GATE: dict[str, Any] = {
 # prompts, retries, and hedges so interactive traffic remains available after
 # M4 steps aside while explicit/strict pins bypass.
 _M31_MAIN_TIER_GATE: dict[str, Any] = {
+    # MiniMax publishes a 204,800-token request limit; 180000 mirrors the M4
+    # guard so an oversized prompt moves to a larger-context tier instead of
+    # spending a hard 400 on the M3.1-Flash seat.
+    "maxPromptTokens": 180000,
     "quotaSource": "minimax",
     "minIntervalRemainingPct": 5.0,
     "minWeeklyRemainingPct": 5.0,
@@ -272,6 +281,8 @@ _M31_MAIN_TIER_GATE: dict[str, Any] = {
 # stale-telemetry detection is monitored via ccr-anomaly / poller health
 # alerts.
 _M31_WORKER_TIER_GATE: dict[str, Any] = {
+    # Same 204,800-token upstream limit guard as the main/auth M3.1-Flash gate.
+    "maxPromptTokens": 180000,
     "quotaSource": "minimax",
     "minIntervalRemainingPct": 35.0,
     "minWeeklyRemainingPct": 15.0,
@@ -327,6 +338,8 @@ _M31_WORKER_TIER_GATE: dict[str, Any] = {
 # merges field-by-field over base reasoningPolicy in ccr-rust, while explicit
 # overrides are repeated below for auditability.
 _M31_OCR_TIER_GATE: dict[str, Any] = {
+    # Same 204,800-token upstream limit guard as the main/auth M3.1-Flash gate.
+    "maxPromptTokens": 180000,
     "quotaSource": "minimax",
     "minIntervalRemainingPct": 35.0,
     "minWeeklyRemainingPct": 15.0,
@@ -377,28 +390,12 @@ _M4_WORKER_DIRECT_TIER_GATE: dict[str, Any] = {
         "bypassOnStrict": True,
     },
 }
-# The Strata Qwen4-35B server on B550 is raised to its native 1,048,576-token
-# context (model max_position_embeddings, rope_scaling null, so 1M is native
-# and not YaRN-extended). It never truncates: an oversized prompt is rejected
-# with HTTP 400. The provider transformer pins max_tokens at 4096, so a
-# 1,044,480-token prompt ceiling leaves exactly 4096 tokens of room for the
-# answer inside the advertised context (1,048,576 - 4,096 = 1,044,480). The
-# router consults this gate before dispatch, so an oversized request never
-# spends a 400 on the Strata tier and moves to a larger-context tier instead.
-# The bypass flags stay off on purpose: an explicit provider,model pin and a
-# strict request must not push a known-oversized prompt into the server, and a
-# gated-out chain still fails open when no other tier remains.
-_STRATA_QWEN4_35B_ROUTE = "strata-b550,qwen4-35b-a3b-strata"
-_STRATA_QWEN4_35B_ROUTE_B = "strata-b550-b,qwen4-35b-a3b-strata"
-_STRATA_QWEN4_35B_TIER_GATE: dict[str, Any] = {
-    "maxPromptTokens": 1044480,
-    "bypassOnDirect": False,
-    "bypassOnStrict": False,
-}
-_STRATA_QWEN4_35B_GATES: dict[str, dict[str, Any]] = {
-    route: dict(_STRATA_QWEN4_35B_TIER_GATE)
-    for route in (_STRATA_QWEN4_35B_ROUTE, _STRATA_QWEN4_35B_ROUTE_B)
-}
+# 2026-12-14: the Strata Qwen4-35B context gates (1,044,480-token ceiling
+# on strata-b550 and strata-b550-b) left every consumer's tierGates. Both
+# routes left the automatic chains on 2026-12-07 and no consumer names
+# them in direct_routes, so the gate keyed a tier the router could never
+# dispatch. The providers stay registered; restoring a Strata route must
+# reintroduce its gate in the same source change.
 # 2026-12-10 live :3456 logs proved Z.AI Responses API includes reasoning.effort
 # in its KV-cache prefix key: flipping effort mid-session between "low" (tool
 # continuation) and "medium" (user turn) caused full 349K-621K cache misses
@@ -446,6 +443,10 @@ _ZAI_GLM53_FLASH_WORKER_TIER_GATE: dict[str, Any] = {
 # hidden thoughts at "xhigh" and rejected "minimal" with HTTP 400, while "low"
 # (2.00s) and "high" (1.92s) answered cleanly. Cap maxEffort at "high" and
 # hedgeMaxEffort/toolContinuationMaxEffort at "low".
+# 2026-12-14: gemini-api,gemini-4-hydrogen left the shared chain (see
+# MACHINE_REGISTERED_NOT_ROUTED["gemini-api"]), so no consumer carries this
+# gate. It is kept here so restoring the route reintroduces the measured
+# reasoning cap in the same source change.
 _GEMINI_HYDROGEN_TIER_GATE: dict[str, Any] = {
     "reasoningPolicy": {
         "maxEffort": "high",
@@ -463,44 +464,29 @@ MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
         "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_MAIN_TIER_GATE),
         "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_MAIN_TIER_GATE),
         "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_MAIN_TIER_GATE),
-        "gemini-api,gemini-4-hydrogen": copy.deepcopy(_GEMINI_HYDROGEN_TIER_GATE),
-        **{
-            route: copy.deepcopy(gate)
-            for route, gate in _STRATA_QWEN4_35B_GATES.items()
-        },
     }
     for name in ("config.json", "config-auth.json")
 }
-# The Strata context gates are retained so an explicit direct pin still
-# carries its context gate even though no consumer reaches a Strata tier
-# through the automatic chains any more. Main/auth carry the full M4 +
-# M3.1-Flash gates, glm-workers.json carries its priority-stratified
-# M3.1-Flash gate plus _M4_WORKER_DIRECT_TIER_GATE (bypassOnDirect=False) for
-# its direct-only M4 seat, and ocr-reviewers.json carries M3.1-Flash only (no
-# M4 gate). All four consumers carry reasoningPolicy-only gates for Z.AI
-# glm-5.4, glm-5.3-flash, and gemini-4-hydrogen.
+# Every gate here keys a route the consumer actually reaches through its
+# primary, additional, or direct routes; gates for unrouted tiers (the two
+# Strata routes and gemini-api,gemini-4-hydrogen) were removed 2026-12-14.
+# Main/auth carry the full M4 + M3.1-Flash gates, glm-workers.json carries
+# its priority-stratified M3.1-Flash gate plus _M4_WORKER_DIRECT_TIER_GATE
+# (bypassOnDirect=False) for its direct-only M4 seat, and ocr-reviewers.json
+# carries M3.1-Flash only (no M4 gate). All four consumers carry
+# reasoningPolicy-only gates for Z.AI glm-5.4 and glm-5.3-flash.
 MACHINE_CONSUMER_TIER_GATES.update(
     {
         "glm-workers.json": {
-            **{
-                route: copy.deepcopy(gate)
-                for route, gate in _STRATA_QWEN4_35B_GATES.items()
-            },
             "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_WORKER_TIER_GATE),
             "minimax,MiniMax-M4": copy.deepcopy(_M4_WORKER_DIRECT_TIER_GATE),
             "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_WORKER_TIER_GATE),
             "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_WORKER_TIER_GATE),
-            "gemini-api,gemini-4-hydrogen": copy.deepcopy(_GEMINI_HYDROGEN_TIER_GATE),
         },
         "ocr-reviewers.json": {
-            **{
-                route: copy.deepcopy(gate)
-                for route, gate in _STRATA_QWEN4_35B_GATES.items()
-            },
             "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_OCR_TIER_GATE),
             "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_WORKER_TIER_GATE),
             "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_WORKER_TIER_GATE),
-            "gemini-api,gemini-4-hydrogen": copy.deepcopy(_GEMINI_HYDROGEN_TIER_GATE),
         },
     }
 )
@@ -884,7 +870,14 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # zai,glm-5.4, zai,glm-5.3-flash, and gemini-api,gemini-4-hydrogen across
     # all four consumers while preserving all existing tiers and MiniMax/Strata
     # gates verbatim.
-    "da5463d31a86b86121255e8260054908e5dfa176bfa793005630741cb7d575c8"
+    # 2026-12-14: add maxPromptTokens 180000 to every MiniMax-M3.1-Flash
+    # gate, remove the dead strata-b550* tierGates and the
+    # gemini-api,gemini-4-hydrogen gate from all four consumers, remove
+    # gemini-api,gemini-4-hydrogen from the shared chain, and register
+    # gemini-api as registered-not-routed. Provider definitions are
+    # unchanged. Recomputed with the same hashing load_policy applies,
+    # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "dd4b8228e58149e441c4cb43af3b50bb0190d3278af04aa841b45287008b8531"
 )
 
 
@@ -1084,8 +1077,12 @@ def derive(
     chain = policy["routes"]
     primary = settings["primary"]
     direct_routes = settings.get("direct_routes", [])
-    if primary == chain[-1] and len(chain) > 1:
-        raise ValueError("The final fallback cannot also be a consumer primary")
+    # 2026-12-14: gemini-api,gemini-4-hydrogen left the shared chain, so the
+    # final fallback is now zai,glm-5.4, which is also the main, auth, and
+    # OCR primary. A consumer whose primary is the final fallback is allowed:
+    # deduplication keeps that tier first and the remaining chain follows it.
+    # What stays forbidden is an additional route pushing a different tier
+    # behind the final fallback.
     candidates = [
         primary,
         *settings.get("additional_routes", []),
@@ -1093,7 +1090,7 @@ def derive(
         chain[-1],
     ]
     tiers = list(dict.fromkeys(candidates))
-    if tiers[-1] != chain[-1]:
+    if chain[-1] not in tiers or (tiers[-1] != chain[-1] and primary != chain[-1]):
         raise ValueError("Additional routes cannot move the final fallback")
     result = copy.deepcopy(config)
     # A silent last-wins overwrite would hide a misconfigured duplicate entry,

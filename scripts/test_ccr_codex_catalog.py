@@ -118,7 +118,7 @@ class CodexCatalogTests(unittest.TestCase):
             self.assertIsNone(entry["multi_agent_version"])
             self.assertEqual(entry["experimental_supported_tools"], [])
         # Every other slug keeps the donor profile untouched.
-        for slug in ("zai,glm-5.4", "glm-5.4", "minimax,MiniMax-M3.1-Flash"):
+        for slug in ("zai,glm-5.4", "glm-5.4"):
             with self.subTest(slug=slug):
                 self.assertEqual(entries[slug]["context_window"], 1048576)
                 self.assertEqual(entries[slug]["effective_context_window_percent"], 95)
@@ -128,6 +128,27 @@ class CodexCatalogTests(unittest.TestCase):
                     ["send_user_message_async"],
                 )
                 self.assertNotIn("multi_agent_version", entries[slug])
+
+    def test_minimax_slugs_declare_their_measured_204800_context_window(self) -> None:
+        # MiniMax rejects a prompt sized against the glm-5.4 donor's 1M window
+        # with HTTP 400, so these served slugs override only the measured
+        # 204,800-token context window.
+        self.write_catalog([self.source])
+        self.policy["routes"].extend(
+            ["minimax,MiniMax-M3.1-Flash", "minimax,MiniMax-M4"]
+        )
+        result = catalog.catalog_sync(
+            self.path, apply=True, take_snapshot=False, policy=self.policy
+        )
+        document = json.loads(self.path.read_text())
+        entries = {entry["slug"]: entry for entry in document["models"]}
+        self.assertTrue(result["ok"])
+        for slug in ("minimax,MiniMax-M3.1-Flash", "minimax,MiniMax-M4"):
+            self.assertIn(slug, entries)
+            self.assertEqual(entries[slug]["context_window"], 204800)
+        # The bare MiniMax aliases also get the measured window.
+        self.assertEqual(entries["MiniMax-M3.1-Flash"]["context_window"], 204800)
+        self.assertEqual(entries["MiniMax-M4"]["context_window"], 204800)
 
     def test_check_reports_drift_without_writing(self) -> None:
         before = self.path.read_text()

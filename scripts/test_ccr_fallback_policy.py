@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ccr_fallback_policy as policy
 
 
@@ -166,9 +167,10 @@ class PolicyTests(unittest.TestCase):
         # Duplicate existing routes are harmless and cannot reorder the final fallback.
         result = policy.derive(self.config, self.policy, "worker.json")
         self.assertEqual(result["Router"]["tiers"][-1], "last,k")
+        # A consumer whose primary is the final fallback stays valid via dedup.
         self.policy["consumers"]["worker.json"]["primary"] = "last,k"
-        with self.assertRaises(ValueError):
-            policy.derive(self.config, self.policy, "worker.json")
+        result = policy.derive(self.config, self.policy, "worker.json")
+        self.assertEqual(result["Router"]["tiers"][-1], "full,z")
 
     def test_credentials_are_references_and_loaded_only_when_needed(self) -> None:
         source = copy.deepcopy(self.policy)
@@ -490,8 +492,9 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN[-1],
-            "gemini-api,gemini-4-hydrogen",
+            "zai,glm-5.4",
         )
+        self.assertNotIn("gemini-api,gemini-4-hydrogen", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn("minimax,MiniMax-M4", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn("strata-b550,qwen4-35b-a3b-strata", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn(
@@ -570,7 +573,6 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.4",
-                "gemini-api,gemini-4-hydrogen",
             ),
         )
         self.assertNotIn("zai-alt,glm-5.4", policy.MACHINE_ROUTE_CHAIN)
@@ -665,10 +667,11 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn("zai,glm-5.3-flashx", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN[-1],
-            "gemini-api,gemini-4-hydrogen",
+            "zai,glm-5.4",
         )
+        self.assertNotIn("gemini-api,gemini-4-hydrogen", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn("tetra-vllm,", str(policy.MACHINE_ROUTE_CHAIN))
-        self.assertEqual(len(policy.MACHINE_ROUTE_CHAIN), 4)
+        self.assertEqual(len(policy.MACHINE_ROUTE_CHAIN), 3)
         self.assertFalse(
             [route for route in policy.MACHINE_ROUTE_CHAIN if route.startswith("local")]
         )
@@ -692,7 +695,6 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.4",
-                "gemini-api,gemini-4-hydrogen",
             ),
         )
         self.assertNotIn("zai,glm-5.3", policy.MACHINE_ROUTE_CHAIN)
@@ -703,22 +705,19 @@ class PolicyTests(unittest.TestCase):
             "minimax,MiniMax-M3.1-Flash",
         )
 
-    def test_gemini_hydrogen_is_the_last_cloud_fallback(self) -> None:
-        # 2026-12-02: Gemini 4 Hydrogen is the cheap, high-context cloud
-        # fallback. 2026-12-04: because Hydrogen is paid per query, it sits
-        # below all flat-rate cloud tiers as the last cloud fallback. 2026-12-09:
-        # with the dead local35 crawl-back gone it is the final fallback tier.
-        # Dynamic reasoning is left to the caller, so the provider must not
-        # carry a static force_reasoning_effort.
-        self.assertEqual(
-            policy.MACHINE_ROUTE_CHAIN,
-            (
-                "zai,glm-5.3-flash",
-                "minimax,MiniMax-M3.1-Flash",
-                "zai,glm-5.4",
-                "gemini-api,gemini-4-hydrogen",
-            ),
+    def test_gemini_hydrogen_is_registered_but_unrouted(self) -> None:
+        # Unfunded prepayment returns 402; keep provider registered-not-routed.
+        self.assertNotIn("gemini-api,gemini-4-hydrogen", policy.MACHINE_ROUTE_CHAIN)
+        self.assertNotIn(
+            "gemini-api",
+            {route.split(",", 1)[0] for route in policy.MACHINE_ROUTE_CHAIN},
         )
+        self.assertIn("gemini-api", policy.MACHINE_REGISTERED_NOT_ROUTED)
+        self.assertIn(
+            "prepayment",
+            policy.MACHINE_REGISTERED_NOT_ROUTED["gemini-api"],
+        )
+        self.assertIn("200", policy.MACHINE_REGISTERED_NOT_ROUTED["gemini-api"])
         gemini = policy.MACHINE_SHARED_PROVIDERS["gemini-api"]
         self.assertEqual(
             gemini["api_base_url"],
@@ -752,7 +751,6 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
-                "gemini-api,gemini-4-hydrogen",
             ],
         )
         self.assertEqual(
@@ -779,26 +777,22 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
-                "gemini-api,gemini-4-hydrogen",
             ],
             "config-auth.json": [
                 "zai,glm-5.4",
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
-                "gemini-api,gemini-4-hydrogen",
             ],
             "ocr-reviewers.json": [
                 "zai,glm-5.4",
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
-                "gemini-api,gemini-4-hydrogen",
             ],
             "glm-workers.json": [
                 "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.3-flash",
                 "zai,glm-5.4",
-                "gemini-api,gemini-4-hydrogen",
             ],
         }
         for consumer, tiers in expected.items():
@@ -964,11 +958,6 @@ class PolicyTests(unittest.TestCase):
         expected_glm53_flash_worker = copy.deepcopy(
             policy.MACHINE_CONSUMER_TIER_GATES["glm-workers.json"]["zai,glm-5.3-flash"]
         )
-        expected_gemini_hydrogen = copy.deepcopy(
-            policy.MACHINE_CONSUMER_TIER_GATES["config.json"][
-                "gemini-api,gemini-4-hydrogen"
-            ]
-        )
 
         for consumer in ("config.json", "config-auth.json"):
             with self.subTest(consumer=consumer):
@@ -978,9 +967,7 @@ class PolicyTests(unittest.TestCase):
                 gates = derived["Router"]["tierGates"]
                 self.assertEqual(gates["zai,glm-5.4"], expected_glm54_main)
                 self.assertEqual(gates["zai,glm-5.3-flash"], expected_glm53_flash_main)
-                self.assertEqual(
-                    gates["gemini-api,gemini-4-hydrogen"], expected_gemini_hydrogen
-                )
+                self.assertNotIn("gemini-api,gemini-4-hydrogen", gates)
 
         for consumer in ("glm-workers.json", "ocr-reviewers.json"):
             with self.subTest(consumer=consumer):
@@ -992,17 +979,10 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(
                     gates["zai,glm-5.3-flash"], expected_glm53_flash_worker
                 )
-                self.assertEqual(
-                    gates["gemini-api,gemini-4-hydrogen"], expected_gemini_hydrogen
-                )
+                self.assertNotIn("gemini-api,gemini-4-hydrogen", gates)
 
-    def test_strata_context_gate_remains_pinned_after_chain_removal(self) -> None:
-        # The Strata Qwen4-35B server advertises the model's native
-        # 1,048,576-token context and rejects an oversized prompt with HTTP 400
-        # instead of truncating it. The provider transformer pins max_tokens at
-        # 4096, so the prompt ceiling is 1048576 - 4096 = 1044480. The route
-        # left every automatic chain on 2026-12-07, but its reviewed gate stays
-        # pinned for restoration and derived policy integrity.
+    def test_unrouted_tiers_carry_no_dead_gates(self) -> None:
+        # Unrouted Strata and Gemini routes carry no per-consumer tierGates.
         machine_policy = policy.default_policy()
         expected_pin = hashlib.sha256(
             json.dumps(machine_policy, sort_keys=True).encode()
@@ -1016,22 +996,35 @@ class PolicyTests(unittest.TestCase):
                 "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
             },
         }
-        expected_gate = copy.deepcopy(
-            policy.MACHINE_CONSUMER_TIER_GATES["config.json"][
-                "strata-b550,qwen4-35b-a3b-strata"
-            ]
+        dead_routes = (
+            "strata-b550,qwen4-35b-a3b-strata",
+            "strata-b550-b,qwen4-35b-a3b-strata",
+            "gemini-api,gemini-4-hydrogen",
         )
-        route = "strata-b550,qwen4-35b-a3b-strata"
         for consumer in policy.MACHINE_CONSUMERS:
             with self.subTest(consumer=consumer):
                 derived = policy.derive(
                     copy.deepcopy(base_config), machine_policy, consumer
                 )
-                self.assertNotIn(route, derived["Router"]["tiers"])
-                self.assertEqual(derived["Router"]["tierGates"][route], expected_gate)
-                # The Strata gate names no quota source, while all four
-                # machine consumers now carry MiniMax quota-gated tiers.
+                for route in dead_routes:
+                    self.assertNotIn(route, derived["Router"]["tiers"])
+                    self.assertNotIn(route, derived["Router"]["tierGates"])
+                # Every remaining gate keys a reachable route.
+                reachable = (
+                    set(derived["Router"]["tiers"])
+                    | set(policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.get(consumer, ()))
+                    | set(policy.MACHINE_CONSUMER_DIRECT_ROUTES.get(consumer, ()))
+                )
+                self.assertLessEqual(set(derived["Router"]["tierGates"]), reachable)
                 self.assertEqual(set(derived["Router"]["quotaSources"]), {"minimax"})
+
+    def test_m31_gates_guard_the_minimax_request_limit(self) -> None:
+        # Every M3.1-Flash gate carries maxPromptTokens=180000 (<204800 limit).
+        for name, gates in policy.MACHINE_CONSUMER_TIER_GATES.items():
+            with self.subTest(consumer=name):
+                gate = gates["minimax,MiniMax-M3.1-Flash"]
+                self.assertEqual(gate["maxPromptTokens"], 180000)
+                self.assertLess(gate["maxPromptTokens"], 204800)
 
     def test_derive_filters_unreferenced_quota_sources_and_rejects_unknown(
         self,
@@ -1299,7 +1292,7 @@ class PolicyTests(unittest.TestCase):
         routed_providers = {
             route.split(",", 1)[0] for route in policy.MACHINE_ROUTE_CHAIN
         }
-        for name in ("local35", "zai-alt"):
+        for name in ("local35", "zai-alt", "gemini-api"):
             with self.subTest(provider=name):
                 self.assertIn(name, policy.MACHINE_SHARED_PROVIDERS)
                 self.assertNotIn(name, routed_providers)
@@ -1332,7 +1325,6 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.4",
-                "gemini-api,gemini-4-hydrogen",
             ),
         )
 
