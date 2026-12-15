@@ -35,6 +35,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Removed the unreachable 429-passthrough arm in `handle_messages_scoped`
     and the dead `extract_normalized_usage` / `NormalizedUsage` helper.
 
+- Documented the live rate-limit tier behavior that the 1.3.0 entry no longer
+  describes: dispatch records every 429 as a tracked failure (rate-limit hit,
+  per-tier 429 backoff, and retry metrics), skips the remaining retries for
+  that tier, and cascades to later eligible tiers. When every candidate tier
+  is rate-limited, the router returns the terminal 429
+  `rate_limit_exhausted_response` with per-tier `x-ccr-tier` details and the
+  maximum observed `Retry-After` hint; HTTP 503 with `server_error` is
+  returned only when non-rate-limit failures (5xx, timeouts) exhaust the
+  tiers.
+
+- Corrected documentation and validation-gate drift: `docs/architecture.md`
+  now names the real fallback-policy test runner
+  (`python3 -m unittest scripts/test_ccr_fallback_policy.py`) and the actual
+  auth port `:3459` (the `:34590` typo is gone); `docs/plugins.md` labels the
+  minimal `jq` example as an inline snippet instead of the nonexistent
+  `examples/plugins/identity-demo.sh` and points at the shipped plugin
+  scripts; `docs/cli.md` documents the `plugins` subcommand with its `--json`
+  option. The `shellcheck` quality gate now lints every tracked `.sh` file in
+  the repo via `git ls-files` instead of a hardcoded two-file list, with a
+  static fallback for exported trees, and `scripts/test_quality_matrix.py`
+  asserts that coverage so a new shell script cannot silently skip the gate.
+
+- Dependency and security posture refresh: removed unused direct dependencies
+  (`colored`, `env_logger`, `flate2`, `hex`, `num_cpus`, `once_cell`,
+  `smallvec`) from `Cargo.toml` with the regenerated lockfiles, updated
+  `osv-scanner.toml` and `deny.toml` reviewed advisory exceptions (chrono,
+  humantime, lru, paste), migrated `ignoreUntil` to `effectiveUntil`, and
+  refreshed `docs/dependency-security.md` and `docs/quality-matrix.md`
+  accordingly.
+
 - Added observability and a compaction default to dynamic reasoning
   modulation. Every per-attempt policy evaluation now increments
   `ccr_reasoning_policy_evaluations_total` with bounded `tier`, `protocol`,
@@ -1627,23 +1657,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING: 429 pass-through instead of internal tier cascade** — When a provider returns
-  HTTP 429 (rate limited), ccr-rust now passes the response through to the client with
-  normalized error body (`type: "rate_limit_error"`, `code: "rate_limited"`) and upstream
-  headers intact, plus an `x-ccr-tier` header identifying which tier was rate-limited.
-  Previously, ccr-rust silently cascaded to the next tier internally. This change enables
-  external orchestrators and retry-aware clients to make informed routing decisions with
-  accurate rate-limit signal. OSS users relying on the internal cascade should implement
-  client-side retry logic or configure their proxy to retry on 429.
+- **BREAKING: 429 pass-through instead of internal tier cascade (superseded after release)**
+  When a provider returned HTTP 429 (rate limited), this release passed the response
+  through to the client with a normalized error body
+  (`type: "rate_limit_error"`, `code: "rate_limited"`) and upstream headers intact,
+  plus an `x-ccr-tier` header identifying which tier was rate-limited, instead of
+  cascading to the next tier internally. This pass-through was reverted one day after
+  release (2026-04-10): dispatch classifies 429s as tracked failures again and the
+  cascade with terminal 429 synthesis is restored. See `[Unreleased]` for the live
+  behavior; do not rely on this entry to describe current code.
 
 - **`honor_ratelimit_headers` default changed to `true`** — Per-provider setting now defaults
   to `true`, meaning ccr-rust proactively skips tiers that report `X-RateLimit-Remaining: 0`
   on successful responses. Set to `false` for providers (like Z.AI) that send informational
   rate-limit headers without actually enforcing them.
 
-- **All-tiers-exhausted response simplified to 503** — Since 429s are now passed through at
-  the dispatch layer, the "all tiers exhausted" path only fires for non-rate-limit failures
-  (5xx, timeouts) and consistently returns HTTP 503 with `server_error` type.
+- **All-tiers-exhausted response collapsed to 503 (superseded after release)** — In this
+  release, the non-streaming "all tiers exhausted" path stopped distinguishing rate-limit
+  exhaustion and always returned HTTP 503 with `server_error` type, because 429s were
+  passed through at the dispatch layer. That distinction was restored together with the
+  cascade revert: rate-limit exhaustion now produces a terminal 429 response
+  (`rate_limit_exhausted_response`), and HTTP 503 is reserved for non-rate-limit
+  failures. See `[Unreleased]`.
 
 ## [1.2.0] - 2026-04-07
 

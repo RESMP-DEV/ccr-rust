@@ -8,8 +8,6 @@ targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
 # Vulnerabilities are denied by default. Limit unmaintained advisories to
 # workspace crates; cargo-audit reports transitive maintenance warnings.
 unmaintained = "workspace"
-# Fetch advisory databases with the Git CLI instead of gix
-git-fetch-with-cli = true
 
 # Temporary risk decisions. cargo-deny does not read the OSV Scanner
 # exception file, so the same reviewed exceptions are declared here as well.
@@ -21,20 +19,20 @@ git-fetch-with-cli = true
 # Scanner configuration, and a matching entry here must be removed by hand
 # when that date passes.
 [[advisories.ignore]]
-id = "RUSTSEC-2026-0367"
-reason = "zip 2.4.2 is reached only through ndarray-npy, whose NPZ path uses ZipArchive and ZipWriter but never ZipArchive.extract or ZipStreamReader.extract. Reviewed 2026-10-19; recheck by 2026-11-19."
+id = "RUSTSEC-2026-0543"
+reason = "chrono 0.4.44 advisory has no fixed release yet. Reviewed 2026-12-14; recheck by 2027-03-15."
 
 [[advisories.ignore]]
-id = "RUSTSEC-2026-0368"
-reason = "zip 2.4.2 is reached only through ndarray-npy, whose NPZ path uses ZipArchive and ZipWriter but never ZipArchive.extract or ZipStreamReader.extract. Reviewed 2026-10-19; recheck by 2026-11-19."
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0369"
-reason = "zip 2.4.2 is reached only through ndarray-npy, whose NPZ path uses ZipArchive and ZipWriter but never ZipArchive.extract or ZipStreamReader.extract. Reviewed 2026-10-19; recheck by 2026-11-19."
+id = "RUSTSEC-2026-0542"
+reason = "humantime 2.3.0 advisory has no fixed release yet. Reviewed 2026-12-14; recheck by 2027-03-15."
 
 [[advisories.ignore]]
 id = "RUSTSEC-2026-0253"
-reason = "Tantivy still requires lru 0.16; its reachable keys do not have panicking Drop implementations. Reviewed 2026-10-19; recheck by 2026-11-19."
+reason = "Tantivy still requires lru 0.16; its reachable keys do not have panicking Drop implementations. Reviewed 2026-12-14; recheck by 2027-03-15."
+
+[[advisories.ignore]]
+id = "RUSTSEC-2024-0436"
+reason = "Unmaintained build-time macro in the current latest egobox-gp graph; no patched paste release exists. Reviewed 2026-12-14; recheck by 2027-03-15."
 
 [licenses]
 # Allow only these licenses

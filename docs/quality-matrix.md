@@ -23,7 +23,7 @@ The default owns these boundaries:
 | Python formatting | `ruff format --check` over `benchmarks`, `scripts`, `tests/provider_validation` |
 | Python lint | `ruff check` over the same paths |
 | Python type check | `ty check scripts` |
-| Shell lint | `shellcheck` over the tracked shell entry points |
+| Shell lint | `shellcheck` over every tracked `.sh` file in the repo |
 | Rust file-growth ratchet | `python3 scripts/check_sloc.py --json` |
 | Rust lint | `cargo clippy --all-features --all-targets --locked -- -D warnings` |
 | Rust unit and mocked integration tests | `cargo test --all-features --locked` |
@@ -87,9 +87,10 @@ a release:
 
 ```bash
 cargo audit --file Cargo.lock \
-  --ignore RUSTSEC-2026-0367 \
-  --ignore RUSTSEC-2026-0368 \
-  --ignore RUSTSEC-2026-0369
+  --ignore RUSTSEC-2026-0543 \
+  --ignore RUSTSEC-2026-0542 \
+  --ignore RUSTSEC-2026-0253 \
+  --ignore RUSTSEC-2024-0436
 cargo deny check
 cargo deny --manifest-path vendor/gp-routing/Cargo.toml check
 osv-scanner scan source --config osv-scanner.toml --lockfile Cargo.lock

@@ -109,6 +109,25 @@ in-memory tier order is stale (restart pending). `doctor` never issues a
 completion and never prints credentials or response bodies. Exit code is 0
 when healthy and 1 when problems are found.
 
+### `plugins`
+List the effective transformer plugin set: built-in plugins plus the ones
+contributed by the config file and by drop-in plugin directories.
+
+```bash
+ccr-rust plugins                        # effective plugin set for the default config
+ccr-rust --config my.json plugins       # effective plugin set for one config file
+ccr-rust plugins --json                 # machine-readable report
+```
+
+| Option | Environment | Description |
+|--------|-------------|-------------|
+| `--json` | none | Emit one JSON array of plugin rows instead of human-readable text |
+
+Human-readable output names each plugin with its source (`builtin`, config, or
+drop-in), its stages and `on_error` behavior, timeout, and command; `--json`
+serializes the same rows (name, source, command, stages, on_error,
+timeout_ms) as pretty-printed JSON.
+
 ### `dashboard`
 Launch the interactive TUI dashboard (requires the default `dashboard` feature).
 
