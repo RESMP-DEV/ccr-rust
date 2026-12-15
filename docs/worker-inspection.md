@@ -24,8 +24,8 @@ resolution. Do not use size, file count, elapsed time, or effort already
 spent as the trigger.
 
 `create_thread` and native Codex child tasks are never a delegation
-mechanism; `Workers:` means a `codex-ccr-worker` run or the named judgment
-tier.
+mechanism; `Workers:` means a `codex-ccr-worker` or Antigravity
+`agy-ccr-worker` run, or the named judgment tier.
 
 State the split before launching: which pieces are workers, which stay with
 the parent and under which parent-only condition, and why. Launch the workers
@@ -75,8 +75,8 @@ consolidated result in the project receipt.
 
 Delegation runs every worker on the governed MiniMax-first CCR chain; there is
 no separate launcher-level primary. A read-only brief runs the Codex engine
-under the `:read-only` permission profile: no filesystem writes, and no network
-unless the parent and the invocation both authorize `--allow-network`. A brief
+under the `:read-only` permission profile: no filesystem writes, and worker
+network access is on by default (`--no-network` restricts one). A brief
 launched with `--write-workspace` and one or more `--owned-path` declarations
 names the exact files a scoped write may touch; the declaration is validated
 against `--cwd`, recorded in the receipt, and reported back as
@@ -111,7 +111,7 @@ model per call without a conflicting `--effort` flag (`gemini-4-neon-high` or
 treat the structured report as evidence; the parent keeps the decision and
 final integration.
 
-The code-review bot's Gemini 3.8 Flash (`gemini-3-8-flash`) profile is being
+The code-review bot's Gemini 3.8 Flash (`gemini-3-8-flash`) profile is
 retired; neither Gemini 4 nor Opus 5.5 is a substitute for that bulk review
 volume.
 
@@ -201,8 +201,10 @@ receipt under `~/.cache/ccr-worker-runs`.
 
 In Codex, launch independent workers as separate foreground tool sessions
 rather than backgrounding them in one shell; this keeps the harness tracking
-each process and avoids the known zero-byte/background-exit failure mode.
-Use one worker per bounded concern, not one broad worker per task.
+each process and avoids the known zero-byte/background-exit failure mode. In
+Antigravity, launch workers through `agy-ccr-worker` (which wraps
+`ccr-worker-lease`). Use one worker per bounded concern, not one broad worker
+per task.
 
 Use a compact lowercase-XML brief that satisfies the brief contract above,
 with one finish line and explicit non-goals:

@@ -41,6 +41,10 @@ Kilo reads this file from the pull request base branch. Apply these repository-o
 
 ## Sub-agent usage
 
+These sub-agent rules apply only to automated PR review (Kilo), reading from
+the PR base branch. Interactive coding sessions are governed by `AGENTS.md`
+delegation rules (`agy-ccr-worker` / `codex-ccr-worker`) instead.
+
 - Use 0 sub-agents for docs-only, formatting-only, generated-lockfile-only, or single-file typo changes.
 - Use 1-2 targeted sub-agents for a focused change that touches one risky boundary such as authentication, persistence, concurrency, accelerator code, model evaluation, or security-sensitive parsing.
 - Use 3 targeted sub-agents when a change crosses independent domains; divide ownership by domain and include one verifier focused on tests and observable behavior.

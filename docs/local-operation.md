@@ -22,14 +22,14 @@ They are local scripts, **not commands installed by `cargo install`**. Check
 availability before using them:
 
 ```bash
-command -v ccr-rust ccr-local claude-ccr codex-ccr
+command -v ccr-rust ccr-local codex-ccr
 ccr-local status
 ccr-local validate
 ```
 
 | Command | Purpose |
 | --- | --- |
-| `claude-ccr` | Start the local service if needed, launch Claude Code through CCR. Retired on the maintainer's Mac (October 19, 2026), where native `claude` uses the Anthropic subscription login |
+| `claude-ccr` | Retired stub (October 19, 2026): exits 2 with a routing map and launches nothing. Do not use it as an active launcher; on the maintainer's Mac native `claude` uses the Anthropic subscription login |
 | `codex-ccr` | Start the local service if needed, launch Codex with the `ccr` profile |
 | `ccr-local start` / `stop` / `restart` / `restart-now` | Control the launchd service; `restart` waits for idle, `restart-now` is the emergency override |
 | `ccr-local status` / `validate` | Check the listener or load and validate its configuration |
@@ -39,24 +39,35 @@ ccr-local validate
 | `ccr-catalog-sync` | Align Codex CCR route metadata with the approved primary and fallback routes |
 
 The main listener is `http://127.0.0.1:3456`; the governed worker, OCR, and
-authenticated listeners are on 3457, 3458, and 3459/3461 respectively.
-Main/auth sessions start at GLM-5.4 and then follow the shared chain: Gemini 4
-Hydrogen, MiniMax M4, GLM-5.3-Flash, GLM-5.4 again as the shared Z.AI tier, and
-the resident local27 model. The keyed B550 Strata Coder left the automatic
-chain on 2026-12-04 to uplift the sub-agent floor; it stays registered for
-explicit pins. Worker sessions use the governed MiniMax-first CCR chain for
-every task, including scoped writes with declared `--owned-path` entries; OCR
-keeps GLM-5.4 as its primary and an OpenRouter direct-only seat. FlashX remains
-absent after its coding-plan trial expired. Inspect the active config, worker
-receipt, and live route counters before claiming which backend served a
-request.
+authenticated listeners are on 3457, 3458, and 3461 respectively (`3459` is an
+example account-suite port in [Authentication suites](auth-suites.md), not the
+default auth listener).
 
-Judgment sub-agents are separate from these chains: launch them with Gemini 4
-Argon through the Antigravity CLI (`agy`), which has its own quota and no
-automatic fallback. Check `command -v agy`; the model, effort, timeout, and
+Per live `ccr-fallback-policy check --json` (2026-12-15), the active chain for
+`config.json` and `config-auth.json` is `zai,glm-5.4` → `zai,glm-5.3-flash` →
+`minimax,MiniMax-M4` (tier-gated: `tierGates` with `promoteToFront` move it to
+the front for headroom-gated main requests while the MiniMax reserve floors
+hold) → `minimax,MiniMax-M3.1-Flash` → `gemini-api,gemini-4-hydrogen` (last
+cloud fallback, paid per query). The keyed B550 Strata Coder left the automatic
+chain on 2026-12-04 to uplift the sub-agent floor; it and the `local27` model
+are registered but unrouted, not part of the active chain, and remain available
+for explicit pins. Worker sessions use the governed MiniMax-first CCR chain for
+every task, including scoped writes with declared `--owned-path` entries:
+`glm-workers.json` routes `minimax,MiniMax-M3.1-Flash` → `zai,glm-5.3-flash` →
+`zai,glm-5.4` → `gemini-api,gemini-4-hydrogen`, with `minimax,MiniMax-M4`
+direct-only. OCR reviewers keep `zai,glm-5.4` as primary over
+`zai,glm-5.3-flash`, `minimax,MiniMax-M3.1-Flash`, and
+`gemini-api,gemini-4-hydrogen`, plus an OpenRouter direct-only seat. FlashX remains absent after its coding-plan
+trial expired. Inspect the active config, worker receipt, and live route
+counters before claiming which backend served a request.
+
+Judgment sub-agents are separate from these chains: launch them through the
+Antigravity CLI (`agy`) pinned to `gemini-4-neon-high` or
+`claude-opus-5-5-high`, which have their own quotas and no automatic fallback.
+Argon is not a routing target. Check `command -v agy`; the model, timeout, and
 worktree controls are in
 [Worker inspection](worker-inspection.md#judgment-tier-sub-agents). The
-code-review bot's Gemini 3.8 Flash profile is being retired.
+code-review bot's Gemini 3.8 Flash (`gemini-3-8-flash`) profile is retired.
 
 For MiniMax, follow [MiniMax setup and operations](minimax.md). Its transformer
 must be explicitly configured, source-policy changes must also update the
@@ -71,7 +82,7 @@ installed launcher module, and busy listeners must wait for an idle restart.
 | `~/Library/LaunchAgents/com.kearm.strata-b550-tunnel.plist` | Forward `127.0.0.1:18081` to the keyed B550 Strata service through the ZeroTier-first `strata_b550_tunnel.sh` fallback sequence |
 | `~/Library/LaunchAgents/com.kearm.tetra-vllm-tunnel.plist` | Forward `127.0.0.1:18317` to Tetra's loopback vLLM on `127.0.0.1:30001` through the named `tetra` SSH alias; installed 2026-12-11 with user authorization, while the `tetra-vllm` provider itself stays registered but unrouted |
 | `~/.claude-code-router/logs/` | Service logs; inspect locally, redact before sharing |
-| `~/.local/bin/{ccr-local,claude-ccr,codex-ccr}` | Service and opt-in client launchers; `claude-ccr` is a retired stub on the maintainer's Mac |
+| `~/.local/bin/{ccr-local,claude-ccr,codex-ccr}` | Service and opt-in client launchers; `claude-ccr` is a retired exit-2 stub (recorded in `RETIRED_BIN_FILES` in `scripts/ccr_recovery.py` so restores never resurrect it) |
 | `~/.codex/ccr.config.toml` | CCR provider profile for the installed Codex fork |
 | `~/.codex/ccr-live-model-catalog.json` | Codex model metadata; an unlisted slug falls back to generic metadata |
 | `~/.claude-code-router/LOCAL_SETUP.md` | Machine-specific setup and acceptance receipt |

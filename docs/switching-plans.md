@@ -70,16 +70,23 @@ The governed main-workstation policy
 explicit `zai,glm-5.3` or `zai,glm-5.3-flashx` pin onto `glm-5.4`, so a stale
 client pin is served the successor instead of a retired model.
 
-The governed shared chain is five routes: `zai,glm-5.3-flash`,
-`minimax,MiniMax-M3.1-Flash`, `zai,glm-5.4`, `gemini-api,gemini-4-hydrogen`
-(last cloud fallback ahead of local because it is paid per query), and
-the resident `local35` Qwen4-35B-A3B server on `127.0.0.1:8082`.
-On 2026-12-04 `minimax,MiniMax-M4` moved out of the automatic chain and worker
-primary into a direct-only first judgment seat (`config.json`,
-`config-auth.json`, and `glm-workers.json`), `minimax,MiniMax-M3.1-Flash`
-returned as the task-worker primary ahead of `zai,glm-5.3-flash` and
-`zai,glm-5.4`, and the keyed B550 Strata Coder left the automatic chain to
-uplift the sub-agent floor (staying registered for explicit pins).
+Per live `ccr-fallback-policy check --json` (2026-12-15), the governed shared
+chain on `config.json` and `config-auth.json` is five routes:
+`zai,glm-5.4`, `zai,glm-5.3-flash`, `minimax,MiniMax-M4`,
+`minimax,MiniMax-M3.1-Flash`, and `gemini-api,gemini-4-hydrogen` (last cloud
+fallback because it is paid per query). The resident `local35` Qwen4-35B-A3B
+server on `127.0.0.1:8082` was retired and removed from the chain on
+2026-12-09; it stays registered-unrouted, superseded by `strata-b550` when
+that lane returns.
+`minimax,MiniMax-M4` sits in `config.json` / `config-auth.json` behind both
+Z.AI tiers with a tier gate (`tierGates`: `maxPromptTokens: 100000`, 50% 5h /
+20% weekly MiniMax reserve floors, `promoteToFront: true`) that promotes it to
+the front for headroom-gated main requests while that headroom holds, while
+remaining direct-only on `glm-workers.json`. On that worker consumer,
+`minimax,MiniMax-M3.1-Flash` is the task-worker primary ahead of
+`zai,glm-5.3-flash`, `zai,glm-5.4`, and `gemini-api,gemini-4-hydrogen`. The
+keyed B550 Strata Coder left the automatic chain on 2026-12-04 to uplift the
+sub-agent floor (staying registered for explicit pins).
 
 FlashX (`glm-5.3-flashx`) is not on the plan. Its coding-plan trial expired
 2026-10-09, no chain entry routes it, and derived consumer configs filter it
@@ -127,12 +134,14 @@ claude_route zai,glm-5.4
 CCR_BASE_URL=http://127.0.0.1:3459 claude_route zai,glm-5.4
 ```
 
-Where `claude-ccr` is still in use, it fixes its default model variables to
-GLM. Passing only `claude-ccr --model kimi,k3-256k` changes the main model
-while its other defaults can still name GLM. Use the function above or separate
-plan-specific launchers when the entire session should stay with one provider.
-On the maintainer's Mac, `claude-ccr` is retired and Claude Code keeps its
-native subscription login instead.
+On the maintainer's Mac, `claude-ccr` is retired: it exits 2 with a routing
+map, and Claude Code keeps its native Anthropic subscription login instead of
+any CCR routing. The following applies only to other machines that still opt
+in to CCR for Claude Code. Where `claude-ccr` is still in use, it fixes its
+default model variables to GLM. Passing only `claude-ccr --model kimi,k3-256k`
+changes the main model while its other defaults can still name GLM. Use the
+function above or separate plan-specific launchers when the entire session
+should stay with one provider.
 
 Claude also supports `/model` during a session. For example,
 `/model kimi,k3-256k` changes the main conversation model where custom names are

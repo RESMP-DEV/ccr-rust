@@ -71,8 +71,8 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                 self.assertIn(prefix, guide)
                 self.assertIn("never a delegation mechanism", guide)
                 self.assertIn(
-                    "`Workers:` means a `codex-ccr-worker` run or the named"
-                    " judgment tier",
+                    "`Workers:` means a `codex-ccr-worker` or Antigravity"
+                    " `agy-ccr-worker` run, or the named judgment tier",
                     guide,
                 )
         self.assertEqual(
@@ -123,6 +123,8 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                 self.assertIn("the parent keeps the decision", guide)
                 self.assertIn("Gemini 3.8 Flash", guide)
                 self.assertIn("code-review bot", guide)
+                self.assertIn("is retired", guide)
+                self.assertNotIn("is being retired", guide)
         self.assertEqual(
             self.paragraph_starting_with("AGENTS.md", prefix),
             self.paragraph_starting_with("docs/worker-inspection.md", prefix),
@@ -136,7 +138,8 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
                 self.assertIn(prefix, guide)
                 self.assertIn("no separate launcher-level primary", guide)
                 self.assertIn("`:read-only` permission profile", guide)
-                self.assertIn("`--allow-network`", guide)
+                self.assertIn("`--no-network`", guide)
+                self.assertNotIn("`--allow-network`", guide)
                 self.assertIn("`--owned-path`", guide)
                 self.assertIn("`owned_changed_paths`", guide)
                 self.assertIn("receipt contract and not a sandbox", guide)
