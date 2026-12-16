@@ -22,7 +22,9 @@ import ccr_anomaly
 
 class ListenerPredicateTests(unittest.TestCase):
     def test_down_listener_is_critical(self):
-        listeners = {"reviewers": {"port": 3458, "health_status": None, "healthy": False}}
+        listeners = {
+            "reviewers": {"port": 3458, "health_status": None, "healthy": False}
+        }
         findings = ccr_anomaly.evaluate_listeners(listeners)
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["id"], "listener_down")
@@ -99,7 +101,9 @@ class OutOfDistributionTests(unittest.TestCase):
         )
 
     def test_lane_without_history_is_not_judged(self):
-        self.assertEqual(ccr_anomaly.evaluate_lane_ood({"reviewers": 9000}, {}, hour=4), [])
+        self.assertEqual(
+            ccr_anomaly.evaluate_lane_ood({"reviewers": 9000}, {}, hour=4), []
+        )
 
     def test_quota_burn_above_recorded_maximum_is_flagged(self):
         baseline = {4: [12.0, 18.0, 25.0]}

@@ -45,6 +45,10 @@ CONFIG_ROOT = Path.home() / ".claude-code-router"
 CODEX_HOME = Path.home() / ".codex"
 LAUNCH_AGENTS = Path.home() / "Library" / "LaunchAgents"
 LOCAL_BIN = Path.home() / ".local" / "bin"
+WAIT_IDLE_COMMAND = "ccr-wait-idle"
+SERVICE_RESTART_COMMAND = "ccr-service-restart"
+LSOF_COMMAND = "lsof"
+LSOF_FALLBACK = Path("/usr/sbin/lsof")
 CLOUDFLARED = Path.home() / ".cloudflared"
 SHARE_ROOT = Path.home() / ".local" / "share" / "ccr-routing"
 TOOLBELT_MANIFESTS = Path.home() / "toolbelt" / "manifests"
@@ -160,6 +164,16 @@ CCR_BINARY = Path.home() / ".cargo" / "bin" / "ccr-rust"
 
 UMASK = os.umask(0)
 os.umask(UMASK)
+
+
+def resolve_command(name: str, fallback: Path | None = None) -> str | None:
+    """Return an absolute executable path, preferring PATH over a fallback."""
+    resolved = shutil.which(name)
+    if resolved:
+        return resolved
+    if fallback is not None and fallback.is_file() and os.access(fallback, os.X_OK):
+        return str(fallback)
+    return None
 
 
 def now() -> dt.datetime:
@@ -658,13 +672,19 @@ def validate_configs(
 
 def wait_idle(port: int, timeout: int) -> dict[str, Any]:
     """Use the repo idle gate so a rollback never interrupts an active turn."""
-    binary = LOCAL_BIN / "ccr-wait-idle"
-    if not binary.is_file():
-        return {"port": port, "ok": True, "skipped": "ccr-wait-idle absent"}
+    binary = resolve_command(WAIT_IDLE_COMMAND, LOCAL_BIN / WAIT_IDLE_COMMAND)
+    if binary is None:
+        return {
+            "port": port,
+            "ok": False,
+            "stage": "idle",
+            "error": f"{WAIT_IDLE_COMMAND} is not on PATH",
+        }
     try:
-        completed = subprocess.run(
+        # argv is built from the resolved idle-gate path and operator integers.
+        completed = subprocess.run(  # noqa: S603 - argv built locally, no shell
             [
-                str(binary),
+                binary,
                 "--url",
                 f"http://127.0.0.1:{port}/metrics",
                 "--timeout",
@@ -688,9 +708,13 @@ def wait_idle(port: int, timeout: int) -> dict[str, Any]:
 
 def listener_pid(port: int) -> int | None:
     """Return the PID currently owning a listener socket."""
+    lsof = resolve_command(LSOF_COMMAND, LSOF_FALLBACK)
+    if lsof is None:
+        return None
     try:
-        completed = subprocess.run(
-            ["lsof", "-tnP", f"-iTCP:{port}", "-sTCP:LISTEN"],
+        # argv is built from the resolved lsof path and a numeric port.
+        completed = subprocess.run(  # noqa: S603 - argv built locally, no shell
+            [lsof, "-tnP", f"-iTCP:{port}", "-sTCP:LISTEN"],
             capture_output=True,
             text=True,
             check=False,
@@ -704,9 +728,13 @@ def listener_pid(port: int) -> int | None:
 
 def process_text_mappings(pid: int) -> list[tuple[str, int]]:
     """Return an executable's mapped text paths and vnode inode numbers."""
+    lsof = resolve_command(LSOF_COMMAND, LSOF_FALLBACK)
+    if lsof is None:
+        return []
     try:
-        completed = subprocess.run(
-            ["lsof", "-Ffin", "-p", str(pid)],
+        # argv is built from the resolved lsof path and a numeric PID.
+        completed = subprocess.run(  # noqa: S603 - argv built locally, no shell
+            [lsof, "-Ffin", "-p", str(pid)],
             capture_output=True,
             text=True,
             check=False,
@@ -764,29 +792,61 @@ def restart_listener(
     *,
     verify_image: bool = True,
 ) -> dict[str, Any]:
-    """Idle-gate, restart, and prove the listener is healthy and current."""
+    """Idle-gate, restart through ccr-service-restart, and prove the listener."""
     idle = wait_idle(port, idle_timeout)
     if not idle.get("ok"):
         return {"label": label, "port": port, "ok": False, "stage": "idle", **idle}
     before = listener_image(port) if verify_image else {}
-    domain = f"gui/{os.getuid()}/{label}"
+    service_restart = resolve_command(SERVICE_RESTART_COMMAND)
+    if service_restart is None:
+        return {
+            "label": label,
+            "port": port,
+            "ok": False,
+            "stage": "restart",
+            "idle": idle,
+            "before": before,
+            "error": f"{SERVICE_RESTART_COMMAND} is not on PATH",
+        }
     try:
-        completed = subprocess.run(
-            ["launchctl", "kickstart", "-k", domain],
+        # argv is built from the resolved restart wrapper, a launchd label, and
+        # operator timeouts; no shell or untrusted string reaches the command.
+        # The --wait value bounds how long arbiter waits for a competing service
+        # claim; the timeout covers that wait plus the post-restart health check.
+        completed = subprocess.run(  # noqa: S603 - argv built locally, no shell
+            [
+                service_restart,
+                label,
+                "--wait",
+                f"{max(idle_timeout, 1)}s",
+                "--health-timeout",
+                f"{timeout}s",
+                "--json",
+            ],
             capture_output=True,
             text=True,
             check=False,
-            timeout=60,
+            timeout=idle_timeout + timeout + 60,
         )
     except subprocess.TimeoutExpired:
-        return {"label": label, "port": port, "ok": False, "stage": "kickstart"}
+        return {
+            "label": label,
+            "port": port,
+            "ok": False,
+            "stage": "restart",
+            "idle": idle,
+            "before": before,
+            "error": f"{SERVICE_RESTART_COMMAND} timed out",
+        }
     if completed.returncode != 0:
         return {
             "label": label,
             "port": port,
             "ok": False,
-            "stage": "kickstart",
-            "error": completed.stderr.strip()[:200],
+            "stage": "restart",
+            "idle": idle,
+            "before": before,
+            "error": (completed.stderr or completed.stdout).strip()[:400],
         }
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

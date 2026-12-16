@@ -409,13 +409,25 @@ def _delta(previous: float | None, current: float | None) -> float | None:
     return current - previous
 
 
+def aware_datetime(value: str) -> datetime:
+    """Parse an ISO8601 timestamp and require an explicit UTC offset.
+
+    A naive timestamp would make interval arithmetic depend on the watcher's
+    local timezone, so the caller's recorded time must say which zone it means.
+    """
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None or parsed.tzinfo.utcoffset(parsed) is None:
+        raise ValueError(f"timestamp lacks a timezone offset: {value!r}")
+    return parsed
+
+
 def _interval_seconds(previous: str | None, current: str) -> float | None:
     """Return the seconds between two ISO8601 timestamps, or None."""
     if not previous:
         return None
     try:
-        previous_at = datetime.fromisoformat(previous)
-        current_at = datetime.fromisoformat(current)
+        previous_at = aware_datetime(previous)
+        current_at = aware_datetime(current)
     except ValueError:
         return None
     return (current_at - previous_at).total_seconds()

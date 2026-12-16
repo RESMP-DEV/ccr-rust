@@ -174,9 +174,17 @@ MACHINE_CONSUMERS: dict[str, str] = {
 # so M4 only activates for primary interactive sessions when Z.AI is out, while
 # workers and OCR never inherit M4 as an automatic fallback tier.
 MACHINE_CONSUMER_ADDITIONAL_ROUTES: dict[str, tuple[str, ...]] = {
-    "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
-    "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
-    "workers.json": (),
+    "config.json": (
+        "minimax,DeepSeek-Flash",
+        "zai,glm-5.3-flash",
+        "minimax,MiniMax-M4",
+    ),
+    "config-auth.json": (
+        "minimax,DeepSeek-Flash",
+        "zai,glm-5.3-flash",
+        "minimax,MiniMax-M4",
+    ),
+    "workers.json": ("minimax,DeepSeek-Flash",),
 }
 MACHINE_QUOTA_SOURCES: dict[str, dict[str, Any]] = {
     "minimax": {
@@ -186,6 +194,12 @@ MACHINE_QUOTA_SOURCES: dict[str, dict[str, Any]] = {
         "pollIntervalMs": 60000,
         "staleAfterMs": 300000,
         "requestTimeoutMs": 5000,
+    },
+    "zai": {
+        "kind": "file_snapshot",
+        "snapshotFile": "/Users/kearm/ccr-rust/build/reports/zai-quota-watch/latest.json",
+        "pollIntervalMs": 30000,
+        "staleAfterMs": 600000,
     },
 }
 # Measured basis (2026-12-10, 13,854 snapshots across 98 five-hour windows in
@@ -408,8 +422,12 @@ _M4_WORKER_DIRECT_TIER_GATE: dict[str, Any] = {
 # compactionMaxEffort="inherit" because the default low cap changed the
 # effort-keyed cache prefix on compaction; MiniMax gates keep the low default.
 _ZAI_GLM54_MAIN_TIER_GATE: dict[str, Any] = {
+    "quotaSource": "zai",
+    "promoteToFront": True,
+    "promoteMinUrgencyPctPerHour": 25.0,
     "reasoningPolicy": {
-        "maxEffort": "medium",
+        "defaultEffort": "max",
+        "maxEffort": "max",
         # 2026-12-15: effort is part of this provider's KV-cache key, so
         # the default compactionMaxEffort=low cap would flip a medium/low
         # session to low on compaction and bust the cached prefix. Inherit
@@ -421,8 +439,12 @@ _ZAI_GLM54_MAIN_TIER_GATE: dict[str, Any] = {
     },
 }
 _ZAI_GLM54_WORKER_TIER_GATE: dict[str, Any] = {
+    "quotaSource": "zai",
+    "promoteToFront": True,
+    "promoteMinUrgencyPctPerHour": 25.0,
     "reasoningPolicy": {
-        "maxEffort": "low",
+        "defaultEffort": "max",
+        "maxEffort": "max",
         # 2026-12-15: effort is part of this provider's KV-cache key, so
         # the default compactionMaxEffort=low cap would flip a medium/low
         # session to low on compaction and bust the cached prefix. Inherit
@@ -481,8 +503,81 @@ _GEMINI_HYDROGEN_TIER_GATE: dict[str, Any] = {
         "bypassOnStrict": True,
     },
 }
+# 2026-12-15: DeepSeek-Flash on the MiniMax Token Plan is the only MiniMax-plan
+# model with a measured ~50% off-peak API discount (drain.jsonl: 5.11/21.7 pts/M
+# off-peak vs 9.68/49.6 on-peak, ~4.5x cheaper than M4). Promote it to front
+# during its off-peak windows (10..1 UTC and 4..6 UTC) while MiniMax has >35%
+# interval / >20% weekly headroom to split load across MiniMax and Z.AI GLM-5.4.
+_MINIMAX_DEEPSEEK_FLASH_TIER_GATE: dict[str, Any] = {
+    "maxPromptTokens": 160000,
+    "maxPromptTokensAtFullQuota": 200000,
+    "quotaSource": "minimax",
+    "minIntervalRemainingPct": 50.0,
+    "minWeeklyRemainingPct": 25.0,
+    "promoteMinIntervalRemainingPct": 95.0,
+    "promoteMinWeeklyRemainingPct": 40.0,
+    "intervalResetTaperWindowMs": 3600000,
+    "minIntervalRemainingPctAtReset": 10.0,
+    "bypassOnDirect": True,
+    "bypassOnStrict": True,
+    "promoteToFront": True,
+    "reasoningPolicy": {
+        "maxEffort": "high",
+        "toolContinuationMaxEffort": "low",
+        "largePromptTokens": 100000,
+        "largePromptMaxEffort": "medium",
+        "quotaLowIntervalPct": 35.0,
+        "quotaLowMaxEffort": "low",
+        "retryStepDown": 1,
+        "hedgeMaxEffort": "low",
+        "bypassOnStrict": True,
+    },
+    "windowOverrides": [
+        {
+            "startHourUtc": 10,
+            "endHourUtc": 1,
+            "minIntervalRemainingPct": 15.0,
+            "minWeeklyRemainingPct": 15.0,
+            "promoteMinIntervalRemainingPct": 35.0,
+            "promoteMinWeeklyRemainingPct": 20.0,
+            "maxPromptTokensAtFullQuota": 200000,
+            "reasoningPolicy": {
+                "maxEffort": "max",
+                "toolContinuationMaxEffort": "medium",
+                "largePromptTokens": 120000,
+                "largePromptMaxEffort": "high",
+                "quotaLowIntervalPct": 25.0,
+                "quotaLowMaxEffort": "low",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "low",
+                "bypassOnStrict": True,
+            },
+        },
+        {
+            "startHourUtc": 4,
+            "endHourUtc": 6,
+            "minIntervalRemainingPct": 15.0,
+            "minWeeklyRemainingPct": 15.0,
+            "promoteMinIntervalRemainingPct": 35.0,
+            "promoteMinWeeklyRemainingPct": 20.0,
+            "maxPromptTokensAtFullQuota": 200000,
+            "reasoningPolicy": {
+                "maxEffort": "max",
+                "toolContinuationMaxEffort": "medium",
+                "largePromptTokens": 120000,
+                "largePromptMaxEffort": "high",
+                "quotaLowIntervalPct": 25.0,
+                "quotaLowMaxEffort": "low",
+                "retryStepDown": 1,
+                "hedgeMaxEffort": "low",
+                "bypassOnStrict": True,
+            },
+        },
+    ],
+}
 MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
     name: {
+        "minimax,DeepSeek-Flash": copy.deepcopy(_MINIMAX_DEEPSEEK_FLASH_TIER_GATE),
         "minimax,MiniMax-M4": copy.deepcopy(_M4_MAIN_TIER_GATE),
         "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_MAIN_TIER_GATE),
         "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_MAIN_TIER_GATE),
@@ -501,6 +596,7 @@ MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
 MACHINE_CONSUMER_TIER_GATES.update(
     {
         "workers.json": {
+            "minimax,DeepSeek-Flash": copy.deepcopy(_MINIMAX_DEEPSEEK_FLASH_TIER_GATE),
             "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_WORKER_TIER_GATE),
             "minimax,MiniMax-M4": copy.deepcopy(_M4_WORKER_DIRECT_TIER_GATE),
             "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_WORKER_TIER_GATE),
@@ -569,6 +665,7 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
             "glm-5.3-flashx": "glm-5.4",
         },
         "models": ["glm-5.4", "glm-5.3", "glm-5.3-flashx", "glm-5.3-flash"],
+        "maxInflight": 4,
         "honor_ratelimit_headers": False,
     },
     # 2026-12-04 user direction: a second named Z.AI key option so a
@@ -597,6 +694,7 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
             "glm-5.3-flashx": "glm-5.4",
         },
         "models": ["glm-5.4", "glm-5.3", "glm-5.3-flashx", "glm-5.3-flash"],
+        "maxInflight": 4,
         "honor_ratelimit_headers": False,
     },
     # OpenRouter remains the code-review primary. Keep the definition here so
@@ -829,7 +927,7 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
         # flat-rate fallback tier) are active. Listing MiniMax-M3.1-Flash in
         # models lets the dispatch guard serve M3-family requests as
         # MiniMax-M3.1-Flash while MiniMax-M4 keeps its own ID.
-        "models": ["MiniMax-M4", "MiniMax-M3.1-Flash"],
+        "models": ["MiniMax-M4", "DeepSeek-Flash", "MiniMax-M3.1-Flash"],
         # Required for MiniMax compatibility: adaptive thinking injection and
         # malformed-output sanitization live in the transformer. Without this
         # the registry builds an empty chain and neither runs.
@@ -907,7 +1005,7 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # (effort-keyed cache prefix) so compaction no longer clamps to low;
     # MiniMax gates keep the default. Recomputed with
     # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "96709fa3085e74204e7c21375758536e5da985c482f5e9b00d598d3cb9ada46c"
+    "412c4518df80df32df3e5e7d5a14c5f2a4edbba0b73820cc6ce1a004f67a192f"
 )
 
 

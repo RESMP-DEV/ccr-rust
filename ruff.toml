@@ -27,17 +27,23 @@ ignore = ["TRY003", "TRY301"]
 # The helpers and their tests shell out deliberately: to curl for provider
 # probes, to the local binary under test, and to POSIX tools by name. Every
 # call passes an argument array rather than a shell string, and the
-# subprocess rules would otherwise flag each of them.
-"scripts/*.py" = ["S603", "S607", "S606"]
+# subprocess rules would otherwise flag each of them. The credential and
+# recovery CLIs resolve their executables with shutil.which, so S603/S607 stay
+# enabled there and their locally constructed argv carries a narrow noqa.
+"scripts/*.py" = ["S606"]
+"scripts/ccr_crash_watch.py" = ["S603", "S607"]
+"scripts/ccr_model_benchmark_suite.py" = ["S603", "S607"]
+"scripts/ccr_provider_smoke.py" = ["S603", "S607"]
+"scripts/quality.py" = ["S603", "S607"]
 "scripts/test_*.py" = ["S603", "S607", "S606", "S103", "S310"]
 # The helpers open operator-supplied URLs with urlopen: the credential
 # probe talks to a provider's model listing, the idle gate reads a local
 # metrics endpoint, and the policy probe reads a provider listing. The URL
 # always comes from the operator's own configuration.
-"scripts/ccr_fallback_policy.py" = ["S310"]
+"scripts/ccr_fallback_policy.py" = ["S603", "S607", "S310"]
 "scripts/ccr_wait_idle.py" = ["S310"]
 "scripts/ccr_worker_usage.py" = ["S310"]
 # The anomaly scanner opens fixed localhost health and token-audit endpoints;
 # no URL comes from untrusted input.
-"scripts/ccr_anomaly.py" = ["S310"]
+"scripts/ccr_anomaly.py" = ["S603", "S607", "S310"]
 "scripts/test_ccr_fallback_runtime.py" = ["S310"]

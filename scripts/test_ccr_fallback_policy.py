@@ -485,9 +485,17 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(
             policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES,
             {
-                "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
-                "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
-                "workers.json": (),
+                "config.json": (
+                    "minimax,DeepSeek-Flash",
+                    "zai,glm-5.3-flash",
+                    "minimax,MiniMax-M4",
+                ),
+                "config-auth.json": (
+                    "minimax,DeepSeek-Flash",
+                    "zai,glm-5.3-flash",
+                    "minimax,MiniMax-M4",
+                ),
+                "workers.json": ("minimax,DeepSeek-Flash",),
             },
         )
         self.assertEqual(
@@ -513,7 +521,10 @@ class PolicyTests(unittest.TestCase):
         minimax = policy.MACHINE_SHARED_PROVIDERS["minimax"]
         self.assertEqual(minimax["auth_header"], "authorization")
         self.assertNotIn("modelMap", minimax)
-        self.assertEqual(minimax["models"], ["MiniMax-M4", "MiniMax-M3.1-Flash"])
+        self.assertEqual(
+            minimax["models"],
+            ["MiniMax-M4", "DeepSeek-Flash", "MiniMax-M3.1-Flash"],
+        )
         self.assertEqual(minimax["transformer"], {"use": ["minimax"]})
         # The 2026-10-22 token-collision budget was removed 2026-10-25 by
         # user direction: during Z.AI window walls, deferral became
@@ -748,6 +759,7 @@ class PolicyTests(unittest.TestCase):
             derived["Router"]["tiers"],
             [
                 "zai,glm-5.4",
+                "minimax,DeepSeek-Flash",
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
@@ -756,9 +768,17 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(
             policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES,
             {
-                "config.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
-                "config-auth.json": ("zai,glm-5.3-flash", "minimax,MiniMax-M4"),
-                "workers.json": (),
+                "config.json": (
+                    "minimax,DeepSeek-Flash",
+                    "zai,glm-5.3-flash",
+                    "minimax,MiniMax-M4",
+                ),
+                "config-auth.json": (
+                    "minimax,DeepSeek-Flash",
+                    "zai,glm-5.3-flash",
+                    "minimax,MiniMax-M4",
+                ),
+                "workers.json": ("minimax,DeepSeek-Flash",),
             },
         )
 
@@ -774,12 +794,14 @@ class PolicyTests(unittest.TestCase):
         expected = {
             "config.json": [
                 "zai,glm-5.4",
+                "minimax,DeepSeek-Flash",
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
             ],
             "config-auth.json": [
                 "zai,glm-5.4",
+                "minimax,DeepSeek-Flash",
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
@@ -791,6 +813,7 @@ class PolicyTests(unittest.TestCase):
             ],
             "workers.json": [
                 "zai,glm-5.4",
+                "minimax,DeepSeek-Flash",
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
             ],
@@ -806,10 +829,13 @@ class PolicyTests(unittest.TestCase):
                     self.assertEqual(minimax["models"], ["MiniMax-M3.1-Flash"])
                 else:
                     self.assertEqual(
-                        minimax["models"], ["MiniMax-M4", "MiniMax-M3.1-Flash"]
+                        minimax["models"],
+                        ["MiniMax-M4", "DeepSeek-Flash", "MiniMax-M3.1-Flash"],
                     )
 
-    def test_m4_gate_is_main_auth_only_and_workers_reviewers_carry_own_gates(self) -> None:
+    def test_m4_gate_is_main_auth_only_and_workers_reviewers_carry_own_gates(
+        self,
+    ) -> None:
         machine_policy = policy.default_policy()
         expected_pin = hashlib.sha256(
             json.dumps(machine_policy, sort_keys=True).encode()
@@ -845,7 +871,10 @@ class PolicyTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     derived["Router"]["quotaSources"],
-                    {"minimax": expected_source},
+                    {
+                        "minimax": expected_source,
+                        "zai": copy.deepcopy(policy.MACHINE_QUOTA_SOURCES["zai"]),
+                    },
                 )
 
         for consumer in ("workers.json", "reviewers.json"):
@@ -875,7 +904,10 @@ class PolicyTests(unittest.TestCase):
                 # MiniMax quota gate, so both publish the minimax source.
                 self.assertEqual(
                     derived["Router"]["quotaSources"],
-                    {"minimax": expected_source},
+                    {
+                        "minimax": expected_source,
+                        "zai": copy.deepcopy(policy.MACHINE_QUOTA_SOURCES["zai"]),
+                    },
                 )
 
     def test_phase35d_priority_stratified_gates_windows_and_reasoning_policy(
@@ -933,7 +965,9 @@ class PolicyTests(unittest.TestCase):
             copy.deepcopy(base_config), machine_policy, "reviewers.json"
         )
         reviewers_gates = ocr["Router"]["tierGates"]
-        self.assertEqual(reviewers_gates["minimax,MiniMax-M3.1-Flash"], expected_m31_reviewers)
+        self.assertEqual(
+            reviewers_gates["minimax,MiniMax-M3.1-Flash"], expected_m31_reviewers
+        )
         self.assertNotIn("minimax,MiniMax-M4", reviewers_gates)
         self.assertIn("minimax", ocr["Router"]["quotaSources"])
 
@@ -1049,7 +1083,9 @@ class PolicyTests(unittest.TestCase):
                     | set(policy.MACHINE_CONSUMER_DIRECT_ROUTES.get(consumer, ()))
                 )
                 self.assertLessEqual(set(derived["Router"]["tierGates"]), reachable)
-                self.assertEqual(set(derived["Router"]["quotaSources"]), {"minimax"})
+                self.assertEqual(
+                    set(derived["Router"]["quotaSources"]), {"minimax", "zai"}
+                )
 
     def test_m31_gates_guard_the_minimax_request_limit(self) -> None:
         # Every M3.1-Flash gate carries maxPromptTokens=180000 (<204800 limit).

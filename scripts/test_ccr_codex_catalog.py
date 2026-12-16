@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import ccr_codex_catalog as catalog
@@ -14,7 +15,7 @@ class CodexCatalogTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.path = self.root / "catalog.json"
-        self.policy: dict[str, object] = {
+        self.policy: dict[str, Any] = {
             "version": 1,
             "routes": [
                 "zai,glm-5.4",
@@ -28,7 +29,7 @@ class CodexCatalogTests(unittest.TestCase):
                 },
             },
         }
-        self.source: dict[str, object] = {
+        self.source: dict[str, Any] = {
             "slug": "glm-5.4",
             "id": "glm-5.4",
             "model": "glm-5.4",
