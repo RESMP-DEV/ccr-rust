@@ -181,7 +181,21 @@ SOURCE_ROOT = ROOT / "src"
 # change counters in metrics/mod.rs, compaction cap propagation through
 # reasoning.rs and dispatch, and config/default/E2E coverage.
 # Measured total 63485; zero hotspot ceilings changed.
-TOTAL_CEILING = 63_485
+# Re-pinned 2026-12-15 for the e4a5b26 additions (Anthropic cache-token
+# accounting, compactionMaxEffort=inherit, MiniMax-M4 recognition) plus the
+# CCR-003 streaming split: router/streaming/mod.rs became pump.rs + wrap.rs,
+# anthropic.rs became anthropic/{mod,events}.rs, openai_translated.rs became
+# openai_translated/{mod,flush}.rs, and tests.rs became
+# tests/{mod,anthropic,events,translated}.rs. CCR-006 added the status
+# authenticated-probe handling (main.rs, main_tests.rs), the doctor
+# unexpanded-credential report (doctor.rs), and config/env_refs.rs.
+# Measured total 68046; the split module files are pinned at their measured
+# values with no headroom.
+# Re-pinned 2026-12-16 for the review fixes: shellexpand-aligned env-var
+# scanning (config/env_refs.rs), doctor verdict and tier-order handling
+# (doctor.rs), and client-key header assertions (main_tests.rs).
+# Measured total 68341; no hotspot ceilings changed.
+TOTAL_CEILING = 68_341
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
@@ -195,10 +209,17 @@ HOTSPOT_CEILINGS: dict[str, int] = {
     "router/mod.rs": 1_927,
     "router/dispatch.rs": 1_689,
     "config/mod.rs": 1_172,
-    "router/streaming/anthropic.rs": 536,
-    "router/streaming/openai_translated.rs": 449,
-    "router/streaming/tests.rs": 889,
-    "router/streaming/mod.rs": 86,
+    "router/streaming/anthropic/mod.rs": 306,
+    "router/streaming/anthropic/events.rs": 348,
+    "router/streaming/mod.rs": 18,
+    "router/streaming/openai_translated/mod.rs": 417,
+    "router/streaming/openai_translated/flush.rs": 157,
+    "router/streaming/pump.rs": 207,
+    "router/streaming/wrap.rs": 62,
+    "router/streaming/tests/mod.rs": 60,
+    "router/streaming/tests/anthropic.rs": 416,
+    "router/streaming/tests/events.rs": 269,
+    "router/streaming/tests/translated.rs": 423,
     "sse/decoder.rs": 329,
     "sse/tests.rs": 306,
     "sse/mod.rs": 59,

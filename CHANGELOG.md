@@ -13,6 +13,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `ccr-rust status` no longer treats a `/health` 200 as proof the API is
+  usable: it now probes `/v1/latencies` and reports a reachable-but-
+  unauthenticated listener distinctly from a healthy one. `--client-api-key`
+  (env `CCR_CLIENT_API_KEY`) authenticates the probe, `--liveness-only`
+  skips it, and a 401/403 from the authenticated API exits nonzero instead of
+  printing the error body as `Latencies`.
+- `ccr-rust doctor` now reports unexpanded credential references instead of
+  aborting when referenced environment variables (for example
+  `CCR_ZAI_API_KEY`) are unset: the human and `--json` reports name the
+  config path, JSON pointer, and missing variable, the listener probe still
+  runs (including with `--skip-providers`), and `serve`/`validate` keep the
+  fail-closed credential gate.
+- Split the oversized `router/streaming` hotspot files into focused modules
+  (`pump.rs`, `wrap.rs`, `anthropic/{mod,events}.rs`,
+  `openai_translated/{mod,flush}.rs`, `tests/{mod,anthropic,events,
+  translated}.rs`) with no behavior change, and re-pinned the Rust SLOC
+  ratchet at the measured post-split counts (total 68,341).
 - `/v1/responses` Anthropic-to-Responses stream usage translation
   (`anthropic_usage_to_responses_usage` / `merge_anthropic_usage`) now includes
   `cache_read_input_tokens` and `cache_creation_input_tokens` in

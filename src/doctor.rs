@@ -26,6 +26,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::UnexpandedEnvRef;
 use crate::config::{Config, Provider, ProviderProtocol};
 use crate::router::{
     build_anthropic_headers, build_openai_headers, canonical_model_name, provider_endpoint_url,
@@ -91,13 +92,20 @@ pub struct ListenerReport {
 pub struct DoctorReport {
     pub config_path: String,
     pub config_valid: bool,
+    /// Config strings that reference environment variables unset in this
+    /// shell. `serve`/`validate` fail closed on credential references; doctor
+    /// reports them by pointer and variable name instead of aborting before
+    /// the listener probe.
+    #[serde(default)]
+    pub missing_env_vars: Vec<UnexpandedEnvRef>,
     /// Tiers that do not name a configured provider/model pair.
     pub unresolved_tiers: Vec<String>,
     pub providers: Vec<ProviderReport>,
     pub listener: ListenerReport,
-    /// Overall verdict: config valid, every provider non-error, and the
-    /// listener (when reachable) matches the file. Stale models alone do not
-    /// fail the run; they are surfaced as warnings.
+    /// Overall verdict: config valid, no unresolved tiers, no missing
+    /// environment references, every provider non-error, and the listener
+    /// (when reachable) matches the file. Stale models alone do not fail the
+    /// run; they are surfaced as warnings.
     pub ok: bool,
     pub warnings: Vec<String>,
 }
@@ -252,7 +260,7 @@ pub async fn probe_listener(
     client: &reqwest::Client,
     host: &str,
     port: u16,
-    expected_tiers: &[String],
+    expected_tiers: Option<&[String]>,
     timeout: Duration,
 ) -> ListenerReport {
     let url = format!("http://{host}:{port}/health?details=1");
@@ -276,15 +284,16 @@ pub async fn probe_listener(
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect::<Vec<_>>()
             });
-            let tier_order_matches = live_tiers
-                .as_ref()
-                .map(|live| live.as_slice() == expected_tiers);
+            let tier_order_matches = expected_tiers
+                .and_then(|expected| live_tiers.as_ref().map(|live| live.as_slice() == expected));
             let detail = if !healthy {
                 format!("/health returned HTTP {code}")
             } else if tier_order_matches == Some(false) {
                 "listener is up but its in-memory tier order differs from the config file; a restart is pending".into()
             } else if live_tiers.is_none() {
                 "listener is up; /health did not expose a tier list (older build)".into()
+            } else if expected_tiers.is_none() {
+                "listener is up; the config did not load, so its tier order was not compared".into()
             } else {
                 "listener is up and its tier order matches the config".into()
             };
@@ -336,7 +345,48 @@ pub async fn run(
     timeout: Duration,
     skip_providers: bool,
 ) -> Result<DoctorReport> {
-    let config = Config::from_file(config_path)?;
+    let missing_env_vars =
+        crate::config::unexpanded_env_refs(std::path::Path::new(config_path)).unwrap_or_default();
+    let config = match Config::from_file(config_path) {
+        Ok(config) => config,
+        Err(error) if !missing_env_vars.is_empty() => {
+            // The fail-closed credential gate protects serve/validate. Doctor
+            // still reports the config path, the missing variables, and the
+            // listener state instead of exiting before any probe runs.
+            let client = reqwest::Client::new();
+            // No config tiers exist, so there is nothing to compare the live
+            // tier order against; reporting a mismatch here would falsely
+            // claim a restart is pending.
+            let listener = probe_listener(&client, host, port, None, timeout).await;
+            let mut warnings = vec![format!(
+                "configuration file {} references environment variables that are not set: {}",
+                config_path,
+                missing_env_vars
+                    .iter()
+                    .map(|r| format!("{} at {}", r.variable, r.pointer))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )];
+            warnings.push(format!("config could not be loaded: {error}"));
+            if !listener.reachable {
+                warnings.push(format!(
+                    "listener not reachable; config checks are still valid: {}",
+                    listener.detail
+                ));
+            }
+            return Ok(DoctorReport {
+                config_path: config_path.to_string(),
+                config_valid: false,
+                missing_env_vars,
+                unresolved_tiers: Vec::new(),
+                providers: Vec::new(),
+                listener,
+                ok: false,
+                warnings,
+            });
+        }
+        Err(error) => return Err(error),
+    };
     let build_support_error = config.validate_build_support().err().map(|e| e.to_string());
     let config_valid = build_support_error.is_none();
     let expected_tiers: Vec<String> = config.backend_tiers();
@@ -350,7 +400,7 @@ pub async fn run(
         }
     }
 
-    let listener = probe_listener(&client, host, port, &expected_tiers, timeout).await;
+    let listener = probe_listener(&client, host, port, Some(&expected_tiers), timeout).await;
 
     let mut warnings = Vec::new();
     for p in &providers {
@@ -368,6 +418,12 @@ pub async fn run(
     for tier in &unresolved {
         warnings.push(format!(
             "tier '{tier}' does not name a configured provider/model pair"
+        ));
+    }
+    for reference in &missing_env_vars {
+        warnings.push(format!(
+            "config value {} references unset environment variable {}",
+            reference.pointer, reference.variable
         ));
     }
     if let Some(error) = &build_support_error {
@@ -392,11 +448,16 @@ pub async fn run(
         .all(|p| !matches!(p.status, ProviderStatus::Error));
     let listener_ok =
         !listener.reachable || (listener.healthy && listener.tier_order_matches != Some(false));
-    let ok = config_valid && unresolved.is_empty() && providers_ok && listener_ok;
+    let ok = config_valid
+        && unresolved.is_empty()
+        && missing_env_vars.is_empty()
+        && providers_ok
+        && listener_ok;
 
     Ok(DoctorReport {
         config_path: config_path.to_string(),
         config_valid,
+        missing_env_vars,
         unresolved_tiers: unresolved,
         providers,
         listener,
@@ -508,7 +569,7 @@ mod tests {
             &client,
             "127.0.0.1",
             1,
-            &["a,b".into()],
+            Some(&["a,b".into()]),
             Duration::from_millis(500),
         )
         .await;
@@ -525,5 +586,213 @@ mod tests {
         let openai = provider(ProviderProtocol::Openai, &["m"]);
         let h = probe_headers(&openai).unwrap();
         assert!(h.contains_key("authorization"));
+    }
+
+    fn write_config(directory: &tempfile::TempDir, body: &serde_json::Value) -> String {
+        let path = directory.path().join("config.json");
+        std::fs::write(&path, body.to_string()).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    /// Serve a healthy `/health?details=1` with `body` so doctor compares a
+    /// live listener's tier list without a real router.
+    async fn healthy_listener(body: serde_json::Value) -> (String, u16) {
+        let app = axum::Router::new().route(
+            "/health",
+            axum::routing::get(move || async move { axum::Json(body.clone()) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        ("127.0.0.1".to_string(), address.port())
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_missing_credential_env_vars_instead_of_failing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config(
+            &directory,
+            &json!({
+                "Providers": [{
+                    "name": "mock",
+                    "api_base_url": "http://127.0.0.1:9",
+                    "api_key": "${CCR_DOCTOR_TEST_MISSING_API_KEY}",
+                    "models": ["test-model"]
+                }],
+                "Router": {"default": "mock,test-model"}
+            }),
+        );
+
+        let report = run(&path, "127.0.0.1", 9, Duration::from_millis(200), true)
+            .await
+            .expect("doctor must surface the report instead of failing closed");
+
+        assert!(!report.config_valid);
+        assert!(!report.ok);
+        assert!(report.providers.is_empty());
+        assert_eq!(report.missing_env_vars.len(), 1);
+        assert_eq!(
+            report.missing_env_vars[0].variable,
+            "CCR_DOCTOR_TEST_MISSING_API_KEY"
+        );
+        assert_eq!(report.missing_env_vars[0].pointer, "/Providers/0/api_key");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(&path)),
+            "warnings must name the config path: {:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("CCR_DOCTOR_TEST_MISSING_API_KEY")),
+            "warnings must name the missing variable: {:?}",
+            report.warnings
+        );
+        assert!(
+            !report.listener.reachable,
+            "the listener probe must still run"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_loads_config_when_referenced_env_vars_are_set() {
+        let variable = "CCR_DOCTOR_TEST_SET_API_KEY";
+        {
+            let _guard = crate::config::env_test_lock();
+            std::env::set_var(variable, "secret");
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config(
+            &directory,
+            &json!({
+                "Providers": [{
+                    "name": "mock",
+                    "api_base_url": "http://127.0.0.1:9",
+                    "api_key": "${CCR_DOCTOR_TEST_SET_API_KEY}",
+                    "models": ["test-model"]
+                }],
+                "Router": {"default": "mock,test-model"}
+            }),
+        );
+
+        let report = run(&path, "127.0.0.1", 9, Duration::from_millis(200), true)
+            .await
+            .unwrap();
+        {
+            let _guard = crate::config::env_test_lock();
+            std::env::remove_var(variable);
+        }
+
+        assert!(report.config_valid);
+        assert!(report.missing_env_vars.is_empty());
+    }
+
+    #[tokio::test]
+    async fn doctor_fails_when_config_loads_with_a_missing_non_credential_env_ref() {
+        {
+            let _guard = crate::config::env_test_lock();
+            std::env::remove_var("CCR_DOCTOR_TEST_MISSING_BASE_URL");
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config(
+            &directory,
+            &json!({
+                "Providers": [{
+                    "name": "mock",
+                    "api_base_url": "$CCR_DOCTOR_TEST_MISSING_BASE_URL",
+                    "api_key": "literal-key",
+                    "models": ["test-model"]
+                }],
+                "Router": {"default": "mock,test-model"}
+            }),
+        );
+
+        let report = run(&path, "127.0.0.1", 9, Duration::from_millis(200), true)
+            .await
+            .expect("the credential gate ignores non-credential fields");
+
+        assert!(
+            report.config_valid,
+            "a raw api_base_url does not fail the config load"
+        );
+        assert_eq!(report.missing_env_vars.len(), 1);
+        assert_eq!(
+            report.missing_env_vars[0].pointer,
+            "/Providers/0/api_base_url"
+        );
+        assert!(
+            !report.ok,
+            "a missing env reference must fail doctor even when the config loads"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("CCR_DOCTOR_TEST_MISSING_BASE_URL")),
+            "warnings must name the missing variable: {:?}",
+            report.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_config_load_failure_does_not_compare_live_tiers() {
+        let (host, port) =
+            healthy_listener(json!({"default": "mock,test-model", "tiers": ["mock,test-model"]}))
+                .await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config(
+            &directory,
+            &json!({
+                "Providers": [{
+                    "name": "mock",
+                    "api_base_url": "http://127.0.0.1:9",
+                    "api_key": "${CCR_DOCTOR_TEST_MISSING_API_KEY}",
+                    "models": ["test-model"]
+                }],
+                "Router": {"default": "mock,test-model"}
+            }),
+        );
+
+        let report = run(&path, &host, port, Duration::from_millis(500), true)
+            .await
+            .expect("doctor must report the missing reference and the live listener");
+
+        assert!(!report.config_valid);
+        assert!(report.listener.reachable);
+        assert!(report.listener.healthy);
+        assert_eq!(
+            report.listener.tier_order_matches, None,
+            "without a loaded config there is no expected tier order"
+        );
+        assert!(
+            !report.listener.detail.contains("restart is pending"),
+            "a config-load failure must not be reported as a pending restart: {}",
+            report.listener.detail
+        );
+        assert!(!report.ok);
+    }
+
+    #[tokio::test]
+    async fn doctor_still_fails_on_unparseable_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        std::fs::write(&path, "{not json").unwrap();
+
+        let error = run(
+            path.to_str().unwrap(),
+            "127.0.0.1",
+            9,
+            Duration::from_millis(100),
+            true,
+        )
+        .await
+        .expect_err("a malformed config is not an unexpanded-credential case");
+        assert!(error.to_string().contains("parse config JSON"));
     }
 }

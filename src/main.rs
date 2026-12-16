@@ -108,6 +108,13 @@ Examples:
         host: String,
         #[arg(short, long, default_value = "3456")]
         port: u16,
+        /// Client API key for the authenticated observability endpoints
+        /// (env: CCR_CLIENT_API_KEY)
+        #[arg(long, env = "CCR_CLIENT_API_KEY")]
+        client_api_key: Option<String>,
+        /// Only check the unauthenticated /health liveness endpoint
+        #[arg(long)]
+        liveness_only: bool,
     },
     /// Validate config file syntax and providers
     #[command(after_help = "Example:\n  ccr-rust --config examples/config.minimal.json validate")]
@@ -799,6 +806,12 @@ fn render_doctor(report: &ccr_rust::doctor::DoctorReport) {
     for tier in &report.unresolved_tiers {
         println!("  \u{2717} tier '{tier}' names no configured provider/model");
     }
+    if !report.missing_env_vars.is_empty() {
+        println!("Unexpanded environment references:");
+        for reference in &report.missing_env_vars {
+            println!("  \u{2717} {} at {}", reference.variable, reference.pointer);
+        }
+    }
     if report.providers.is_empty() {
         println!("\u{2022} provider probes skipped");
     } else {
@@ -855,7 +868,53 @@ fn render_doctor(report: &ccr_rust::doctor::DoctorReport) {
     );
 }
 
-async fn check_status(host: &str, port: u16) -> anyhow::Result<()> {
+/// Outcome of probing an authenticated observability endpoint.
+#[derive(Debug, PartialEq)]
+enum EndpointProbe {
+    /// The endpoint answered 2xx with a JSON body.
+    Authorized(serde_json::Value),
+    /// The listener answered 401/403: it is reachable, but the client API
+    /// key is missing or invalid.
+    Unauthorized(reqwest::StatusCode),
+}
+
+/// GET `url`, presenting the client API key in both accepted header forms.
+///
+/// Only 2xx responses are treated as a healthy authenticated endpoint: a
+/// 401/403 response is reported as [`EndpointProbe::Unauthorized`] instead of
+/// being mistaken for the endpoint's payload.
+async fn probe_authenticated_endpoint(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+) -> anyhow::Result<EndpointProbe> {
+    let mut request = client.get(url).timeout(std::time::Duration::from_secs(5));
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        request = request
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+            .header("x-api-key", key);
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    if status.is_success() {
+        Ok(EndpointProbe::Authorized(
+            response.json::<serde_json::Value>().await?,
+        ))
+    } else if status == reqwest::StatusCode::UNAUTHORIZED
+        || status == reqwest::StatusCode::FORBIDDEN
+    {
+        Ok(EndpointProbe::Unauthorized(status))
+    } else {
+        anyhow::bail!("observability endpoint returned {status}")
+    }
+}
+
+async fn check_status(
+    host: &str,
+    port: u16,
+    api_key: Option<&str>,
+    liveness_only: bool,
+) -> anyhow::Result<()> {
     let client = reqwest::Client::new();
     let url = format!("http://{}:{}/health", host, port);
 
@@ -866,13 +925,38 @@ async fn check_status(host: &str, port: u16) -> anyhow::Result<()> {
         .await
     {
         Ok(resp) if resp.status().is_success() => {
+            if liveness_only {
+                println!(
+                    "✓ CCR-Rust running on {}:{} (liveness only; authenticated endpoints not checked)",
+                    host, port
+                );
+                return Ok(());
+            }
             println!("✓ CCR-Rust running on {}:{}", host, port);
 
-            // Fetch latencies
+            // `/health` is unauthenticated liveness only. Confirm the
+            // authenticated observability API actually answers before
+            // reporting the router healthy.
             let lat_url = format!("http://{}:{}/v1/latencies", host, port);
-            if let Ok(lat_resp) = client.get(&lat_url).send().await {
-                if let Ok(json) = lat_resp.json::<serde_json::Value>().await {
+            match probe_authenticated_endpoint(&client, &lat_url, api_key).await {
+                Ok(EndpointProbe::Authorized(json)) => {
                     println!("Latencies: {}", serde_json::to_string_pretty(&json)?);
+                }
+                Ok(EndpointProbe::Unauthorized(status)) => {
+                    eprintln!(
+                        "✗ CCR-Rust listener is reachable on {}:{} but the authenticated API returned {}",
+                        host, port, status
+                    );
+                    eprintln!(
+                        "  set CCR_CLIENT_API_KEY or pass --client-api-key, or use --liveness-only"
+                    );
+                    anyhow::bail!("authenticated API returned {status}");
+                }
+                Err(error) => {
+                    // A non-auth failure of one observability route does not
+                    // mean the listener is down, but never print its error
+                    // body as if it were the latency report.
+                    eprintln!("Latencies unavailable: {error}");
                 }
             }
             Ok(())
@@ -956,8 +1040,13 @@ async fn main() -> Result<()> {
                 )
                 .await?;
             }
-            Some(Commands::Status { host, port }) => {
-                check_status(&host, port).await?;
+            Some(Commands::Status {
+                host,
+                port,
+                client_api_key,
+                liveness_only,
+            }) => {
+                check_status(&host, port, client_api_key.as_deref(), liveness_only).await?;
             }
             Some(Commands::Validate) => {
                 validate_config(&config_path)?;

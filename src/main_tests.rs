@@ -1,6 +1,7 @@
 use super::*;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 fn app(authenticated: bool) -> (Router, tempfile::TempDir) {
@@ -167,5 +168,189 @@ fn enabled_feature_summary_matches_cfg() {
     assert!(
         summary.split(',').all(|f| !f.trim().is_empty()),
         "summary must not contain empty entries: {summary:?}"
+    );
+}
+
+/// Serve a fake router whose `/v1/latencies` answers `latencies_status`.
+///
+/// `/health` always answers 200, matching the real unauthenticated liveness
+/// route, so these tests exercise the post-liveness authentication check.
+/// When `expected_key` is set, the latency route accepts either supported
+/// header form and rejects anything else with 401, so the tests prove the
+/// client key is actually sent rather than being ignored by a rubber-stamp
+/// server. Every received request's headers are recorded for assertions.
+async fn status_test_server(
+    latencies_status: StatusCode,
+    expected_key: Option<&str>,
+) -> (String, Arc<Mutex<Vec<HeaderMap>>>) {
+    let expected_key = expected_key.map(str::to_owned);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&captured);
+    let app = Router::new()
+        .route("/health", axum::routing::get(|| async { StatusCode::OK }))
+        .route(
+            "/v1/latencies",
+            axum::routing::get(move |headers: HeaderMap| {
+                let record = Arc::clone(&record);
+                async move {
+                    record.lock().unwrap().push(headers.clone());
+                    let authorized = expected_key.as_deref().is_none_or(|key| {
+                        let bearer = format!("Bearer {key}");
+                        headers
+                            .get(reqwest::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            == Some(bearer.as_str())
+                            || headers
+                                .get("x-api-key")
+                                .and_then(|value| value.to_str().ok())
+                                == Some(key)
+                    });
+                    let status = if authorized {
+                        latencies_status
+                    } else {
+                        StatusCode::UNAUTHORIZED
+                    };
+                    let body = serde_json::json!({
+                        "error": {"message": "missing or invalid client API key"}
+                    });
+                    (status, axum::Json(body))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("127.0.0.1:{}", address.port()), captured)
+}
+
+fn split_host_port(address: &str) -> (String, u16) {
+    let (host, port) = address.rsplit_once(':').unwrap();
+    (host.to_string(), port.parse().unwrap())
+}
+
+#[tokio::test]
+async fn probe_classifies_401_as_reachable_but_unauthorized() {
+    let (address, captured) = status_test_server(StatusCode::OK, Some("client-key")).await;
+    let client = reqwest::Client::new();
+    let probe = probe_authenticated_endpoint(
+        &client,
+        &format!("http://{address}/v1/latencies"),
+        Some("wrong-key"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        probe,
+        EndpointProbe::Unauthorized(reqwest::StatusCode::UNAUTHORIZED),
+        "a 401 latency response must be classified as an auth failure, not a payload"
+    );
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 1, "the latency route must be probed once");
+    assert_eq!(
+        captured[0]
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer wrong-key"),
+        "the fake listener must reject the presented key, not ignore headers"
+    );
+}
+
+#[tokio::test]
+async fn probe_returns_the_payload_on_2xx() {
+    let (address, captured) = status_test_server(StatusCode::OK, Some("client-key")).await;
+    let client = reqwest::Client::new();
+    let probe = probe_authenticated_endpoint(
+        &client,
+        &format!("http://{address}/v1/latencies"),
+        Some("client-key"),
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(probe, EndpointProbe::Authorized(_)));
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 1, "the latency route must be probed once");
+    assert_eq!(
+        captured[0]
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer client-key"),
+        "the probe must present the client key as a bearer token"
+    );
+    assert_eq!(
+        captured[0]
+            .get("x-api-key")
+            .and_then(|value| value.to_str().ok()),
+        Some("client-key"),
+        "the probe must also present the client key in the x-api-key header"
+    );
+}
+
+#[tokio::test]
+async fn check_status_fails_when_latency_endpoint_is_unauthenticated() {
+    let (address, captured) = status_test_server(StatusCode::OK, Some("client-key")).await;
+    let (host, port) = split_host_port(&address);
+
+    let error = check_status(&host, port, None, false)
+        .await
+        .expect_err("a 401 from /v1/latencies must fail the status check");
+    assert!(
+        error.to_string().contains("401"),
+        "the failure must name the HTTP status: {error}"
+    );
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 1, "the latency route must be probed once");
+    assert!(
+        !captured[0].contains_key(reqwest::header::AUTHORIZATION),
+        "without a client key no bearer header may be sent"
+    );
+}
+
+#[tokio::test]
+async fn check_status_succeeds_with_a_valid_client_key() {
+    let (address, captured) = status_test_server(StatusCode::OK, Some("client-key")).await;
+    let (host, port) = split_host_port(&address);
+
+    check_status(&host, port, Some("client-key"), false)
+        .await
+        .expect("a 2xx latency response must pass the status check");
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 1, "the latency route must be probed once");
+    assert_eq!(
+        captured[0]
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer client-key"),
+        "check_status must present --client-api-key / CCR_CLIENT_API_KEY as a bearer token"
+    );
+    assert_eq!(
+        captured[0]
+            .get("x-api-key")
+            .and_then(|value| value.to_str().ok()),
+        Some("client-key"),
+        "check_status must also present the key in the x-api-key header"
+    );
+}
+
+#[tokio::test]
+async fn check_status_liveness_only_skips_the_authenticated_probe() {
+    let (address, captured) =
+        status_test_server(StatusCode::UNAUTHORIZED, Some("client-key")).await;
+    let (host, port) = split_host_port(&address);
+
+    check_status(&host, port, None, true)
+        .await
+        .expect("--liveness-only must ignore the authenticated API status");
+
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "--liveness-only must not call the authenticated latency route"
     );
 }

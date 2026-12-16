@@ -9,6 +9,7 @@
 use super::tests::tracked_context;
 use super::*;
 use crate::transformer::TransformerChain;
+use bytes::Bytes;
 
 /// Counter value for one metric family and label set, read from the
 /// default Prometheus registry.

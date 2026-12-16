@@ -2,6 +2,8 @@
 pub(crate) mod model_map;
 pub mod policy;
 pub use policy::RuntimePolicy;
+mod env_refs;
+pub use env_refs::{unexpanded_env_refs, UnexpandedEnvRef};
 mod types;
 pub use types::*;
 
