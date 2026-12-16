@@ -800,6 +800,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSONL file --watch appends to (default: %(default)s)",
     )
     parser.add_argument(
+        "--snapshot-file",
+        default=None,
+        help="optional path to atomically write a ccr-rust file_snapshot JSON on each successful quota poll",
+    )
+    parser.add_argument(
         "--key-file",
         default=DEFAULT_KEY_FILE,
         help="JSON credentials file holding CCR_ZAI_API_KEY (default: %(default)s)",
@@ -822,6 +827,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="model-usage window length in hours (default: %(default)s)",
     )
     return parser
+
+
+def extract_ccr_snapshot(record: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Extract a ccr-rust file_snapshot payload from a poll record's TOKENS_LIMIT entry."""
+    quota = record.get("quota")
+    if not isinstance(quota, Mapping) or not quota.get("ok"):
+        return None
+    limits = quota.get("limits")
+    if not isinstance(limits, Sequence):
+        return None
+    for entry in limits:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("type") != "TOKENS_LIMIT":
+            continue
+        used_pct = to_float(entry.get("percentage"))
+        if used_pct is None:
+            continue
+        remaining_pct = max(0.0, min(100.0, 100.0 - used_pct))
+        payload: dict[str, Any] = {"interval_remaining_pct": remaining_pct}
+        reset_raw = to_float(entry.get("next_reset_time"))
+        if reset_raw is not None and reset_raw > 0:
+            payload["end_time"] = int(round(reset_raw))
+        return payload
+    return None
+
+
+def write_snapshot_atomic(snapshot_path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write a JSON snapshot file via a sibling temp file + os.replace."""
+    snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = snapshot_path.with_name(f".{snapshot_path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp_path, snapshot_path)
 
 
 def watch_loop(monitor: ZaiMonitor, args: argparse.Namespace) -> int:
@@ -854,6 +892,16 @@ def watch_loop(monitor: ZaiMonitor, args: argparse.Namespace) -> int:
             except OSError as error:
                 print(f"error: cannot write {out_path}: {error}", file=sys.stderr)
                 return 2
+            if args.snapshot_file:
+                snap = extract_ccr_snapshot(record)
+                if snap is not None:
+                    try:
+                        write_snapshot_atomic(Path(args.snapshot_file), snap)
+                    except OSError as error:
+                        print(
+                            f"error: cannot write snapshot {args.snapshot_file}: {error}",
+                            file=sys.stderr,
+                        )
             if record["errors"]:
                 first = record["errors"][0]
                 print(
@@ -891,6 +939,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             previous_state=None,
             mode="once",
         )
+        if args.snapshot_file:
+            snap = extract_ccr_snapshot(record)
+            if snap is not None:
+                try:
+                    write_snapshot_atomic(Path(args.snapshot_file), snap)
+                except OSError as error:
+                    print(
+                        f"error: cannot write snapshot {args.snapshot_file}: {error}",
+                        file=sys.stderr,
+                    )
+                    return 2
         print(json.dumps(record, sort_keys=True))
         return 3 if record["errors"] else 0
     return watch_loop(monitor, args)
