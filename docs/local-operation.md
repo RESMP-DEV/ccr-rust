@@ -80,13 +80,22 @@ installed launcher module, and busy listeners must wait for an idle restart.
 | `~/.claude-code-router/runtime-credentials.json` | Private credential values, mode `0600`; never print or commit |
 | `~/.claude-code-router/serve*.py` | Load allowed credentials and execute governed CCR listeners |
 | `~/Library/LaunchAgents/com.kearm.ccr-rust.plist` | Start at login and restart after exit |
-| `~/Library/LaunchAgents/com.kearm.strata-b550-tunnel.plist` | Forward `127.0.0.1:18081` to the keyed B550 Strata service through the ZeroTier-first `strata_b550_tunnel.sh` fallback sequence |
+| `~/Library/LaunchAgents/com.kearm.strata-b550-tunnel.plist` | Forward `127.0.0.1:18081` and `127.0.0.1:18082` to the keyed B550 Strata services through the ZeroTier-first `strata_b550_tunnel.sh` fallback sequence |
 | `~/Library/LaunchAgents/com.kearm.tetra-vllm-tunnel.plist` | Forward `127.0.0.1:18317` to Tetra's loopback vLLM on `127.0.0.1:30001` through the named `tetra` SSH alias; installed 2026-12-11 with user authorization, while the `tetra-vllm` provider itself stays registered but unrouted |
 | `~/.claude-code-router/logs/` | Service logs; inspect locally, redact before sharing |
 | `~/.local/bin/{ccr-local,claude-ccr,codex-ccr}` | Service and opt-in client launchers; `claude-ccr` is a retired exit-2 stub (recorded in `RETIRED_BIN_FILES` in `scripts/ccr_recovery.py` so restores never resurrect it) |
 | `~/.codex/ccr.config.toml` | CCR provider profile for the installed Codex fork |
 | `~/.codex/ccr-live-model-catalog.json` | Codex model metadata; an unlisted slug falls back to generic metadata |
 | `~/.claude-code-router/LOCAL_SETUP.md` | Machine-specific setup and acceptance receipt |
+
+Both GPU tunnel LaunchAgents (`com.kearm.strata-b550-tunnel` for `:18081`/`:18082`
+and `com.kearm.tetra-vllm-tunnel` for `:18317`) remain loaded so the forwards
+reconnect automatically, but the seats behind them are dormant and unrouted:
+B550's `strata-qwen4.service` stopped on 2026-12-15 and
+`strata-qwen4-b.service` is disabled, while Tetra's
+`qwen4-nvfp4-serve-live` was cleanly stopped on 2026-12-14 so its GPUs serve
+training and phonon work. A listening local port therefore does not mean the
+remote engine is serving.
 
 On the maintainer's Mac, Claude Code itself is deliberately not routed through
 CCR: it uses the native Anthropic subscription login, so no `apiKeyHelper`,

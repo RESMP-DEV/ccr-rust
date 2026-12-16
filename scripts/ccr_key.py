@@ -374,7 +374,9 @@ def command_verify(args: argparse.Namespace) -> int:
         "--json",
     ]
     try:
-        completed = subprocess.run(
+        # argv is built locally from the resolved policy binary and operator
+        # flags; no shell or untrusted string reaches the executable.
+        completed = subprocess.run(  # noqa: S603 - argv built locally, no shell
             argv,
             capture_output=True,
             text=True,

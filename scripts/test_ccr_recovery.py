@@ -563,6 +563,9 @@ class RecoveryTests(unittest.TestCase):
             run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
             result = recovery.restore(snapshot, apply=True, restart=True)
         self.assertTrue(idle.called)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index("--wait") + 1], "900s")
+        self.assertEqual(run.call_args.kwargs["timeout"], 900 + 60 + 60)
         self.assertEqual(result["stage"], "applied")
         self.assertTrue(result["ok"], result)
         self.assertTrue(all(item["ok"] for item in result["restarted"]))

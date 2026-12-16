@@ -59,8 +59,9 @@ modes are documented read-only and take no snapshot.
 beside its destination, fsyncs, then moves it into place, so an interrupted
 restore cannot leave a half-written config. Only after the files are written are
 the consumer configs re-parsed; a restore that leaves invalid JSON does not
-restart anything. With `--restart`, each listener waits on `ccr-wait-idle`
-before `launchctl kickstart -k`, so a rollback never interrupts a live turn.
+restart anything. With `--restart`, each listener is gated by `ccr-wait-idle`
+and then restarted through `ccr-service-restart`, which passes `--wait` through
+to `arbiter service restart`, so a rollback never interrupts a live turn.
 
 A symlink is restored as a symlink. The manifest records whether a captured
 path was a link, because re-deriving that from live state cannot work: the whole

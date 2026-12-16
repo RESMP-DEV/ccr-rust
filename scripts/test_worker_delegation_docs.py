@@ -279,7 +279,9 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
     def test_parent_sessions_description_covers_every_launcher_command(self) -> None:
         launchers = sorted(_load_launcher_commands())
         self.assertIn("agy-ccr-worker", launchers)
-        guide = self.section("docs/worker-inspection.md", "## Worker invocation and usage")
+        guide = self.section(
+            "docs/worker-inspection.md", "## Worker invocation and usage"
+        )
         self.assertIn("LAUNCHER_COMMANDS", guide)
         for launcher in launchers:
             with self.subTest(launcher=launcher):

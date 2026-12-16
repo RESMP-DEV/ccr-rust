@@ -245,6 +245,14 @@ itself remains unauthenticated and must stay reachable only through the SSH
 tunnel. Tetra is not a normal local tier because Elliot may reclaim or stop the
 guest service at any time; CCR never manages the remote engine.
 
+Both GPU seats are dormant as of mid-December 2026: B550's
+`strata-qwen4.service` stopped on 2026-12-15 (`strata-qwen4-b.service`
+disabled) and Tetra's `qwen4-nvfp4-serve-live` was cleanly stopped on
+2026-12-14 while its GPUs serve training and phonon work. Their tunnel
+LaunchAgents remain loaded for auto-reconnect, but no engine answers behind
+`:18081`/`:18082` or `:18317`; see
+[Local operation](local-operation.md#existing-workstation-setup).
+
 A mixed task splits along the lane boundary instead of becoming one broad
 network-authorized or broad-write worker. The split is internal launch context:
 it belongs in the briefs and the project receipt, never in the conversation,
