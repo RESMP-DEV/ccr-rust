@@ -730,3 +730,59 @@ fn compaction_max_effort_inherit_disables_cap_in_base_and_overrides() {
     })))
     .is_err());
 }
+
+#[test]
+fn promote_min_urgency_pct_per_hour_validates_and_overrides() {
+    let valid = load_config_from_router(router_with_gate(serde_json::json!({
+        "quotaSource": "minimax_plan",
+        "promoteToFront": true,
+        "promoteMinUrgencyPctPerHour": 25.0,
+        "windowOverrides": [
+            {
+                "startHourUtc": 10,
+                "endHourUtc": 14,
+                "promoteMinUrgencyPctPerHour": 15.0
+            }
+        ]
+    })))
+    .expect("valid promoteMinUrgencyPctPerHour");
+    let gate = &valid.router().tier_gates["minimax,MiniMax-M4"];
+    assert_eq!(
+        gate.effective_at_utc_hour(5)
+            .promote_min_urgency_pct_per_hour,
+        Some(25.0)
+    );
+    assert_eq!(
+        gate.effective_at_utc_hour(12)
+            .promote_min_urgency_pct_per_hour,
+        Some(15.0)
+    );
+
+    // Reject negative urgency threshold.
+    assert!(load_config_from_router(router_with_gate(serde_json::json!({
+        "quotaSource": "minimax_plan",
+        "promoteToFront": true,
+        "promoteMinUrgencyPctPerHour": -1.0
+    })))
+    .is_err());
+
+    // Reject missing quotaSource.
+    assert!(load_config_from_router(router_with_gate(serde_json::json!({
+        "promoteToFront": true,
+        "promoteMinUrgencyPctPerHour": 25.0
+    })))
+    .is_err());
+
+    // Reject negative urgency threshold inside windowOverrides.
+    assert!(load_config_from_router(router_with_gate(serde_json::json!({
+        "quotaSource": "minimax_plan",
+        "windowOverrides": [
+            {
+                "startHourUtc": 10,
+                "endHourUtc": 14,
+                "promoteMinUrgencyPctPerHour": -0.5
+            }
+        ]
+    })))
+    .is_err());
+}

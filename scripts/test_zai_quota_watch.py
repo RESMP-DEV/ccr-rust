@@ -732,3 +732,27 @@ class ZaiQuotaWatchTests(unittest.TestCase):
         record = json.loads(lines[0])
         self.assertEqual(record["mode"], "watch")
         self.assertTrue(record["quota"]["ok"])
+
+    def test_snapshot_file_written_atomically_on_once(self) -> None:
+        snap_path = Path(self.tmp.name) / "latest.json"
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = watch.main(
+                [
+                    "--once",
+                    "--key-file",
+                    str(self.key_file),
+                    "--origin",
+                    self.origin,
+                    "--snapshot-file",
+                    str(snap_path),
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(snap_path.exists())
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        self.assertIn("interval_remaining_pct", snap)
+        self.assertGreaterEqual(snap["interval_remaining_pct"], 0.0)
+        self.assertLessEqual(snap["interval_remaining_pct"], 100.0)
+        self.assertIn("end_time", snap)
+        self.assertIsInstance(snap["end_time"], int)

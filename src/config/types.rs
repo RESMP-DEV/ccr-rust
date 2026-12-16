@@ -1211,6 +1211,13 @@ pub struct TierGateWindowOverride {
 
     #[serde(
         default,
+        rename = "promoteMinUrgencyPctPerHour",
+        alias = "promote_min_urgency_pct_per_hour"
+    )]
+    pub promote_min_urgency_pct_per_hour: Option<f64>,
+
+    #[serde(
+        default,
         rename = "intervalResetTaperWindowMs",
         alias = "interval_reset_taper_window_ms"
     )]
@@ -1278,6 +1285,7 @@ pub struct EffectiveTierGate<'a> {
     pub min_weekly_remaining_pct: Option<f64>,
     pub promote_min_interval_remaining_pct: Option<f64>,
     pub promote_min_weekly_remaining_pct: Option<f64>,
+    pub promote_min_urgency_pct_per_hour: Option<f64>,
     pub interval_reset_taper_window_ms: Option<u64>,
     pub min_interval_remaining_pct_at_reset: Option<f64>,
     pub bypass_on_direct: bool,
@@ -1334,6 +1342,13 @@ pub struct TierGateConfig {
         alias = "promote_min_weekly_remaining_pct"
     )]
     pub promote_min_weekly_remaining_pct: Option<f64>,
+
+    #[serde(
+        default,
+        rename = "promoteMinUrgencyPctPerHour",
+        alias = "promote_min_urgency_pct_per_hour"
+    )]
+    pub promote_min_urgency_pct_per_hour: Option<f64>,
 
     #[serde(
         default,
@@ -1418,6 +1433,9 @@ impl TierGateConfig {
             promote_min_weekly_remaining_pct: ov
                 .and_then(|o| o.promote_min_weekly_remaining_pct)
                 .or(self.promote_min_weekly_remaining_pct),
+            promote_min_urgency_pct_per_hour: ov
+                .and_then(|o| o.promote_min_urgency_pct_per_hour)
+                .or(self.promote_min_urgency_pct_per_hour),
             interval_reset_taper_window_ms: ov
                 .and_then(|o| o.interval_reset_taper_window_ms)
                 .or(self.interval_reset_taper_window_ms),
@@ -1467,6 +1485,7 @@ impl Default for TierGateConfig {
             min_weekly_remaining_pct: None,
             promote_min_interval_remaining_pct: None,
             promote_min_weekly_remaining_pct: None,
+            promote_min_urgency_pct_per_hour: None,
             interval_reset_taper_window_ms: None,
             min_interval_remaining_pct_at_reset: None,
             bypass_on_direct: default_true(),
