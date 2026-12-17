@@ -286,11 +286,14 @@ _M31_MAIN_TIER_GATE: dict[str, Any] = {
 # 2026-12-10: background worker M3.1-Flash (workers.json, :3457) previously
 # used minIntervalRemainingPct 10.0 with bypassOnDirect=True, making the gate
 # a live no-op for explicit worker pins and starving foreground M4 during
-# awake peak (91.2%-99.8% used). Setting bypassOnDirect=False enforces a 35%
+# awake peak (91.2%-99.8% used). Setting bypassOnDirect=False enforces a 20%
 # interval / 15% weekly peak floor (tapering to 10% in the final 30 minutes
 # before reset) and drops to 10% interval / 10% weekly (5% at reset) during
 # the 15:00-01:00 UTC off-peak window, with concurrency/quota/prompt reasoning
-# modulation. Strict pins still bypass. Note: ccr-rust tier gates fail open
+# modulation. Strict pins still bypass. 2026-12-16 operator direction: lower
+# the peak interval floor from 35% to 20% so the background worker gate tracks
+# the current MiniMax 5h saturation profile; the 15% weekly floor and the
+# off-peak 10%/10% floors are unchanged. Note: ccr-rust tier gates fail open
 # when the minimax quota snapshot is missing or older than staleAfterMs
 # (300000 ms) so a transient poller blip does not strand requests;
 # stale-telemetry detection is monitored via ccr-anomaly / poller health
@@ -299,7 +302,7 @@ _M31_WORKER_TIER_GATE: dict[str, Any] = {
     # Same 204,800-token upstream limit guard as the main/auth M3.1-Flash gate.
     "maxPromptTokens": 180000,
     "quotaSource": "minimax",
-    "minIntervalRemainingPct": 35.0,
+    "minIntervalRemainingPct": 20.0,
     "minWeeklyRemainingPct": 15.0,
     "intervalResetTaperWindowMs": 1800000,
     "minIntervalRemainingPctAtReset": 10.0,
@@ -508,14 +511,20 @@ _GEMINI_HYDROGEN_TIER_GATE: dict[str, Any] = {
 # off-peak vs 9.68/49.6 on-peak, ~4.5x cheaper than M4). Promote it to front
 # during its off-peak windows (10..1 UTC and 4..6 UTC) while MiniMax has >35%
 # interval / >20% weekly headroom to split load across MiniMax and Z.AI GLM-5.4.
+# 2026-12-16 operator direction: MiniMax's 5h interval now saturates under the
+# current load profile, so the gate keeps DeepSeek-Flash behind a 20% interval /
+# 15% weekly on-peak reserve floor and promotes it to front only above 60%
+# interval / 20% weekly. Both off-peak windows drop to 10% interval / 10% weekly
+# floors with 15% / 15% promotion thresholds so the discounted seat still
+# splits load across MiniMax and Z.AI GLM-5.4.
 _MINIMAX_DEEPSEEK_FLASH_TIER_GATE: dict[str, Any] = {
     "maxPromptTokens": 160000,
     "maxPromptTokensAtFullQuota": 200000,
     "quotaSource": "minimax",
-    "minIntervalRemainingPct": 50.0,
-    "minWeeklyRemainingPct": 25.0,
-    "promoteMinIntervalRemainingPct": 95.0,
-    "promoteMinWeeklyRemainingPct": 40.0,
+    "minIntervalRemainingPct": 20.0,
+    "minWeeklyRemainingPct": 15.0,
+    "promoteMinIntervalRemainingPct": 60.0,
+    "promoteMinWeeklyRemainingPct": 20.0,
     "intervalResetTaperWindowMs": 3600000,
     "minIntervalRemainingPctAtReset": 10.0,
     "bypassOnDirect": True,
@@ -536,10 +545,10 @@ _MINIMAX_DEEPSEEK_FLASH_TIER_GATE: dict[str, Any] = {
         {
             "startHourUtc": 10,
             "endHourUtc": 1,
-            "minIntervalRemainingPct": 15.0,
-            "minWeeklyRemainingPct": 15.0,
-            "promoteMinIntervalRemainingPct": 35.0,
-            "promoteMinWeeklyRemainingPct": 20.0,
+            "minIntervalRemainingPct": 10.0,
+            "minWeeklyRemainingPct": 10.0,
+            "promoteMinIntervalRemainingPct": 15.0,
+            "promoteMinWeeklyRemainingPct": 15.0,
             "maxPromptTokensAtFullQuota": 200000,
             "reasoningPolicy": {
                 "maxEffort": "max",
@@ -556,10 +565,10 @@ _MINIMAX_DEEPSEEK_FLASH_TIER_GATE: dict[str, Any] = {
         {
             "startHourUtc": 4,
             "endHourUtc": 6,
-            "minIntervalRemainingPct": 15.0,
-            "minWeeklyRemainingPct": 15.0,
-            "promoteMinIntervalRemainingPct": 35.0,
-            "promoteMinWeeklyRemainingPct": 20.0,
+            "minIntervalRemainingPct": 10.0,
+            "minWeeklyRemainingPct": 10.0,
+            "promoteMinIntervalRemainingPct": 15.0,
+            "promoteMinWeeklyRemainingPct": 15.0,
             "maxPromptTokensAtFullQuota": 200000,
             "reasoningPolicy": {
                 "maxEffort": "max",
@@ -1005,7 +1014,13 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # (effort-keyed cache prefix) so compaction no longer clamps to low;
     # MiniMax gates keep the default. Recomputed with
     # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "412c4518df80df32df3e5e7d5a14c5f2a4edbba0b73820cc6ce1a004f67a192f"
+    # 2026-12-16: operator-directed MiniMax 5h saturation retune. Lower the
+    # DeepSeek-Flash gate base floors to 20%/15% interval/weekly and promotion
+    # thresholds to 60%/20%, lower both off-peak window overrides to 10%/10%
+    # floors with 15%/15% promotion, and lower the background worker
+    # M3.1-Flash peak interval floor from 35% to 20%. Recomputed with
+    # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "4419491b4875d67a6850e121f57f4dfb674e67ea356e9b96794e44ec36f052ef"
 )
 
 

@@ -971,6 +971,45 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn("minimax,MiniMax-M4", reviewers_gates)
         self.assertIn("minimax", ocr["Router"]["quotaSources"])
 
+    def test_20261216_minimax_saturation_retune_deepseek_and_worker_m31_gates(
+        self,
+    ) -> None:
+        # 2026-12-16 operator direction: MiniMax 5h saturation retune.
+        gate = policy._MINIMAX_DEEPSEEK_FLASH_TIER_GATE
+        self.assertEqual(gate["minIntervalRemainingPct"], 20.0)
+        self.assertEqual(gate["minWeeklyRemainingPct"], 15.0)
+        self.assertEqual(gate["promoteMinIntervalRemainingPct"], 60.0)
+        self.assertEqual(gate["promoteMinWeeklyRemainingPct"], 20.0)
+        self.assertTrue(gate["promoteToFront"])
+        self.assertTrue(gate["bypassOnDirect"])
+        self.assertTrue(gate["bypassOnStrict"])
+        self.assertEqual(
+            [
+                (window["startHourUtc"], window["endHourUtc"])
+                for window in gate["windowOverrides"]
+            ],
+            [(10, 1), (4, 6)],
+        )
+        for window in gate["windowOverrides"]:
+            with self.subTest(
+                start=window["startHourUtc"], end=window["endHourUtc"]
+            ):
+                self.assertEqual(window["minIntervalRemainingPct"], 10.0)
+                self.assertEqual(window["minWeeklyRemainingPct"], 10.0)
+                self.assertEqual(window["promoteMinIntervalRemainingPct"], 15.0)
+                self.assertEqual(window["promoteMinWeeklyRemainingPct"], 15.0)
+                self.assertEqual(window["maxPromptTokensAtFullQuota"], 200000)
+
+        worker_gate = policy._M31_WORKER_TIER_GATE
+        self.assertEqual(worker_gate["minIntervalRemainingPct"], 20.0)
+        self.assertEqual(worker_gate["minWeeklyRemainingPct"], 15.0)
+        self.assertEqual(worker_gate["minIntervalRemainingPctAtReset"], 10.0)
+        self.assertFalse(worker_gate["bypassOnDirect"])
+        self.assertTrue(worker_gate["bypassOnStrict"])
+        off_peak = worker_gate["windowOverrides"][0]
+        self.assertEqual(off_peak["minIntervalRemainingPct"], 10.0)
+        self.assertEqual(off_peak["minWeeklyRemainingPct"], 10.0)
+
     def test_phase35e_zai_and_gemini_reasoning_gates(self) -> None:
         machine_policy = policy.default_policy()
         base_config: dict[str, Any] = {
