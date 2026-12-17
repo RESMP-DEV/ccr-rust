@@ -669,6 +669,13 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
         "models": ["glm-5.4", "glm-5.3", "glm-5.3-flashx", "glm-5.3-flash"],
         "maxInflight": 4,
         "honor_ratelimit_headers": False,
+        # 2026-12-17: Z.AI publishes GLM-5.4 Coding Plan credit multipliers
+        # input 4.6 / cached input 1.1 / output 16
+        # (docs.z.ai/devpack/overview). The protocol default alpha 0.10
+        # understated cached-input cost 2.39x, so the Codex local-epoch
+        # break-even gate under-compacted cached history. Publish the
+        # measured ratio 1.1 / 4.6 = 0.2391.
+        "cacheReadDiscount": 0.2391,
     },
     # 2026-12-16: the zai-alt provider is removed by operator direction. The
     # backup account had no active coding plan and answered HTTP 429
@@ -992,7 +999,12 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # provider list and the registered-not-routed map. Routes, consumers,
     # other providers, and tier gates are unchanged. Recomputed with
     # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "78cef6b379cb424bcae286ec97c9d3fa865fc8179a26e2fdf8002770b5a8be18"
+    # 2026-12-17: publish the zai cacheReadDiscount 0.2391 derived from the
+    # GLM-5.4 Coding Plan credit multipliers (cached 1.1 / input 4.6) so the
+    # Codex local-epoch compaction gate prices cached input correctly.
+    # Routes, consumers, quota sources, and other providers are unchanged.
+    # Recomputed with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "66f5fafaa17d78220a2d4deaeadbb2b7089c0d5e7f182435941bdd387d8fab90"
 )
 
 
