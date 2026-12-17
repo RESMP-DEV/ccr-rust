@@ -3,7 +3,7 @@
 
 Worker launch attribution counts every supported launcher that appears at a
 command position in a recorded shell call: ``codex-ccr-worker``,
-``agy-ccr-worker``, ``ccr-worker``, ``ccr-worker-lease``, ``pi-worker``,
+``agy-ccr-worker``, ``ccr-worker``, ``ccr-worker-lease``, ``omp-worker``,
 ``summon``, and ``agy``.
 A launcher name inside a quoted string, or in any other non-command position,
 is not counted as a launch.
@@ -37,12 +37,14 @@ LAUNCHER_COMMANDS = (
     "agy-ccr-worker",
     "ccr-worker-lease",
     "ccr-worker",
-    "pi-worker",
+    "omp-worker",
     "summon",
     "agy",
 )
 COMMAND_SEPARATORS = frozenset({";", "&", "|", "(", "{", "\n"})
 NON_COMMAND_OPERATORS = frozenset({")", ">", "<"})
+SHELL_KEYWORDS = frozenset({"do", "then", "else", "elif", "!", "time"})
+TRANSPARENT_PREFIXES = frozenset({"env", "nohup", "command", "exec"})
 ASSIGNMENT_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 CREATE_THREAD_TOOL = "create_thread"
 PROMETHEUS_NUMBER = r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
@@ -331,6 +333,10 @@ def _shell_words(command: str) -> list[tuple[str, bool, bool]]:
         value = command[start:index]
         words.append((value, quoted, command_position))
         if command_position and ASSIGNMENT_PREFIX.match(value):
+            continue
+        if command_position and (
+            value in SHELL_KEYWORDS or value in TRANSPARENT_PREFIXES
+        ):
             continue
         command_position = False
     return words
