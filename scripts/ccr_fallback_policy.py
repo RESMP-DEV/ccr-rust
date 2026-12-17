@@ -132,13 +132,6 @@ MACHINE_REGISTERED_NOT_ROUTED: dict[str, str] = {
         "retired 2026-12-09 by user direction; do not restore. Superseded by"
         " strata-b550,qwen4-35b-a3b-strata when the B550 lane returns"
     ),
-    # The second named Z.AI key is a separate account whose weekly window is
-    # exhausted until 2026-12-12 11:25, so all 669 attempts between
-    # 2026-12-07 and 2026-12-09 took a rate limit and none succeeded.
-    "zai-alt": (
-        "restore after the Z.AI weekly window resets on 2026-12-12 11:25 and a"
-        " live probe returns 200"
-    ),
     # 2026-12-14: the paid-per-query Gemini key is unfunded. Every attempt
     # answered HTTP 402, which the retry model counts as a tracked failure,
     # so each all-rate-limited cascade turned its synthesized 429 into a
@@ -677,35 +670,9 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
         "maxInflight": 4,
         "honor_ratelimit_headers": False,
     },
-    # 2026-12-04 user direction: a second named Z.AI key option so a
-    # different key source can serve the same GLM models. This is a separate
-    # key and account, registered immediately after the primary coding-plan
-    # key so the shared provider list reads primary-first. It is a
-    # lower-priority option, not an equal lever: the chain reached it only
-    # after the zai tier failed, and the canonical bare "glm-5.4" alias stays
-    # on the primary key.
-    # 2026-12-09: registered-not-routed. The Z.AI weekly window behind this
-    # second key is exhausted until 2026-12-12 11:25, so every attempt
-    # returned a rate limit instead of an answer and the seat was pure
-    # capacity noise. The definition stays registered so a dated re-approval
-    # restores the tier without rewiring credentials. Restore condition: see
-    # MACHINE_REGISTERED_NOT_ROUTED["zai-alt"].
-    "zai-alt": {
-        "name": "zai-alt",
-        "api_base_url": "https://api.z.ai/api/v1",
-        "api_key": "${CCR_ZAI_ALT_API_KEY}",
-        "protocol": "responses",
-        "auth_header": "authorization",
-        # Same model surface as the primary Z.AI key: the retired glm-5.3
-        # ids still resolve to glm-5.4 at dispatch time.
-        "modelMap": {
-            "glm-5.3": "glm-5.4",
-            "glm-5.3-flashx": "glm-5.4",
-        },
-        "models": ["glm-5.4", "glm-5.3", "glm-5.3-flashx", "glm-5.3-flash"],
-        "maxInflight": 4,
-        "honor_ratelimit_headers": False,
-    },
+    # 2026-12-16: the zai-alt provider is removed by operator direction. The
+    # backup account had no active coding plan and answered HTTP 429
+    # insufficient_quota, so no route or consumer names it.
     # OpenRouter remains the code-review primary. Keep the definition here so
     # restoring the OCR consumer never depends on a prior derived JSON file.
     "openrouter": {
@@ -1020,7 +987,12 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # floors with 15%/15% promotion, and lower the background worker
     # M3.1-Flash peak interval floor from 35% to 20%. Recomputed with
     # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "4419491b4875d67a6850e121f57f4dfb674e67ea356e9b96794e44ec36f052ef"
+    # 2026-12-16: remove the dead zai-alt provider (backup account had no
+    # active coding plan and answered HTTP 429 insufficient_quota) from the
+    # provider list and the registered-not-routed map. Routes, consumers,
+    # other providers, and tier gates are unchanged. Recomputed with
+    # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "78cef6b379cb424bcae286ec97c9d3fa865fc8179a26e2fdf8002770b5a8be18"
 )
 
 

@@ -1324,40 +1324,29 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("glm-5.3", zai["models"])
         self.assertIn("glm-5.3-flash", zai["models"])
 
-    def test_zai_alt_is_a_second_named_key_option(self) -> None:
-        # 2026-12-04 user direction: a second named Z.AI key option so a
-        # different key source can serve the same GLM models. It is
-        # registered immediately after the primary coding-plan key, carries
-        # its own credential reference, and keeps the same model surface and
-        # protocol as the primary key.
-        zai = policy.MACHINE_SHARED_PROVIDERS["zai"]
-        alt = policy.MACHINE_SHARED_PROVIDERS["zai-alt"]
-        names = list(policy.MACHINE_SHARED_PROVIDERS)
-        self.assertEqual(names[names.index("zai") + 1], "zai-alt")
-        self.assertEqual(alt["name"], "zai-alt")
-        self.assertEqual(alt["api_base_url"], zai["api_base_url"])
-        self.assertEqual(alt["protocol"], "responses")
-        self.assertEqual(alt["auth_header"], "authorization")
-        self.assertEqual(alt["modelMap"], zai["modelMap"])
-        self.assertEqual(alt["models"], zai["models"])
-        self.assertEqual(alt["honor_ratelimit_headers"], False)
-        # A credential reference, never a literal key, and a different one
-        # from the primary coding-plan key.
-        self.assertEqual(alt["api_key"], "${CCR_ZAI_ALT_API_KEY}")
-        self.assertNotEqual(alt["api_key"], zai["api_key"])
-        self.assertRegex(alt["api_key"], r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+    def test_zai_alt_is_completely_removed(self) -> None:
+        # 2026-12-16: the backup account had no active coding plan and
+        # answered HTTP 429 insufficient_quota, so the provider was removed
+        # by operator direction. Nothing registers, routes, or derives it.
+        self.assertNotIn("zai-alt", policy.MACHINE_SHARED_PROVIDERS)
+        self.assertNotIn("zai-alt", policy.MACHINE_REGISTERED_NOT_ROUTED)
+        self.assertNotIn("zai-alt", policy.MACHINE_ROUTE_CHAIN)
+        for name in policy.MACHINE_CONSUMERS:
+            self.assertNotIn(
+                "zai-alt", policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.get(name, ())
+            )
+            self.assertNotIn(
+                "zai-alt", policy.MACHINE_CONSUMER_DIRECT_ROUTES.get(name, ())
+            )
 
-    def test_zai_alt_stays_registered_but_unrouted(self) -> None:
-        # The alt key is a fallback seat, not a parallel primary: it was
-        # never a consumer primary, an additional route, or a direct-only
-        # seat. 2026-12-09: the Z.AI weekly window behind that second key
-        # was exhausted until 2026-12-12 11:25, so every attempt returned a
-        # rate limit and the seat left the chain. The provider stays
-        # registered so a dated re-approval restores it.
+    def test_zai_alt_is_removed_from_the_shared_chain(self) -> None:
+        # The alt key is gone entirely: it is not a consumer primary, an
+        # additional route, or a direct-only seat, and no tier names it.
         chain = policy.MACHINE_ROUTE_CHAIN
         self.assertIn("zai,glm-5.4", chain)
         self.assertNotIn("zai-alt,glm-5.4", chain)
         self.assertNotIn("zai-alt", {route.split(",", 1)[0] for route in chain})
+        self.assertNotIn("zai-alt", policy.MACHINE_SHARED_PROVIDERS)
         self.assertNotIn("zai-alt,glm-5.4", policy.MACHINE_CONSUMERS.values())
         for extras in policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES.values():
             self.assertNotIn("zai-alt,glm-5.4", extras)
@@ -1368,8 +1357,8 @@ class PolicyTests(unittest.TestCase):
         # A second provider advertising the same model must not take the
         # canonical bare id away from the primary coding-plan key: the bare
         # "glm-5.4" alias still names zai,glm-5.4 in every consumer. With
-        # zai-alt unrouted since 2026-12-09, it is also the only claimant,
-        # so no consumer derives a zai-alt tier or provider any more.
+        # zai-alt removed on 2026-12-16, it is also the only claimant, so no
+        # consumer derives a zai-alt tier or provider.
         machine_policy = policy.default_policy()
         config: dict[str, Any] = {
             "Providers": [],
@@ -1392,15 +1381,17 @@ class PolicyTests(unittest.TestCase):
     def test_dead_seats_stay_registered_and_unrouted_with_a_restore_condition(
         self,
     ) -> None:
-        # 2026-12-09: local35 and zai-alt left the shared chain because
-        # neither could serve a request. Both providers stay registered, so
-        # a dated re-approval restores them without rewiring credentials,
-        # and both are named in MACHINE_REGISTERED_NOT_ROUTED with the exact
-        # condition that puts them back.
+        # 2026-12-09: local35 left the shared chain because it could not
+        # serve a request, and 2026-12-14: gemini-api left because its
+        # prepayment is unfunded. Both providers stay registered, so a dated
+        # re-approval restores them without rewiring credentials, and both
+        # are named in MACHINE_REGISTERED_NOT_ROUTED with the exact
+        # condition that puts them back. zai-alt was removed entirely on
+        # 2026-12-16 and appears on no surface.
         routed_providers = {
             route.split(",", 1)[0] for route in policy.MACHINE_ROUTE_CHAIN
         }
-        for name in ("local35", "zai-alt", "gemini-api"):
+        for name in ("local35", "gemini-api"):
             with self.subTest(provider=name):
                 self.assertIn(name, policy.MACHINE_SHARED_PROVIDERS)
                 self.assertNotIn(name, routed_providers)
@@ -1409,23 +1400,19 @@ class PolicyTests(unittest.TestCase):
                 self.assertTrue(condition.strip())
         # The restore/retirement notes record the concrete disposition, not a
         # vague "when it works again": local35 is retired in favor of B550
-        # Strata, and zai-alt names its weekly reset window and probe.
+        # Strata, and gemini-api names its funding condition.
         self.assertIn("retired", policy.MACHINE_REGISTERED_NOT_ROUTED["local35"])
         self.assertIn("strata-b550", policy.MACHINE_REGISTERED_NOT_ROUTED["local35"])
-        self.assertIn(
-            "2026-12-12 11:25", policy.MACHINE_REGISTERED_NOT_ROUTED["zai-alt"]
-        )
-        self.assertIn("200", policy.MACHINE_REGISTERED_NOT_ROUTED["zai-alt"])
+        self.assertIn("funded", policy.MACHINE_REGISTERED_NOT_ROUTED["gemini-api"])
         # The provider definitions themselves are untouched: the gate is a
         # routing change, not a credential or endpoint change.
         self.assertEqual(
             policy.MACHINE_SHARED_PROVIDERS["local35"]["api_base_url"],
             "http://127.0.0.1:8082/v1",
         )
-        self.assertEqual(
-            policy.MACHINE_SHARED_PROVIDERS["zai-alt"]["api_key"],
-            "${CCR_ZAI_ALT_API_KEY}",
-        )
+        # zai-alt is removed from every surface, registered or derived.
+        self.assertNotIn("zai-alt", policy.MACHINE_SHARED_PROVIDERS)
+        self.assertNotIn("zai-alt", policy.MACHINE_REGISTERED_NOT_ROUTED)
         # The shared route order of the remaining tiers is unchanged.
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN,
