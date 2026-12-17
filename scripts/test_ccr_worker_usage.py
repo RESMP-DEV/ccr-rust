@@ -64,6 +64,43 @@ class WorkerUsageTests(unittest.TestCase):
             {},
         )
 
+    def test_launcher_attribution_counts_omp_worker_and_loop_launches(self) -> None:
+        self.assertIn("omp-worker", usage.LAUNCHER_COMMANDS)
+        self.assertNotIn("pi-worker", usage.LAUNCHER_COMMANDS)
+        self.assertEqual(
+            usage.count_launcher_launches(
+                "for i in 1 2; do omp-worker --parent-session s 'x'; done"
+            ),
+            {"omp-worker": 1},
+        )
+        self.assertEqual(
+            usage.count_launcher_launches(
+                "env CCR_PARENT_SESSION=s omp-worker --cwd /repo 'x'"
+            ),
+            {"omp-worker": 1},
+        )
+        self.assertEqual(
+            usage.count_launcher_launches("nohup ccr-worker-lease --omp-neon 'x'"),
+            {"ccr-worker-lease": 1},
+        )
+        self.assertEqual(
+            usage.count_launcher_launches("env -i CCR_PARENT_SESSION=s omp-worker 'x'"),
+            {"omp-worker": 1},
+        )
+        self.assertEqual(
+            usage.count_launcher_launches("env -- omp-worker 'x'"),
+            {"omp-worker": 1},
+        )
+        self.assertEqual(
+            usage.count_launcher_launches("nohup -- ccr-worker-lease 'x'"),
+            {"ccr-worker-lease": 1},
+        )
+        self.assertEqual(
+            usage.count_launcher_launches("command -p ccr-worker 'x'"),
+            {"ccr-worker": 1},
+        )
+        self.assertEqual(usage.count_launcher_launches("command -v ccr-worker"), {})
+
     def test_parse_listener_metrics_reads_active_and_tier_counters(self) -> None:
         metrics = """# HELP ccr_active_requests Current
 ccr_active_requests 2

@@ -72,10 +72,10 @@ class LauncherAttributionTests(unittest.TestCase):
                     shell_call(stamp, "codex-ccr-worker --cwd /repo 'a'", "call-1"),
                     shell_call(stamp, "ccr-worker --cwd /repo 'b'", "call-2"),
                     shell_call(
-                        stamp, "ccr-worker-lease --cwd /repo -- pi-worker 'c'", "call-3"
+                        stamp, "ccr-worker-lease --cwd /repo -- omp-worker 'c'", "call-3"
                     ),
                     shell_call(
-                        stamp, "cd /repo && pi-worker --model neon 'd'", "call-4"
+                        stamp, "cd /repo && omp-worker --model neon 'd'", "call-4"
                     ),
                     shell_call(
                         stamp, "echo start; summon --mode oneshot 'e'", "call-5"
@@ -87,7 +87,7 @@ class LauncherAttributionTests(unittest.TestCase):
                     shell_call(stamp, "FOO=bar ccr-worker --cwd /repo 'h'", "call-8"),
                     # Quoted / non-command-position occurrences must NOT count
                     shell_call(
-                        stamp, "echo 'ccr-worker pi-worker summon agy'", "call-9"
+                        stamp, "echo 'ccr-worker omp-worker summon agy'", "call-9"
                     ),
                     shell_call(stamp, 'rg "codex-ccr-worker" scripts/', "call-10"),
                     shell_call(stamp, "echo ccr-worker-lease", "call-11"),
@@ -111,7 +111,7 @@ class LauncherAttributionTests(unittest.TestCase):
                 "ccr-worker": 2,
                 "ccr-worker-lease": 1,
                 "codex-ccr-worker": 1,
-                "pi-worker": 1,
+                "omp-worker": 1,
                 "summon": 1,
             },
         )

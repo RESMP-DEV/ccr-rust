@@ -130,7 +130,7 @@ never stores or prints user prompt text. A turn is a `turn_context` record, a
 shell call is a `shell`, `exec_command`, `container.exec`, or `local_shell`
 tool call (including a `local_shell_call` item), a worker launch is a shell
 command invoking a launcher from `LAUNCHER_COMMANDS` (`codex-ccr-worker`,
-`agy-ccr-worker`, `ccr-worker-lease`, `ccr-worker`, `pi-worker`, `summon`,
+`agy-ccr-worker`, `ccr-worker-lease`, `ccr-worker`, `omp-worker`, `summon`,
 `agy`), a native child launch is a
 `create_thread` tool call, and an assistant message is legacy ledger-bearing
 only when it contains `Workers:`, `Parent-only:`, and `Terminal budget:`;
