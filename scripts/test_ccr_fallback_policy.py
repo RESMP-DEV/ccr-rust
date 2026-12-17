@@ -531,6 +531,14 @@ class PolicyTests(unittest.TestCase):
         # queueing. Count AIMD now bounds request concurrency.
         self.assertNotIn("maxInflightTokens", minimax)
 
+    def test_zai_cache_read_discount_matches_glm54_credits(self) -> None:
+        # 2026-12-17: Z.AI GLM-5.4 Coding Plan credits weigh cached input at
+        # 1.1 and uncached input at 4.6, so the published cache-read discount
+        # is 1.1 / 4.6 = 0.2391. The protocol default 0.10 under-priced cached
+        # history and made the Codex local-epoch gate under-compact.
+        zai = policy.MACHINE_SHARED_PROVIDERS["zai"]
+        self.assertEqual(zai["cacheReadDiscount"], 0.2391)
+
     def test_meta_and_deepseek_are_registered_but_unrouted(self) -> None:
         # 2026-12-02: Meta and DeepSeek left the chain for noise reduction
         # but stay registered so a dated re-approval restores them without

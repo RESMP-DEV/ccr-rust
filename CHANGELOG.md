@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- The shared policy now publishes `cacheReadDiscount: 0.2391` for the `zai`
+  provider, derived from Z.AI's GLM-5.4 Coding Plan credit multipliers
+  (cached input 1.1 / input 4.6). The previous protocol default 0.10
+  understated cached-input cost 2.39x and made the Codex local-epoch
+  break-even gate under-compact cached history. `MACHINE_POLICY_INTEGRITY_SHA256`
+  is repinned; routes, consumers, quota sources, and other providers are
+  unchanged.
 - `ccr-rust status` no longer treats a `/health` 200 as proof the API is
   usable: it now probes `/v1/latencies` and reports a reachable-but-
   unauthenticated listener distinctly from a healthy one. `--client-api-key`
