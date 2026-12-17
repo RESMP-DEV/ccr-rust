@@ -286,6 +286,9 @@ def _shell_words(command: str) -> list[tuple[str, bool, bool]]:
     index = 0
     length = len(command)
     command_position = True
+    after_transparent_prefix = False
+    transparent_prefix_name: str | None = None
+    skip_next_command = False
     while index < length:
         char = command[index]
         if char.isspace():
@@ -335,8 +338,28 @@ def _shell_words(command: str) -> list[tuple[str, bool, bool]]:
         if command_position and ASSIGNMENT_PREFIX.match(value):
             continue
         if command_position and (
-            value in SHELL_KEYWORDS or value in TRANSPARENT_PREFIXES
+            value in SHELL_KEYWORDS
+            or value in TRANSPARENT_PREFIXES
+            or (after_transparent_prefix and (value == "--" or value.startswith("-")))
         ):
+            if value in TRANSPARENT_PREFIXES:
+                after_transparent_prefix = True
+                transparent_prefix_name = value
+            elif after_transparent_prefix and value == "--":
+                after_transparent_prefix = False
+                transparent_prefix_name = None
+            elif (
+                after_transparent_prefix
+                and transparent_prefix_name == "command"
+                and value in {"-v", "-V"}
+            ):
+                # `command -v` and `command -V` are lookups, not launches.
+                skip_next_command = True
+            continue
+        if command_position and skip_next_command:
+            skip_next_command = False
+            words[-1] = (value, quoted, False)
+            command_position = False
             continue
         command_position = False
     return words

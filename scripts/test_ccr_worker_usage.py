@@ -83,6 +83,23 @@ class WorkerUsageTests(unittest.TestCase):
             usage.count_launcher_launches("nohup ccr-worker-lease --omp-neon 'x'"),
             {"ccr-worker-lease": 1},
         )
+        self.assertEqual(
+            usage.count_launcher_launches("env -i CCR_PARENT_SESSION=s omp-worker 'x'"),
+            {"omp-worker": 1},
+        )
+        self.assertEqual(
+            usage.count_launcher_launches("env -- omp-worker 'x'"),
+            {"omp-worker": 1},
+        )
+        self.assertEqual(
+            usage.count_launcher_launches("nohup -- ccr-worker-lease 'x'"),
+            {"ccr-worker-lease": 1},
+        )
+        self.assertEqual(
+            usage.count_launcher_launches("command -p ccr-worker 'x'"),
+            {"ccr-worker": 1},
+        )
+        self.assertEqual(usage.count_launcher_launches("command -v ccr-worker"), {})
 
     def test_parse_listener_metrics_reads_active_and_tier_counters(self) -> None:
         metrics = """# HELP ccr_active_requests Current
