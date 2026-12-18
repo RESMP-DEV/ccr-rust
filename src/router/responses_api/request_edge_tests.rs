@@ -28,6 +28,19 @@ fn drops_null_previous_response_id() {
 }
 
 #[test]
+fn preserves_parallel_tool_calls_for_chat_translation() {
+    let convert = |req| responses_request_to_openai_chat_request(&req).unwrap();
+    for enabled in [true, false] {
+        let req = json!({"model": "auto", "input": "Use tools", "parallel_tool_calls": enabled});
+        assert_eq!(convert(req)["parallel_tool_calls"], enabled);
+    }
+    let absent = json!({"model": "auto", "input": "Use tools"});
+    let null = json!({"model": "auto", "input": "Use tools", "parallel_tool_calls": null});
+    assert!(convert(absent).get("parallel_tool_calls").is_none());
+    assert!(convert(null).get("parallel_tool_calls").is_none());
+}
+
+#[test]
 fn continuation_fallback_omits_identity_metadata() {
     let item = json!({
         "type": "mcp_approval_response",

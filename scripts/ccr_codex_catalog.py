@@ -7,6 +7,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -25,6 +26,46 @@ DEFAULT_CATALOG = Path.home() / ".codex" / "ccr-live-model-catalog.json"
 # tool surface).
 SOURCE_SLUG = "glm-5.4"
 GLM_REASONING_EFFORTS = ("low", "high", "max")
+BASE_INSTRUCTIONS_OPERATIONAL_RULES = (
+    "Event-driven waiting: when results are pending from an external system, "
+    "use blocking or event-driven wait commands (`gh-pr-wait`, `summon wait`, "
+    "`gh event listen`) and continue when the completion event arrives instead "
+    "of writing sleep-and-status loops. "
+    "Parallel batching: issue independent tool calls together in one parallel "
+    "batch, while keeping dependent or explicitly ordered calls sequential. "
+    "Anti-redundancy and no-spiral rules: do not repeat a tool call, command, "
+    "completed-step preamble, or check whose evidence is already available. If "
+    "the same approach fails or yields no new evidence, stop repeating it, "
+    "inspect the primary artifact, and report the exact blocker or choose a "
+    "materially different path."
+)
+BASE_INSTRUCTIONS_RULES_MARKER = "Anti-redundancy and no-spiral rules:"
+# Polling guidance is the anti-pattern this scrub removes. The marker list is
+# wider than the word "poll" on purpose: a sleep-and-status loop, a re-check
+# loop and "check again" phrasing are the same anti-pattern in other shapes,
+# and a scrub that only recognises one of them leaves the catalog in a state
+# the next pass cannot tell apart from a clean one.
+_POLLING_MARKER = re.compile(
+    r"\b(?:poll\w*|sleep\s+\d[\d.]*s?|re-?check\w*|check\s+again|"
+    r"keep\s+checking|repeatedly\s+(?:check|poll\w*)|retry\s+in\s+a\s+loop)\b",
+    re.IGNORECASE,
+)
+# A prohibition of polling is guidance worth keeping, not the anti-pattern.
+_POLLING_NEGATION = re.compile(
+    r"\b(?:do\s+not|don't|never|avoid|without)\b[^.!?;,\n]{0,40}"
+    r"\b(?:poll\w*|sleep\s+\d[\d.]*s?|re-?check\w*|check\s+again)\b",
+    re.IGNORECASE,
+)
+# The managed rules block names the anti-pattern in order to forbid it, so the
+# sentence that does so survives the scrub that removes the anti-pattern.
+_PROTECTED_PHRASES = re.compile(r"sleep-and-status|anti-pattern", re.IGNORECASE)
+_PARAGRAPH_SPLIT = re.compile(r"(\n[ \t]*\n)")
+# A clause runs to a semicolon, an exclamation or a question mark, or to a
+# full stop that ends a sentence. A full stop inside a word is part of the
+# clause, so a version number or a file name survives the scrub. The end of
+# the text ends a clause too, so a trailing clause without punctuation is not
+# lost.
+_CLAUSE_PATTERN = re.compile(r"([^;!?\n]*?)([;!?]+|\.(?=\s|$)|$)([ \t\n]*)")
 
 
 def served_targets(policy: dict[str, Any] | None = None) -> dict[str, dict[str, str]]:
@@ -185,6 +226,110 @@ def normalize_source_reasoning_metadata(source: dict[str, Any]) -> bool:
     return source != before
 
 
+def _clauses(text: str) -> list[str]:
+    """The clauses of a text, without their terminators."""
+    return [
+        content.strip()
+        for content, _, _ in (
+            (match.group(1), match.group(2), match.group(3))
+            for match in _CLAUSE_PATTERN.finditer(text)
+        )
+        if content.strip()
+    ]
+
+
+def _scrub_paragraph(paragraph: str) -> str:
+    """Remove the polling clauses of one paragraph and keep its layout.
+
+    The paragraph is rebuilt clause by clause, so the blank lines, the hard
+    line breaks and the spacing between the surviving clauses are the ones the
+    catalog already had.
+    """
+    if not _POLLING_MARKER.search(paragraph):
+        return paragraph
+    kept: list[tuple[str, str, str]] = []
+    for match in _CLAUSE_PATTERN.finditer(paragraph):
+        content, terminator, spacing = match.group(1), match.group(2), match.group(3)
+        stripped = content.strip()
+        if not stripped:
+            continue
+        if _PROTECTED_PHRASES.search(stripped) and not _POLLING_MARKER.search(stripped):
+            # A clause that names the anti-pattern in order to forbid it is
+            # kept, and only that clause: the exemption does not extend to the
+            # rest of the paragraph, and a clause that also carries a polling
+            # directive is not exempt at all.
+            kept.append((stripped, terminator, spacing))
+            continue
+        if _POLLING_MARKER.search(stripped) and not _POLLING_NEGATION.search(stripped):
+            if terminator in ".!?" and kept and kept[-1][1] == ";":
+                kept[-1] = (kept[-1][0], terminator, kept[-1][2])
+            continue
+        kept.append((stripped, terminator, spacing))
+    return "".join(
+        content + terminator + spacing for content, terminator, spacing in kept
+    )
+
+
+def _scrub_polling_guidance(text: str) -> str:
+    """Remove polling guidance in any shape, in one pass.
+
+    A paragraph without a marker is returned untouched, so a clean catalog
+    keeps its exact layout, and a paragraph with one loses only the clauses
+    that carry it, so one apply leaves nothing for a second pass to find.
+    """
+    if not _POLLING_MARKER.search(text):
+        return text
+    parts = _PARAGRAPH_SPLIT.split(text)
+    rebuilt: list[str] = []
+    for index, part in enumerate(parts):
+        if index % 2 == 1:
+            rebuilt.append(part)
+            continue
+        rebuilt.append(_scrub_paragraph(part))
+    return "".join(rebuilt)
+
+
+def polling_residue(instructions: str) -> list[str]:
+    """Report polling guidance that survives the scrub.
+
+    The check is content based on purpose: a catalog whose base instructions
+    still carry the anti-pattern must not report a clean state just because
+    the managed rules marker is present. A prohibition of polling is
+    guidance, not the anti-pattern, so it is not residue.
+    """
+    body = instructions.replace(BASE_INSTRUCTIONS_OPERATIONAL_RULES, "")
+    scrubbed = _scrub_polling_guidance(body)
+    residue: set[str] = set()
+    for clause in _clauses(scrubbed):
+        # The negation belongs to the clause it is in, so a prohibition in an
+        # earlier clause does not exempt a later directive.
+        if _POLLING_NEGATION.search(clause):
+            continue
+        residue.update(match.group(0) for match in _POLLING_MARKER.finditer(clause))
+    return sorted(residue)
+
+
+def normalize_source_base_instructions(source: dict[str, Any]) -> bool:
+    """Scrub polling guidance and pin the CCR operating discipline.
+
+    The managed rules block is removed before the scrub and re-appended
+    afterwards, so the block that names sleep-and-status loops as the
+    anti-pattern survives the scrub that removes that anti-pattern.
+    """
+    before = copy.deepcopy(source)
+    instructions = source.get("base_instructions")
+    if not isinstance(instructions, str):
+        instructions = ""
+    body = instructions.replace(BASE_INSTRUCTIONS_OPERATIONAL_RULES, "")
+    body = _scrub_polling_guidance(body).strip()
+    source["base_instructions"] = (
+        f"{body}\n\n{BASE_INSTRUCTIONS_OPERATIONAL_RULES}"
+        if body
+        else BASE_INSTRUCTIONS_OPERATIONAL_RULES
+    )
+    return source != before
+
+
 def derive_entry(source: dict[str, Any], target: dict[str, str]) -> dict[str, Any]:
     derived = copy.deepcopy(source)
     slug = target["slug"]
@@ -222,8 +367,20 @@ def catalog_sync(
             raise TypeError(
                 f"source model metadata has invalid context_window: {SOURCE_SLUG}"
             )
-        if normalize_source_reasoning_metadata(source):
+        original_instructions = source.get("base_instructions")
+        if not isinstance(original_instructions, str):
+            original_instructions = ""
+        reasoning_changed = normalize_source_reasoning_metadata(source)
+        instructions_changed = normalize_source_base_instructions(source)
+        if reasoning_changed or instructions_changed:
             result["changes"].append({"action": "normalize", "slug": SOURCE_SLUG})
+        # The residue is measured on the instructions as they were, because
+        # the scrub has already run by the time the check would look at them.
+        residue = polling_residue(original_instructions)
+        if residue:
+            result["errors"].append(
+                f"polling guidance survives the scrub in {SOURCE_SLUG}: {residue}"
+            )
 
         models = [
             entry
