@@ -386,8 +386,6 @@ class CodexCatalogTests(unittest.TestCase):
         self.assertEqual(wrapped.call_count, 1)
 
 
-
-
 class CodexCatalogPollingScrubTests(unittest.TestCase):
     """The scrub has to remove polling guidance in every shape it can take,
 
@@ -402,9 +400,11 @@ class CodexCatalogPollingScrubTests(unittest.TestCase):
 
     def _body(self, text: str) -> str:
         """The scrubbed text without the managed rules block."""
-        return self._normalize(text).replace(
-            catalog.BASE_INSTRUCTIONS_OPERATIONAL_RULES, ""
-        ).strip()
+        return (
+            self._normalize(text)
+            .replace(catalog.BASE_INSTRUCTIONS_OPERATIONAL_RULES, "")
+            .strip()
+        )
 
     def test_semicolon_clause_keeps_neighbouring_clauses(self) -> None:
         body = self._body("Keep this; preserve audit logs; poll status. Keep that.")
@@ -435,7 +435,9 @@ class CodexCatalogPollingScrubTests(unittest.TestCase):
         self.assertEqual(self._body(text), text)
 
     def test_managed_rules_block_survives_the_scrub(self) -> None:
-        scrubbed = self._normalize("Keep this.\n\n" + catalog.BASE_INSTRUCTIONS_OPERATIONAL_RULES)
+        scrubbed = self._normalize(
+            "Keep this.\n\n" + catalog.BASE_INSTRUCTIONS_OPERATIONAL_RULES
+        )
         self.assertIn(catalog.BASE_INSTRUCTIONS_RULES_MARKER, scrubbed)
         self.assertIn("sleep-and-status loops", scrubbed)
         self.assertTrue(scrubbed.endswith(catalog.BASE_INSTRUCTIONS_OPERATIONAL_RULES))
@@ -451,6 +453,23 @@ class CodexCatalogPollingScrubTests(unittest.TestCase):
         self.assertEqual(
             catalog.polling_residue(catalog.BASE_INSTRUCTIONS_OPERATIONAL_RULES), []
         )
+
+    def test_residue_reports_guidance_the_scrub_cannot_remove(self) -> None:
+        # A clause that names the anti-pattern is kept, so the guidance in it
+        # survives the scrub and the residue check has to report it.
+        text = "The anti-pattern is to poll status; keep this."
+        self.assertTrue(catalog.polling_residue(text))
+
+    def test_a_prohibition_of_polling_is_not_residue(self) -> None:
+        text = "Do not poll the status endpoint; use gh-pr-wait instead."
+        self.assertEqual(catalog.polling_residue(text), [])
+
+    def test_ordinary_clauses_are_not_scrubbed(self) -> None:
+        text = "Collect the failures in a loop and report them."
+        self.assertEqual(self._body(text), text)
+
+    def test_punctuation_runs_survive_the_scrub(self) -> None:
+        self.assertEqual(self._body("Keep this... Poll status."), "Keep this...")
 
     def test_clean_instructions_keep_their_layout(self) -> None:
         text = (
@@ -502,6 +521,7 @@ class CodexCatalogPollingScrubTests(unittest.TestCase):
             )
             self.assertTrue(second["ok"])
             self.assertEqual(second["changes"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
