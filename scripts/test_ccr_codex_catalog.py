@@ -386,5 +386,122 @@ class CodexCatalogTests(unittest.TestCase):
         self.assertEqual(wrapped.call_count, 1)
 
 
+
+
+class CodexCatalogPollingScrubTests(unittest.TestCase):
+    """The scrub has to remove polling guidance in every shape it can take,
+
+    keep the neighbours of what it removes, converge in one pass, and leave
+    the managed rules block intact.
+    """
+
+    def _normalize(self, text: str) -> str:
+        source = {"base_instructions": text}
+        catalog.normalize_source_base_instructions(source)
+        return str(source["base_instructions"])
+
+    def _body(self, text: str) -> str:
+        """The scrubbed text without the managed rules block."""
+        return self._normalize(text).replace(
+            catalog.BASE_INSTRUCTIONS_OPERATIONAL_RULES, ""
+        ).strip()
+
+    def test_semicolon_clause_keeps_neighbouring_clauses(self) -> None:
+        body = self._body("Keep this; preserve audit logs; poll status. Keep that.")
+        self.assertNotIn("poll", body.lower())
+        self.assertIn("preserve audit logs", body)
+        self.assertIn("Keep this", body)
+
+    def test_consecutive_polling_sentences_removed_in_one_pass(self) -> None:
+        self.assertEqual(self._body("Poll A. Poll B. Keep this."), "Keep this.")
+
+    def test_separator_survives_a_removed_sentence(self) -> None:
+        self.assertEqual(
+            self._body("Keep this. Poll status. Preserve that."),
+            "Keep this. Preserve that.",
+        )
+
+    def test_unpunctuated_polling_clause_is_removed(self) -> None:
+        self.assertEqual(self._body("poll the status endpoint then continue"), "")
+
+    def test_sleep_and_recheck_shapes_are_removed(self) -> None:
+        self.assertEqual(
+            self._body("Sleep five seconds and check again. Keep this."),
+            "Keep this.",
+        )
+
+    def test_negated_polling_guidance_is_kept(self) -> None:
+        text = "Do not poll the status endpoint; use gh-pr-wait instead."
+        self.assertEqual(self._body(text), text)
+
+    def test_managed_rules_block_survives_the_scrub(self) -> None:
+        scrubbed = self._normalize("Keep this.\n\n" + catalog.BASE_INSTRUCTIONS_OPERATIONAL_RULES)
+        self.assertIn(catalog.BASE_INSTRUCTIONS_RULES_MARKER, scrubbed)
+        self.assertIn("sleep-and-status loops", scrubbed)
+        self.assertTrue(scrubbed.endswith(catalog.BASE_INSTRUCTIONS_OPERATIONAL_RULES))
+
+    def test_scrub_converges_in_one_pass(self) -> None:
+        source = {"base_instructions": "Poll A. Poll B. Keep this."}
+        self.assertTrue(catalog.normalize_source_base_instructions(source))
+        self.assertFalse(catalog.normalize_source_base_instructions(source))
+        instructions = str(source["base_instructions"])
+        self.assertEqual(catalog.polling_residue(instructions), [])
+
+    def test_clean_catalog_reports_no_residue(self) -> None:
+        self.assertEqual(
+            catalog.polling_residue(catalog.BASE_INSTRUCTIONS_OPERATIONAL_RULES), []
+        )
+
+    def test_clean_instructions_keep_their_layout(self) -> None:
+        text = (
+            "First paragraph.\n\n"
+            "Second paragraph with a list:\n"
+            "- one\n"
+            "- two\n\n"
+            "Third paragraph."
+        )
+        self.assertEqual(self._body(text), text)
+
+    def test_check_reports_drift_until_the_antipattern_is_gone(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "catalog.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "models": [
+                            {
+                                "id": "glm-5.4",
+                                "model": "glm-5.4",
+                                "slug": "glm-5.4",
+                                "display_name": "GLM 5.4",
+                                "context_window": 1048576,
+                                "base_instructions": "Poll A. Poll B. Keep this.",
+                            }
+                        ]
+                    }
+                )
+            )
+            check = catalog.catalog_sync(
+                path, apply=False, take_snapshot=False, policy={}
+            )
+            self.assertFalse(check["ok"])
+            self.assertTrue(
+                any(change["action"] == "normalize" for change in check["changes"])
+            )
+            applied = catalog.catalog_sync(
+                path, apply=True, take_snapshot=False, policy={}
+            )
+            self.assertTrue(applied["ok"])
+            written = json.loads(path.read_text())
+            instructions = str(written["models"][0]["base_instructions"])
+            self.assertNotIn("Poll A", instructions)
+            self.assertNotIn("Poll B", instructions)
+            self.assertEqual(catalog.polling_residue(instructions), [])
+            second = catalog.catalog_sync(
+                path, apply=False, take_snapshot=False, policy={}
+            )
+            self.assertTrue(second["ok"])
+            self.assertEqual(second["changes"], [])
+
 if __name__ == "__main__":
     unittest.main()

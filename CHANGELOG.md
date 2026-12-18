@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- The Codex live-catalog scrub now removes polling guidance by content
+  instead of by marker. The previous patterns only recognised a clause after
+  a semicolon and a sentence containing the word `poll`, so guidance in any
+  other shape survived, and the marker-based pass signal let `--check` report
+  a clean catalog while the anti-pattern was still in the base instructions
+  that every derived entry inherits. The scrub now works clause by clause
+  over the paragraph, keeps the layout of the text it does not remove,
+  protects the managed rules block that names the anti-pattern, and reports
+  the residue it cannot remove, so `--check` stays honest.
 - The shared policy now publishes `cacheReadDiscount: 0.2391` for the `zai`
   provider, derived from Z.AI's GLM-5.4 Coding Plan credit multipliers
   (cached input 1.1 / input 4.6). The previous protocol default 0.10
