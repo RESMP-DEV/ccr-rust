@@ -454,11 +454,10 @@ class CodexCatalogPollingScrubTests(unittest.TestCase):
             catalog.polling_residue(catalog.BASE_INSTRUCTIONS_OPERATIONAL_RULES), []
         )
 
-    def test_residue_reports_guidance_the_scrub_cannot_remove(self) -> None:
-        # A clause that names the anti-pattern is kept, so the guidance in it
-        # survives the scrub and the residue check has to report it.
-        text = "The anti-pattern is to poll status; keep this."
-        self.assertTrue(catalog.polling_residue(text))
+    def test_residue_is_empty_for_a_scrubbed_catalog(self) -> None:
+        # The residue is the guard against the scrub breaking: with a
+        # complete scrub nothing survives it.
+        self.assertEqual(catalog.polling_residue("Poll status. Keep this."), [])
 
     def test_a_prohibition_of_polling_is_not_residue(self) -> None:
         text = "Do not poll the status endpoint; use gh-pr-wait instead."
@@ -470,6 +469,19 @@ class CodexCatalogPollingScrubTests(unittest.TestCase):
 
     def test_punctuation_runs_survive_the_scrub(self) -> None:
         self.assertEqual(self._body("Keep this... Poll status."), "Keep this...")
+
+    def test_a_negation_does_not_cross_a_comma(self) -> None:
+        body = self._body("Do not stop early, poll the status endpoint.")
+        self.assertNotIn("poll the status endpoint", body)
+
+    def test_an_unpunctuated_trailing_clause_survives(self) -> None:
+        self.assertEqual(
+            self._body("Do not poll. Keep audit logs"), "Do not poll. Keep audit logs"
+        )
+
+    def test_a_negation_does_not_exempt_a_later_clause(self) -> None:
+        body = self._body("Do not poll. Use the anti-pattern: poll status.")
+        self.assertNotIn("poll status", body)
 
     def test_clean_instructions_keep_their_layout(self) -> None:
         text = (

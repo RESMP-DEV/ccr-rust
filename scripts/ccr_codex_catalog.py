@@ -52,7 +52,7 @@ _POLLING_MARKER = re.compile(
 )
 # A prohibition of polling is guidance worth keeping, not the anti-pattern.
 _POLLING_NEGATION = re.compile(
-    r"\b(?:do\s+not|don't|never|avoid|without)\b[^.!?;\n]{0,40}"
+    r"\b(?:do\s+not|don't|never|avoid|without)\b[^.!?;,\n]{0,40}"
     r"\b(?:poll\w*|sleep\s+\d[\d.]*s?|re-?check\w*|check\s+again)\b",
     re.IGNORECASE,
 )
@@ -62,8 +62,10 @@ _PROTECTED_PHRASES = re.compile(r"sleep-and-status|anti-pattern", re.IGNORECASE)
 _PARAGRAPH_SPLIT = re.compile(r"(\n[ \t]*\n)")
 # A clause runs to a semicolon, an exclamation or a question mark, or to a
 # full stop that ends a sentence. A full stop inside a word is part of the
-# clause, so a version number or a file name survives the scrub.
-_CLAUSE_PATTERN = re.compile(r"([^;!?\n]+?)([;!?]+|\.(?=\s|$))([ \t\n]*)")
+# clause, so a version number or a file name survives the scrub. The end of
+# the text ends a clause too, so a trailing clause without punctuation is not
+# lost.
+_CLAUSE_PATTERN = re.compile(r"([^;!?\n]*?)([;!?]+|\.(?=\s|$)|$)([ \t\n]*)")
 
 
 def served_targets(policy: dict[str, Any] | None = None) -> dict[str, dict[str, str]]:
@@ -224,6 +226,18 @@ def normalize_source_reasoning_metadata(source: dict[str, Any]) -> bool:
     return source != before
 
 
+def _clauses(text: str) -> list[str]:
+    """The clauses of a text, without their terminators."""
+    return [
+        content.strip()
+        for content, _, _ in (
+            (match.group(1), match.group(2), match.group(3))
+            for match in _CLAUSE_PATTERN.finditer(text)
+        )
+        if content.strip()
+    ]
+
+
 def _scrub_paragraph(paragraph: str) -> str:
     """Remove the polling clauses of one paragraph and keep its layout.
 
@@ -239,10 +253,11 @@ def _scrub_paragraph(paragraph: str) -> str:
         stripped = content.strip()
         if not stripped:
             continue
-        if _PROTECTED_PHRASES.search(stripped):
+        if _PROTECTED_PHRASES.search(stripped) and not _POLLING_MARKER.search(stripped):
             # A clause that names the anti-pattern in order to forbid it is
             # kept, and only that clause: the exemption does not extend to the
-            # rest of the paragraph.
+            # rest of the paragraph, and a clause that also carries a polling
+            # directive is not exempt at all.
             kept.append((stripped, terminator, spacing))
             continue
         if _POLLING_MARKER.search(stripped) and not _POLLING_NEGATION.search(stripped):
@@ -285,11 +300,12 @@ def polling_residue(instructions: str) -> list[str]:
     body = instructions.replace(BASE_INSTRUCTIONS_OPERATIONAL_RULES, "")
     scrubbed = _scrub_polling_guidance(body)
     residue: set[str] = set()
-    for match in _POLLING_MARKER.finditer(scrubbed):
-        window = scrubbed[max(0, match.start() - 60) : match.end()]
-        if _POLLING_NEGATION.search(window):
+    for clause in _clauses(scrubbed):
+        # The negation belongs to the clause it is in, so a prohibition in an
+        # earlier clause does not exempt a later directive.
+        if _POLLING_NEGATION.search(clause):
             continue
-        residue.add(match.group(0))
+        residue.update(match.group(0) for match in _POLLING_MARKER.finditer(clause))
     return sorted(residue)
 
 
