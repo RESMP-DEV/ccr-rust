@@ -46,21 +46,24 @@ BASE_INSTRUCTIONS_RULES_MARKER = "Anti-redundancy and no-spiral rules:"
 # and a scrub that only recognises one of them leaves the catalog in a state
 # the next pass cannot tell apart from a clean one.
 _POLLING_MARKER = re.compile(
-    r"\b(?:poll\w*|sleep\s+\d|re-?check\w*|check\s+again|keep\s+checking|"
-    r"repeatedly\s+(?:check|poll\w*)|retry\s+in\s+a\s+loop)\b",
+    r"\b(?:poll\w*|sleep\s+\d[\d.]*s?|re-?check\w*|check\s+again|"
+    r"keep\s+checking|repeatedly\s+(?:check|poll\w*)|retry\s+in\s+a\s+loop)\b",
     re.IGNORECASE,
 )
 # A prohibition of polling is guidance worth keeping, not the anti-pattern.
 _POLLING_NEGATION = re.compile(
     r"\b(?:do\s+not|don't|never|avoid|without)\b[^.!?;\n]{0,40}"
-    r"\b(?:poll\w*|sleep\s+\d|re-?check\w*|check\s+again)\b",
+    r"\b(?:poll\w*|sleep\s+\d[\d.]*s?|re-?check\w*|check\s+again)\b",
     re.IGNORECASE,
 )
 # The managed rules block names the anti-pattern in order to forbid it, so the
 # sentence that does so survives the scrub that removes the anti-pattern.
 _PROTECTED_PHRASES = re.compile(r"sleep-and-status|anti-pattern", re.IGNORECASE)
 _PARAGRAPH_SPLIT = re.compile(r"(\n[ \t]*\n)")
-_CLAUSE_PATTERN = re.compile(r"([^;!?\.\n]+)([;.!?]+)([ \t\n]*)")
+# A clause runs to a semicolon, an exclamation or a question mark, or to a
+# full stop that ends a sentence. A full stop inside a word is part of the
+# clause, so a version number or a file name survives the scrub.
+_CLAUSE_PATTERN = re.compile(r"([^;!?\n]+?)([;!?]+|\.(?=\s|$))([ \t\n]*)")
 
 
 def served_targets(policy: dict[str, Any] | None = None) -> dict[str, dict[str, str]]:
