@@ -346,6 +346,16 @@ fn validate_quota_and_tier_gates_with_override(
                 ),
             ],
         )?;
+        if let Some(urgency) = gate.promote_min_urgency_pct_per_hour {
+            anyhow::ensure!(
+                urgency.is_finite() && urgency >= 0.0,
+                "Router.tierGates '{tier_key}' base config promoteMinUrgencyPctPerHour must be finite and >= 0.0 (got {urgency})"
+            );
+            anyhow::ensure!(
+                gate.quota_source.is_some(),
+                "Router.tierGates '{tier_key}' promoteMinUrgencyPctPerHour requires quotaSource"
+            );
+        }
         if gate.promote_min_interval_remaining_pct.is_some()
             || gate.promote_min_weekly_remaining_pct.is_some()
         {
@@ -368,6 +378,7 @@ fn validate_quota_and_tier_gates_with_override(
             min_weekly_remaining_pct: gate.min_weekly_remaining_pct,
             promote_min_interval_remaining_pct: gate.promote_min_interval_remaining_pct,
             promote_min_weekly_remaining_pct: gate.promote_min_weekly_remaining_pct,
+            promote_min_urgency_pct_per_hour: gate.promote_min_urgency_pct_per_hour,
             interval_reset_taper_window_ms: gate.interval_reset_taper_window_ms,
             min_interval_remaining_pct_at_reset: gate.min_interval_remaining_pct_at_reset,
             bypass_on_direct: gate.bypass_on_direct,
@@ -433,6 +444,16 @@ fn validate_quota_and_tier_gates_with_override(
                 anyhow::ensure!(
                     gate.quota_source.is_some(),
                     "Router.tierGates '{tier_key}' {scope} intervalResetTaperWindowMs requires quotaSource"
+                );
+            }
+            if let Some(urgency) = ov.promote_min_urgency_pct_per_hour {
+                anyhow::ensure!(
+                    urgency.is_finite() && urgency >= 0.0,
+                    "Router.tierGates '{tier_key}' {scope} promoteMinUrgencyPctPerHour must be finite and >= 0.0 (got {urgency})"
+                );
+                anyhow::ensure!(
+                    gate.quota_source.is_some(),
+                    "Router.tierGates '{tier_key}' {scope} promoteMinUrgencyPctPerHour requires quotaSource"
                 );
             }
             if ov.promote_min_interval_remaining_pct.is_some()
