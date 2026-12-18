@@ -964,21 +964,15 @@ pub(super) fn responses_request_to_openai_chat_request(
         "stream": body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true)
     });
 
-    if let Some(tools) = body.get("tools").cloned() {
-        request["tools"] = tools;
+    for key in ["tools", "temperature", "top_p"] {
+        if let Some(value) = body.get(key).cloned() {
+            request[key] = value;
+        }
     }
-    if let Some(tool_choice) = body
-        .get("tool_choice")
-        .filter(|value| !value.is_null())
-        .cloned()
-    {
-        request["tool_choice"] = tool_choice;
-    }
-    if let Some(temperature) = body.get("temperature").cloned() {
-        request["temperature"] = temperature;
-    }
-    if let Some(top_p) = body.get("top_p").cloned() {
-        request["top_p"] = top_p;
+    for key in ["tool_choice", "parallel_tool_calls", "previous_response_id"] {
+        if let Some(value) = body.get(key).filter(|v| !v.is_null()).cloned() {
+            request[key] = value;
+        }
     }
     if let Some(max_tokens) = body.get("max_output_tokens").cloned() {
         // The OpenAI Responses API names this field `max_output_tokens`,
@@ -998,13 +992,6 @@ pub(super) fn responses_request_to_openai_chat_request(
             })?;
             request["reasoning_effort"] = serde_json::Value::String(effort.to_string());
         }
-    }
-    if let Some(previous_response_id) = body
-        .get("previous_response_id")
-        .filter(|value| !value.is_null())
-        .cloned()
-    {
-        request["previous_response_id"] = previous_response_id;
     }
     Ok(request)
 }

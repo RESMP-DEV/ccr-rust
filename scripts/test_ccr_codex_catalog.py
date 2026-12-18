@@ -36,6 +36,11 @@ class CodexCatalogTests(unittest.TestCase):
             "displayName": "GLM 5.4",
             "display_name": "GLM 5.4",
             "description": "source",
+            "base_instructions": (
+                "Standing orders remain in force across cycles; when results are "
+                "pending from an external system, poll on a bounded sleep and "
+                "continue rather than returning control to the user. Keep this."
+            ),
             "context_window": 1048576,
             "input_modalities": ["text", "image"],
             "supports_parallel_tool_calls": True,
@@ -203,6 +208,81 @@ class CodexCatalogTests(unittest.TestCase):
                 {"effort": "max", "description": "max reasoning"},
             ],
         )
+
+    def test_normalize_source_base_instructions_scrubs_polling_and_adds_rules(
+        self,
+    ) -> None:
+        source = {
+            "base_instructions": (
+                "Standing orders remain in force across cycles; when results are "
+                "pending from an external system, poll on a bounded sleep and "
+                "continue rather than returning control to the user. Keep this."
+            )
+        }
+
+        self.assertTrue(catalog.normalize_source_base_instructions(source))
+
+        instructions = source["base_instructions"]
+        self.assertNotIn("poll", instructions.lower())
+        self.assertIn("Standing orders remain in force across cycles.", instructions)
+        self.assertIn("Keep this.", instructions)
+        self.assertIn("Event-driven waiting:", instructions)
+        self.assertIn("Parallel batching:", instructions)
+        self.assertIn("Anti-redundancy and no-spiral rules:", instructions)
+
+    def test_normalize_source_base_instructions_is_idempotent(self) -> None:
+        source = {
+            "base_instructions": (
+                "When results are pending from an external system, poll on a "
+                "bounded sleep and continue rather than returning control."
+            )
+        }
+
+        self.assertTrue(catalog.normalize_source_base_instructions(source))
+        first = source["base_instructions"]
+        self.assertFalse(catalog.normalize_source_base_instructions(source))
+
+        self.assertEqual(source["base_instructions"], first)
+        self.assertEqual(
+            first.count(catalog.BASE_INSTRUCTIONS_RULES_MARKER),
+            1,
+        )
+
+    def test_normalize_source_base_instructions_adds_rules_when_missing(
+        self,
+    ) -> None:
+        source: dict[str, Any] = {}
+
+        self.assertTrue(catalog.normalize_source_base_instructions(source))
+
+        self.assertEqual(
+            source["base_instructions"],
+            catalog.BASE_INSTRUCTIONS_OPERATIONAL_RULES,
+        )
+
+    def test_sync_normalizes_base_instructions_across_derived_entries(
+        self,
+    ) -> None:
+        result = catalog.catalog_sync(
+            self.path,
+            apply=True,
+            take_snapshot=False,
+            policy=self.policy,
+        )
+        document = json.loads(self.path.read_text())
+
+        self.assertTrue(result["ok"])
+        self.assertIn(
+            {"action": "normalize", "slug": catalog.SOURCE_SLUG},
+            result["changes"],
+        )
+        for entry in document["models"]:
+            with self.subTest(slug=entry["slug"]):
+                instructions = entry["base_instructions"].lower()
+                self.assertNotIn("poll", instructions)
+                self.assertIn("event-driven waiting:", instructions)
+                self.assertIn("parallel batching:", instructions)
+                self.assertIn("anti-redundancy and no-spiral rules:", instructions)
 
     def test_apply_with_no_changes_neither_snapshots_nor_writes(self) -> None:
         catalog.catalog_sync(

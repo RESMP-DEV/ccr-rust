@@ -7,6 +7,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -25,6 +26,28 @@ DEFAULT_CATALOG = Path.home() / ".codex" / "ccr-live-model-catalog.json"
 # tool surface).
 SOURCE_SLUG = "glm-5.4"
 GLM_REASONING_EFFORTS = ("low", "high", "max")
+BASE_INSTRUCTIONS_OPERATIONAL_RULES = (
+    "Event-driven waiting: when results are pending from an external system, "
+    "use blocking or event-driven wait commands (`gh-pr-wait`, `summon wait`, "
+    "`gh event listen`) and continue when the completion event arrives instead "
+    "of writing sleep-and-status loops. "
+    "Parallel batching: issue independent tool calls together in one parallel "
+    "batch, while keeping dependent or explicitly ordered calls sequential. "
+    "Anti-redundancy and no-spiral rules: do not repeat a tool call, command, "
+    "completed-step preamble, or check whose evidence is already available. If "
+    "the same approach fails or yields no new evidence, stop repeating it, "
+    "inspect the primary artifact, and report the exact blocker or choose a "
+    "materially different path."
+)
+BASE_INSTRUCTIONS_RULES_MARKER = "Anti-redundancy and no-spiral rules:"
+_POLLING_CLAUSE = re.compile(
+    r";\s*[^.!?\n]*\bpoll(?:ing)?\b[^.!?\n]*[.!?]",
+    re.IGNORECASE,
+)
+_POLLING_SENTENCE = re.compile(
+    r"(?:^|(?<=[.!?]))[^.!?\n]*\bpoll(?:ing)?\b[^.!?\n]*[.!?][ \t]*",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def served_targets(policy: dict[str, Any] | None = None) -> dict[str, dict[str, str]]:
@@ -185,6 +208,21 @@ def normalize_source_reasoning_metadata(source: dict[str, Any]) -> bool:
     return source != before
 
 
+def normalize_source_base_instructions(source: dict[str, Any]) -> bool:
+    """Scrub polling guidance and pin the CCR operating discipline."""
+    before = copy.deepcopy(source)
+    instructions = source.get("base_instructions")
+    if not isinstance(instructions, str):
+        instructions = ""
+    instructions = _POLLING_CLAUSE.sub(".", instructions)
+    instructions = _POLLING_SENTENCE.sub("", instructions)
+    if BASE_INSTRUCTIONS_RULES_MARKER not in instructions:
+        prefix = f"{instructions.rstrip()}\n\n" if instructions.strip() else ""
+        instructions = f"{prefix}{BASE_INSTRUCTIONS_OPERATIONAL_RULES}"
+    source["base_instructions"] = instructions
+    return source != before
+
+
 def derive_entry(source: dict[str, Any], target: dict[str, str]) -> dict[str, Any]:
     derived = copy.deepcopy(source)
     slug = target["slug"]
@@ -222,7 +260,9 @@ def catalog_sync(
             raise TypeError(
                 f"source model metadata has invalid context_window: {SOURCE_SLUG}"
             )
-        if normalize_source_reasoning_metadata(source):
+        reasoning_changed = normalize_source_reasoning_metadata(source)
+        instructions_changed = normalize_source_base_instructions(source)
+        if reasoning_changed or instructions_changed:
             result["changes"].append({"action": "normalize", "slug": SOURCE_SLUG})
 
         models = [
