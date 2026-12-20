@@ -23,6 +23,7 @@ call sites and classifies their JSON contract, and ``audit`` combines both.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import re
 import secrets
@@ -36,6 +37,16 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 SCHEMA = "ccr.json-contract-audit/v1"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so an Authorization header never crosses an origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 # An explicit LLM HTTP endpoint or SDK entry point.
 CALL_SITE = re.compile(
@@ -140,8 +151,15 @@ def _line_text(text: str, pos: int) -> str:
     return text[start:end]
 
 
-def _prompt_like(line: str) -> bool:
-    """A JSON instruction is prompt evidence only in a prompt-shaped line."""
+def _prompt_like(text: str, pos: int) -> bool:
+    """A JSON instruction is prompt evidence only in prompt-shaped context.
+
+    The match may sit on a continuation line of a multi-line prompt string, so
+    the line itself can lack quotes. Comments and error or assertion messages
+    are excluded; then either the line or a window around the match must look
+    like a prompt.
+    """
+    line = _line_text(text, pos)
     stripped = line.lstrip()
     if stripped.startswith(("//", "#", "--")):
         return False
@@ -153,17 +171,45 @@ def _prompt_like(line: str) -> bool:
         return False
     if any(quote in line for quote in "\"'"):
         return True
-    return bool(re.search(r"\bprompt\b|\bmessages\b|\bsystem\b|\bcontent\b|format!", line, re.I))
+    if re.search(r"\bprompt\b|\bmessages\b|\bsystem\b|\bcontent\b|format!", line, re.I):
+        return True
+    context = text[max(0, pos - 300) : min(len(text), pos + 300)]
+    return bool(
+        re.search(
+            r'"""|\'\'\'|\bprompt\b|\bmessages\b|\bsystem\b|\bcontent\b',
+            context,
+            re.I,
+        )
+    )
+
+
+TEST_FILE_PATTERNS = (
+    re.compile(r"^test_.*\.(py|rb|sh)$"),
+    re.compile(r".*_test\.(py|rb|go|rs|swift|kt)$"),
+    re.compile(r".*\.(test|spec)\.(ts|tsx|js|jsx)$"),
+    re.compile(r"^Test.*\.java$"),
+)
+
+
+def _is_test_filename(name: str) -> bool:
+    return any(pattern.match(name) for pattern in TEST_FILE_PATTERNS)
 
 
 def _iter_code_files(root: Path, include_tests: bool):
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.suffix not in CODE_SUFFIXES:
             continue
-        if any(part in SKIP_DIRS for part in path.parts):
+        try:
+            rel_parts = path.relative_to(root).parts
+        except ValueError:
             continue
-        if not include_tests and any(part.lower() in TEST_PATH_PARTS for part in path.parts):
+        if any(part in SKIP_DIRS for part in rel_parts):
             continue
+        if not include_tests:
+            if any(part.lower() in TEST_PATH_PARTS for part in rel_parts[:-1]):
+                continue
+            if _is_test_filename(path.name):
+                continue
         try:
             if path.stat().st_size > MAX_FILE_BYTES:
                 continue
@@ -182,7 +228,7 @@ def scan_text(text: str) -> dict[str, list[dict]]:
             line = _line_of(text, match.start())
             if line in seen_lines:
                 continue
-            if name == "prompt_contracts" and not _prompt_like(_line_text(text, match.start())):
+            if name == "prompt_contracts" and not _prompt_like(text, match.start()):
                 continue
             seen_lines.add(line)
             evidence.append({"line": line, "text": _snippet(text, match.start())})
@@ -193,7 +239,9 @@ def scan_text(text: str) -> dict[str, list[dict]]:
     return found
 
 
-def classify_counts(counts: dict[str, int]) -> dict[str, str]:
+def classify_counts(
+    counts: dict[str, int], unvalidated_prompt_files: int = 0
+) -> dict[str, str]:
     """Classify a repository from marker counts.
 
     The contract names the strongest schema mechanism the repository uses.
@@ -204,7 +252,6 @@ def classify_counts(counts: dict[str, int]) -> dict[str, str]:
     json_object = counts.get("json_object_requests", 0)
     tools = counts.get("tool_contracts", 0)
     prompts = counts.get("prompt_contracts", 0)
-    validators = counts.get("validators", 0)
 
     if json_schema:
         contract = KIND_MIXED if prompts else KIND_SCHEMA
@@ -217,20 +264,20 @@ def classify_counts(counts: dict[str, int]) -> dict[str, str]:
     else:
         contract = KIND_NONE
 
-    validation = "present" if validators else "absent"
-    anti_pattern = (
-        "prompt_only_unvalidated"
-        if contract in {KIND_PROMPT_ONLY, KIND_MIXED} and validation == "absent"
-        else "none"
-    )
+    validation = "present" if counts.get("validators", 0) else "absent"
+    anti_pattern = "prompt_only_unvalidated" if unvalidated_prompt_files else "none"
     return {"contract": contract, "validation": validation, "anti_pattern": anti_pattern}
 
 
 def scan_tree(root: Path, include_tests: bool = False, max_evidence: int = 500) -> dict:
-    root = Path(root).resolve()
+    root = Path(root)
+    if not root.is_dir():
+        raise NotADirectoryError(f"scan root is not a directory: {root}")
+    root = root.resolve()
     markers: dict[str, list[dict]] = {name: [] for name in MARKERS}
     truncated: dict[str, bool] = {}
     files_scanned = 0
+    unvalidated_prompt_files: list[dict] = []
     for path in _iter_code_files(root, include_tests):
         try:
             text = path.read_text(encoding="utf-8")
@@ -245,10 +292,23 @@ def scan_tree(root: Path, include_tests: bool = False, max_evidence: int = 500) 
         # like a validation path.
         if "validators" in found and "call_sites" not in found:
             found.pop("validators", None)
+        # A validator in one client must not mask an unvalidated client in
+        # another file: flag each prompt-and-parse file with no local validator.
+        if (
+            "prompt_contracts" in found
+            and "parsers" in found
+            and "validators" not in found
+        ):
+            first = found["prompt_contracts"][0]
+            unvalidated_prompt_files.append(
+                {"path": rel, "line": first["line"], "text": first["text"]}
+            )
         for name, evidence in found.items():
             markers[name].extend({"path": rel, **item} for item in evidence)
 
     counts = {name: len(items) for name, items in markers.items()}
+    counts["unvalidated_prompt_files"] = len(unvalidated_prompt_files)
+    markers["unvalidated_prompt_files"] = unvalidated_prompt_files
     for name, items in markers.items():
         truncated[name] = len(items) > max_evidence
         del items[max_evidence:]
@@ -258,7 +318,7 @@ def scan_tree(root: Path, include_tests: bool = False, max_evidence: int = 500) 
         "root": str(root),
         "files_scanned": files_scanned,
         "summary": counts,
-        "classification": classify_counts(counts),
+        "classification": classify_counts(counts, len(unvalidated_prompt_files)),
         "markers": markers,
         "truncated": truncated,
     }
@@ -271,15 +331,22 @@ def _http_post_json(
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    if urlparse(url).scheme not in {"http", "https"}:
-        raise ValueError(f"unsupported base URL scheme: {urlparse(url).scheme!r}")
+    parsed_url = urlparse(url)
+    if parsed_url.scheme not in {"http", "https"}:
+        raise ValueError(f"unsupported base URL scheme: {parsed_url.scheme!r}")
+    if (
+        api_key
+        and parsed_url.scheme == "http"
+        and (parsed_url.hostname or "") not in {"127.0.0.1", "localhost", "::1"}
+    ):
+        raise ValueError("refusing to send a bearer token over non-loopback HTTP")
     request = urllib.request.Request(url, data=data, headers=headers)  # noqa: S310 - scheme checked
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+        with _OPENER.open(request, timeout=timeout) as response:
             return response.status, response.read().decode("utf-8", "replace"), dict(response.headers)
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", "replace"), dict(exc.headers)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         return None, f"{type(exc).__name__}: {exc}", {}
 
 
@@ -301,14 +368,22 @@ def _parse_response(raw: str) -> dict:
     if not isinstance(payload, dict):
         out["error"] = raw[:300]
         return out
-    out["served_model"] = payload.get("model")
-    choices = payload.get("choices") or []
+    served = payload.get("model")
+    out["served_model"] = served if isinstance(served, str) and served else None
+    choices = payload.get("choices")
+    if not isinstance(choices, list):
+        out["state"] = "invalid_response"
+        out["error"] = "choices is not a list"
+        return out
     first = choices[0] if choices else {}
-    if isinstance(first, dict):
-        out["finish_reason"] = first.get("finish_reason")
-        message = first.get("message") or {}
-        if isinstance(message, dict):
-            out["content"] = message.get("content")
+    if not isinstance(first, dict):
+        out["state"] = "invalid_response"
+        out["error"] = "choices[0] is not an object"
+        return out
+    out["finish_reason"] = first.get("finish_reason")
+    message = first.get("message") or {}
+    if isinstance(message, dict):
+        out["content"] = message.get("content")
     out["usage"] = payload.get("usage")
     out["error"] = payload.get("error")
     if out["content"] is None:
@@ -323,9 +398,20 @@ def _parse_response(raw: str) -> dict:
 
 
 def _same_model(requested: str, served: str | None) -> bool:
-    if not served:
+    if not isinstance(requested, str) or not isinstance(served, str) or not served:
         return False
     return requested.split(",")[-1].strip().lower() == served.split(",")[-1].strip().lower()
+
+
+def _valid_probe_object(parsed: object, string_key: str, number_key: str) -> bool:
+    """Validate the full probe schema, not just key presence."""
+    return (
+        isinstance(parsed, dict)
+        and set(parsed) == {string_key, number_key}
+        and isinstance(parsed[string_key], str)
+        and isinstance(parsed[number_key], int)
+        and not isinstance(parsed[number_key], bool)
+    )
 
 
 def _probe_schema() -> tuple[str, str, dict]:
@@ -363,7 +449,7 @@ def _probe_once(
         prompt = "Return a JSON object with a name (string) and a count (integer)."
     else:
         response_format = {"type": "json_object"}
-        prompt = "Reply with exactly the word hello and nothing else."
+        prompt = "Do not return JSON; reply with exactly the word hello and nothing else."
 
     body = {
         "model": model,
@@ -387,21 +473,29 @@ def _probe_once(
     elif probe == "json_schema":
         if parsed_response["state"] != "ok":
             outcome = "invalid_json"
-        elif isinstance(parsed, dict) and string_key in parsed and number_key in parsed:
+        elif _valid_probe_object(parsed, string_key, number_key):
             outcome = "enforced"
+        elif isinstance(parsed, dict) and (
+            string_key in parsed or number_key in parsed
+        ):
+            outcome = "schema_violation"
         elif isinstance(parsed, dict) and ("name" in parsed or "count" in parsed):
             outcome = "prompt_followed"
         else:
             outcome = "other_json"
     else:
-        outcome = "json_object_enforced" if parsed_response["state"] == "ok" else "json_object_not_enforced"
+        outcome = "json_object_valid" if parsed_response["state"] == "ok" else "json_object_invalid"
 
     return {
         "model": model,
         "probe": probe,
         "requested_model": model,
         "served_model": parsed_response["served_model"],
-        "fallback": not _same_model(model, parsed_response["served_model"]),
+        "served_model_known": parsed_response["served_model"] is not None,
+        "fallback": (
+            parsed_response["served_model"] is not None
+            and not _same_model(model, parsed_response["served_model"])
+        ),
         "status": status,
         "seconds": seconds,
         "outcome": outcome,
@@ -437,6 +531,9 @@ def probe_route(
     object_probes = [probe for probe in probes if probe["probe"] == "json_object"]
     object_counts = Counter(probe["outcome"] for probe in object_probes)
     fallbacks = sorted({probe["model"] for probe in probes if probe["fallback"]})
+    unknown_served_models = sorted(
+        {probe["model"] for probe in probes if not probe["served_model_known"]}
+    )
     return {
         "schema": SCHEMA,
         "generated_at": _now(),
@@ -449,14 +546,16 @@ def probe_route(
             "json_schema_invalid": schema_counts.get("invalid_json", 0),
             "json_schema_error": schema_counts.get("error", 0),
             "json_schema_other": schema_counts.get("other_json", 0),
+            "json_schema_violation": schema_counts.get("schema_violation", 0),
             "json_schema_all_enforced": (
                 all(probe["outcome"] == "enforced" for probe in schema_probes)
                 if schema_probes
                 else None
             ),
-            "json_object_enforced": object_counts.get("json_object_enforced", 0),
-            "json_object_not_enforced": object_counts.get("json_object_not_enforced", 0),
+            "json_object_valid": object_counts.get("json_object_valid", 0),
+            "json_object_invalid": object_counts.get("json_object_invalid", 0),
             "fallbacks": fallbacks,
+            "unknown_served_models": unknown_served_models,
         },
     }
 
@@ -472,12 +571,22 @@ def audit(
 ) -> dict:
     scan = scan_tree(root, include_tests=include_tests)
     route = probe_route(base_url, models, timeout=timeout, max_tokens=max_tokens, api_key=api_key)
-    enforced = route["summary"]["json_schema_all_enforced"]
+    route_summary = route["summary"]
+    enforced = route_summary["json_schema_all_enforced"]
     classification = scan["classification"]
     counts = scan["summary"]
     findings: list[dict] = []
+    schema_requests = counts.get("json_schema_requests", 0)
+    demonstrated = bool(
+        route_summary["json_schema_prompt_followed"]
+        + route_summary["json_schema_other"]
+        + route_summary["json_schema_violation"]
+    )
+    inconclusive = bool(
+        route_summary["json_schema_error"] + route_summary["json_schema_invalid"]
+    )
 
-    if enforced is False and counts.get("json_schema_requests", 0):
+    if schema_requests and demonstrated:
         findings.append(
             {
                 "id": "schema-requested-but-route-drops",
@@ -489,7 +598,22 @@ def audit(
                 "evidence": scan["markers"]["json_schema_requests"][:5],
             }
         )
-    if enforced and counts.get("json_schema_requests", 0):
+    if schema_requests and inconclusive and not demonstrated:
+        findings.append(
+            {
+                "id": "probe-inconclusive",
+                "severity": "medium",
+                "message": (
+                    "The schema probe errored or returned invalid JSON, so route "
+                    "enforcement is unknown; this is not evidence that the route "
+                    "dropped the schema."
+                ),
+                "evidence": [
+                    probe for probe in route["probes"] if probe["outcome"] in {"error", "invalid_json"}
+                ][:5],
+            }
+        )
+    if schema_requests and enforced:
         findings.append(
             {
                 "id": "schema-requested-and-enforced",
@@ -499,21 +623,21 @@ def audit(
             }
         )
 
-    if classification["contract"] in {KIND_PROMPT_ONLY, KIND_MIXED}:
-        if classification["validation"] == "absent":
-            findings.append(
-                {
-                    "id": "prompt-only-unvalidated",
-                    "severity": "high" if enforced else "medium",
-                    "message": (
-                        "The repository asks for JSON in prompts and parses the reply "
-                        "without a retry or validation path; a malformed reply can "
-                        "silently become a bad parse."
-                    ),
-                    "evidence": scan["markers"]["prompt_contracts"][:5],
-                }
-            )
-        elif enforced:
+    if counts.get("unvalidated_prompt_files", 0):
+        findings.append(
+            {
+                "id": "prompt-only-unvalidated",
+                "severity": "high" if enforced else "medium",
+                "message": (
+                    "At least one client asks for JSON in a prompt and parses the "
+                    "reply without a local retry or validation path; a validator in "
+                    "another client does not cover it."
+                ),
+                "evidence": scan["markers"]["unvalidated_prompt_files"][:5],
+            }
+        )
+    elif classification["contract"] in {KIND_PROMPT_ONLY, KIND_MIXED}:
+        if enforced:
             findings.append(
                 {
                     "id": "prompt-only-on-schema-capable-route",
@@ -522,6 +646,19 @@ def audit(
                         "The repository asks for JSON in prompts and validates the "
                         "reply, while the probed route can enforce a schema; prompt-only "
                         "is a deliberate tradeoff here, not a missing capability."
+                    ),
+                    "evidence": scan["markers"]["prompt_contracts"][:5],
+                }
+            )
+        elif inconclusive:
+            findings.append(
+                {
+                    "id": "prompt-only-unverified-route",
+                    "severity": "medium",
+                    "message": (
+                        "The repository asks for JSON in prompts and validates the "
+                        "reply, but the route probe was inconclusive, so the tradeoff "
+                        "is unverified."
                     ),
                     "evidence": scan["markers"]["prompt_contracts"][:5],
                 }
@@ -539,7 +676,7 @@ def audit(
                 }
             )
 
-    if counts.get("json_object_requests", 0) and not counts.get("json_schema_requests", 0):
+    if counts.get("json_object_requests", 0) and not schema_requests:
         findings.append(
             {
                 "id": "json-object-only",
@@ -552,7 +689,7 @@ def audit(
             }
         )
 
-    if route["summary"]["fallbacks"]:
+    if route_summary["fallbacks"]:
         findings.append(
             {
                 "id": "served-model-fallback",
@@ -561,7 +698,21 @@ def audit(
                     "A requested route was served by a different model; the served "
                     "model, not the pin, decides whether the schema is enforced."
                 ),
-                "evidence": [{"model": model} for model in route["summary"]["fallbacks"]],
+                "evidence": [{"model": model} for model in route_summary["fallbacks"]],
+            }
+        )
+    if route_summary["unknown_served_models"]:
+        findings.append(
+            {
+                "id": "served-model-unknown",
+                "severity": "low",
+                "message": (
+                    "A response carried no model label, so the served model and "
+                    "therefore the enforcement path cannot be identified."
+                ),
+                "evidence": [
+                    {"model": model} for model in route_summary["unknown_served_models"]
+                ],
             }
         )
 
@@ -769,12 +920,12 @@ def selftest() -> int:
     def check(name: str, condition: bool) -> None:
         checks.append({"name": name, "ok": bool(condition)})
 
-    def classify(text: str) -> dict[str, str]:
+    def classify(text: str, unvalidated_prompt_files: int = 0) -> dict[str, str]:
         found = scan_text(text)
         counts = {name: len(found.get(name, [])) for name in MARKERS}
-        return classify_counts(counts)
+        return classify_counts(counts, unvalidated_prompt_files)
 
-    unvalidated = classify('prompt = "Return only JSON"\nx = json.loads(reply)\n')
+    unvalidated = classify('prompt = "Return only JSON"\nx = json.loads(reply)\n', 1)
     check(
         "prompt-only-unvalidated",
         unvalidated["contract"] == KIND_PROMPT_ONLY
@@ -827,31 +978,43 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "selftest":
         return selftest()
     if args.command == "probe":
-        report = probe_route(
-            args.base_url, args.model, args.timeout, args.max_tokens, args.api_key
-        )
+        try:
+            report = probe_route(
+                args.base_url, args.model, args.timeout, args.max_tokens, args.api_key
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(json.dumps(report, indent=2))
         else:
             _print_probe(report)
         return _probe_exit(report, args.fail_on)
     if args.command == "scan":
-        report = scan_tree(Path(args.root), include_tests=args.include_tests)
+        try:
+            report = scan_tree(Path(args.root), include_tests=args.include_tests)
+        except NotADirectoryError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(json.dumps(report, indent=2))
         else:
             _print_scan(report)
         return _scan_exit(report, args.fail_on)
     if args.command == "audit":
-        report = audit(
-            Path(args.root),
-            args.base_url,
-            args.model,
-            args.timeout,
-            args.max_tokens,
-            args.api_key,
-            include_tests=args.include_tests,
-        )
+        try:
+            report = audit(
+                Path(args.root),
+                args.base_url,
+                args.model,
+                args.timeout,
+                args.max_tokens,
+                args.api_key,
+                include_tests=args.include_tests,
+            )
+        except (NotADirectoryError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(json.dumps(report, indent=2))
         else:

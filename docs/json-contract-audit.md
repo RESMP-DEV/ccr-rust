@@ -29,9 +29,9 @@ A reply carrying the nonce keys proves enforcement. A reply carrying `name` or
 non-200 status is recorded as `invalid_json` or `error`, never as enforcement.
 
 A second request uses `response_format: json_object` with a prompt that asks
-for the plain word `hello`. A parsed JSON reply shows the weaker `json_object`
-mode works; it still guarantees only valid JSON, not the required keys or
-types.
+for the plain word `hello` and says "Do not return JSON". A parsed reply shows
+the weaker `json_object` mode returned valid JSON; it still guarantees only
+valid JSON, not an object, the required keys, or the types.
 
 Each probe records the requested model, the served model, `fallback`, status,
 latency, content, parsed JSON, usage, and finish reason. Fallback is reported
@@ -46,7 +46,7 @@ Against `http://127.0.0.1:3458/v1` on this machine:
 | --- | --- | --- | --- |
 | `zai,glm-5.4` | `json_schema` | `glm-5.4` | `enforced` |
 | `minimax,MiniMax-M3.1-Flash` | `json_schema` | `glm-5.4` | `enforced` (fallback) |
-| `zai,glm-5.4` | `json_object` | `glm-5.4` | `json_object_enforced` |
+| `zai,glm-5.4` | `json_object` | `glm-5.4` | `json_object_valid` |
 
 The schema keys `alpha` and `beta` overrode a prompt asking for `name` and
 `count` in the first live run, which is the proof that this was enforcement,
@@ -56,7 +56,7 @@ though the schema held.
 
 CCR forwards `response_format` on native OpenAI passthrough routes. The
 Anthropic Messages translation omits it, as documented in
-[Configuration](configuration.md#messages-to-openai-translation), so
+[Configuration](configuration.md#reasoning-controls-across-protocols), so
 prompt-only with validation remains the correct contract on that path. The
 claim that CCR cannot enforce a schema is route-specific, not universal.
 
@@ -74,10 +74,13 @@ claim that CCR cannot enforce a schema is route-specific, not universal.
 | `parsers` | JSON parsing of a reply |
 | `validators` | Retry, validation, or exception handling |
 
-Prompt evidence must sit on a prompt-shaped line: a quoted string or a
-prompt-building keyword, not a comment or an error message. A validator
+Prompt evidence must sit in prompt-shaped context: a quoted string or a
+prompt-building keyword, not a comment or an error message, with a window
+around the match so a multi-line prompt string still counts. A validator
 counts only in a file that also makes an LLM call, so deploy helpers and
-build scripts do not masquerade as validation paths.
+build scripts do not masquerade as validation paths. Validation is scoped per
+file: a validator in one client does not cover an unvalidated client in
+another file. Test directories and test filenames are skipped by default.
 
 The contract is the strongest mechanism present: `response_format_json_schema`,
 `response_format_json_object`, `native_tool_schema`, `prompt_only`, `mixed`,
@@ -97,17 +100,23 @@ need it.
 | Verdict | Severity | Meaning |
 | --- | --- | --- |
 | `schema-requested-but-route-drops` | high | A `json_schema` request is silently lost on the probed route |
+| `probe-inconclusive` | medium | The probe errored or returned invalid JSON; enforcement is unknown, not disproven |
 | `prompt-only-unvalidated` | high if enforced, else medium | Prompt JSON with no validation or retry |
 | `served-model-fallback` | medium | The served model differs from the pin |
 | `json-object-only` | low | Only `json_object`, so keys and types still need validation |
 | `prompt-only-on-schema-capable-route` | info | Prompt JSON with validation, while the route could enforce a schema; a deliberate tradeoff |
+| `prompt-only-unverified-route` | medium | Prompt JSON with validation, but the route probe was inconclusive |
 | `prompt-only-justified` | info | Prompt JSON with validation on a route that does not enforce |
 | `schema-requested-and-enforced` | info | The route enforces the requested schema |
+| `served-model-unknown` | low | A response carried no model label |
 | `clean` | info | No contract markers |
 
 ## Usage
 
 ```bash
+# Install the wrapper (or invoke scripts/ccr_json_contract_audit.py directly)
+install -m 755 scripts/ccr-json-contract-audit ~/.local/bin/ccr-json-contract-audit
+
 ccr-json-contract-audit probe \
   --base-url http://127.0.0.1:3458/v1 \
   --model 'zai,glm-5.4' \

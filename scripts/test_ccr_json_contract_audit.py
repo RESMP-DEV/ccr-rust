@@ -97,6 +97,17 @@ class ScanTests(unittest.TestCase):
         )
         self.assertEqual(included["classification"]["contract"], audit.KIND_PROMPT_ONLY)
 
+    def test_test_filename_skipped_outside_test_directory(self):
+        files = {"test_client.py": 'prompt = "return JSON"\nx = json.loads(r)\n'}
+        report = self._scan(files)
+        self.assertEqual(report["classification"]["contract"], audit.KIND_NONE)
+        included = self._scan(files, include_tests=True)
+        self.assertEqual(included["classification"]["contract"], audit.KIND_PROMPT_ONLY)
+
+    def test_missing_root_raises(self):
+        with self.assertRaises(NotADirectoryError):
+            audit.scan_tree("/nonexistent/path/for/audit/test")
+
     def test_evidence_lines(self):
         report = self._scan({"client.py": 'prompt = "Return only JSON"\nx = json.loads(reply)\n'})
         first = report["markers"]["prompt_contracts"][0]
@@ -165,14 +176,88 @@ class ProbeTests(unittest.TestCase):
             report = audit.probe_route("http://x/v1", ["zai,glm-5.4"])
         self.assertEqual(report["probes"][0]["outcome"], "invalid_json")
 
+    def test_schema_violation_is_not_enforced(self):
+        fixed_schema = {
+            "type": "object",
+            "properties": {"k_ab12": {"type": "string"}, "n_ab12": {"type": "integer"}},
+            "required": ["k_ab12", "n_ab12"],
+            "additionalProperties": False,
+        }
+        with mock.patch.object(
+            audit, "_probe_schema", return_value=("k_ab12", "n_ab12", fixed_schema)
+        ):
+            # Correct keys, wrong type for n_ab12.
+            with self._mock_post(json.dumps({"k_ab12": "x", "n_ab12": "7"})):
+                report = audit.probe_route("http://x/v1", ["zai,glm-5.4"])
+        self.assertEqual(report["probes"][0]["outcome"], "schema_violation")
+        self.assertEqual(report["summary"]["json_schema_all_enforced"], False)
+        self.assertEqual(report["summary"]["json_schema_violation"], 1)
+
+    def test_json_object_valid_and_invalid(self):
+        with self._mock_post('"hello"'):
+            report = audit.probe_route("http://x/v1", ["zai,glm-5.4"])
+        self.assertEqual(report["probes"][1]["outcome"], "json_object_valid")
+        self.assertEqual(report["summary"]["json_object_valid"], 1)
+        with self._mock_post(""):
+            report = audit.probe_route("http://x/v1", ["zai,glm-5.4"])
+        self.assertEqual(report["probes"][1]["outcome"], "json_object_invalid")
+
+    def test_unknown_served_model_is_not_fallback(self):
+        raw = json.dumps(
+            {"choices": [{"message": {"content": '{"k_ab12": "x", "n_ab12": 7}'}}]}
+        )
+        with mock.patch.object(
+            audit, "_http_post_json", return_value=(200, raw, {"content-type": "application/json"})
+        ):
+            report = audit.probe_route("http://x/v1", ["zai,glm-5.4"])
+        schema_probe = report["probes"][0]
+        self.assertFalse(schema_probe["fallback"])
+        self.assertFalse(schema_probe["served_model_known"])
+        self.assertEqual(report["summary"]["unknown_served_models"], ["zai,glm-5.4"])
+        self.assertEqual(report["summary"]["fallbacks"], [])
+
+    def test_redirects_are_refused(self):
+        self.assertIsNone(
+            audit._NoRedirect().redirect_request(None, None, 302, "Found", {}, "http://x")
+        )
+
+    def test_malformed_choices_are_invalid_response(self):
+        parsed = audit._parse_response(json.dumps({"model": "glm-5.4", "choices": "nope"}))
+        self.assertEqual(parsed["state"], "invalid_response")
+        parsed = audit._parse_response(json.dumps({"model": "glm-5.4", "choices": ["nope"]}))
+        self.assertEqual(parsed["state"], "invalid_response")
+
+    def test_bearer_token_refused_over_non_loopback_http(self):
+        with self.assertRaises(ValueError):
+            audit._http_post_json("http://example.com/v1/chat/completions", {}, 1, api_key="secret")
+
 
 class AuditTests(unittest.TestCase):
-    def _run(self, code: str, enforced: bool | None, fallbacks: list[str] | None = None) -> dict:
+    def _run(
+        self,
+        code: str,
+        enforced: bool | None,
+        fallbacks: list[str] | None = None,
+        demonstrated: bool | None = None,
+        inconclusive: bool = False,
+        unknown_served_models: list[str] | None = None,
+    ) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "client.py").write_text(code)
+            if demonstrated is None:
+                demonstrated = enforced is False
             fake_route = {
-                "summary": {"json_schema_all_enforced": enforced, "fallbacks": fallbacks or []},
+                "summary": {
+                    "json_schema_all_enforced": enforced,
+                    "fallbacks": fallbacks or [],
+                    "json_schema_prompt_followed": 1 if demonstrated else 0,
+                    "json_schema_other": 0,
+                    "json_schema_violation": 0,
+                    "json_schema_error": 1 if inconclusive else 0,
+                    "json_schema_invalid": 0,
+                    "unknown_served_models": unknown_served_models or [],
+                },
                 "probes": [],
             }
             with mock.patch.object(audit, "probe_route", return_value=fake_route):
@@ -197,6 +282,63 @@ class AuditTests(unittest.TestCase):
         report = self._run('prompt = "Return only JSON"\nx = json.loads(r)\n', enforced=False)
         self.assertEqual(report["verdict"]["id"], "prompt-only-unvalidated")
         self.assertEqual(report["verdict"]["severity"], "medium")
+
+    def test_unvalidated_client_next_to_validated_client_is_flagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "validated.py").write_text(
+                'client = OpenAI()\nprompt = "Return only JSON"\nx = json.loads(r)\n'
+                "for attempt in range(3):\n    validate(x)\n"
+            )
+            (root / "client.py").write_text('prompt = "Return only JSON"\nx = json.loads(r)\n')
+            fake_route = {
+                "summary": {
+                    "json_schema_all_enforced": True,
+                    "fallbacks": [],
+                    "json_schema_prompt_followed": 0,
+                    "json_schema_other": 0,
+                    "json_schema_violation": 0,
+                    "json_schema_error": 0,
+                    "json_schema_invalid": 0,
+                    "unknown_served_models": [],
+                },
+                "probes": [],
+            }
+            with mock.patch.object(audit, "probe_route", return_value=fake_route):
+                report = audit.audit(root, "http://x/v1", ["zai,glm-5.4"])
+        self.assertEqual(report["verdict"]["id"], "prompt-only-unvalidated")
+        self.assertEqual(report["verdict"]["severity"], "high")
+        self.assertEqual(report["scan"]["summary"]["unvalidated_prompt_files"], 1)
+
+    def test_probe_error_is_inconclusive_not_schema_drop(self):
+        report = self._run(
+            'r = c.post(url, json={"response_format": {"type": "json_schema"}})\n',
+            enforced=None,
+            demonstrated=False,
+            inconclusive=True,
+        )
+        self.assertEqual(report["verdict"]["id"], "probe-inconclusive")
+        self.assertEqual(report["verdict"]["severity"], "medium")
+
+    def test_prompt_only_unverified_route_is_medium(self):
+        report = self._run(
+            'client = OpenAI()\nprompt = "Return only JSON"\nx = json.loads(r)\n'
+            "for attempt in range(3):\n    validate(x)\n",
+            enforced=None,
+            demonstrated=False,
+            inconclusive=True,
+        )
+        self.assertEqual(report["verdict"]["id"], "prompt-only-unverified-route")
+        self.assertEqual(report["verdict"]["severity"], "medium")
+
+    def test_unknown_served_model_is_low(self):
+        report = self._run(
+            'r = c.post(url, json={"response_format": {"type": "json_schema"}})\n',
+            enforced=True,
+            unknown_served_models=["zai,glm-5.4"],
+        )
+        self.assertEqual(report["verdict"]["severity"], "low")
+        self.assertEqual(report["verdict"]["id"], "served-model-unknown")
 
     def test_schema_requested_but_route_drops(self):
         report = self._run(
