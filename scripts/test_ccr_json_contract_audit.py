@@ -206,6 +206,15 @@ class ScanTests(unittest.TestCase):
         )
         self.assertEqual(report["summary"]["prompt_contracts"], 0)
 
+    def test_prompt_starting_with_error_counts(self):
+        report = self._scan({"client.py": 'prompt = "error: Return JSON only"\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+
+    def test_multiline_prompt_mentioning_unwrap_counts(self):
+        text = 'prompt = """\nReply with JSON after unwrap\n"""\n'
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
     def test_prompt_mentioning_error_counts(self):
         report = self._scan({"client.py": 'prompt = "Return JSON even on error"\n'})
         self.assertEqual(report["summary"]["prompt_contracts"], 1)

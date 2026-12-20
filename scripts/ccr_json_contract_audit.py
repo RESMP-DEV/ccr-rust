@@ -153,14 +153,6 @@ def _snippet(text: str, pos: int, width: int = 100) -> str:
     return text[start:end].strip()[:width]
 
 
-def _line_text(text: str, pos: int) -> str:
-    start = text.rfind("\n", 0, pos) + 1
-    end = text.find("\n", pos)
-    if end == -1:
-        end = len(text)
-    return text[start:end]
-
-
 STRING_LITERAL = re.compile(
     r'"""(?:\\.|[^\\])*?"""|\'\'\'(?:\\.|[^\\])*?\'\'\'|'
     r"`(?:\\.|[^`\\])*`|"
@@ -188,12 +180,29 @@ def _enclosing_span(
     return None
 
 
-def _outside_strings(line: str) -> str:
-    return re.sub(
-        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
-        " ",
-        line,
-    )
+def _line_offsets(text: str, pos: int) -> tuple[int, int]:
+    start = text.rfind("\n", 0, pos) + 1
+    end = text.find("\n", pos)
+    if end == -1:
+        end = len(text)
+    return start, end
+
+
+def _code_outside_spans(
+    text: str, line_start: int, line_end: int, spans: list[tuple[int, int]]
+) -> str:
+    """Return the line's code with every string literal removed."""
+    pieces: list[str] = []
+    cursor = line_start
+    for span_start, span_end in spans:
+        if span_end <= line_start or span_start >= line_end:
+            continue
+        if span_start > cursor:
+            pieces.append(text[cursor:span_start])
+        cursor = max(cursor, span_end)
+    if cursor < line_end:
+        pieces.append(text[cursor:line_end])
+    return " ".join(pieces)
 
 
 def _prompt_like(
@@ -210,16 +219,17 @@ def _prompt_like(
     are excluded; then either the line or a window around the match must look
     like a prompt.
     """
-    line = _line_text(text, pos)
+    line_start, line_end = _line_offsets(text, pos)
+    line = text[line_start:line_end]
     stripped = line.lstrip()
     if stripped.startswith(("//", "#", "--")):
         return False
     if re.search(r"--output-format", line, re.IGNORECASE):
         return False
-    code = _outside_strings(line)
+    code = _code_outside_spans(text, line_start, line_end, spans)
     if re.search(
         r"\b(?:bail|anyhow|ensure)\s*!|\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!"
-        r"|\bpanic\s*!|\bexpect\s*\(|\bunwrap\b",
+        r"|\bpanic\s*!|\bexpect\s*\(|\bunwrap\b|\berror\b",
         code,
         re.IGNORECASE,
     ):
@@ -236,15 +246,9 @@ def _prompt_like(
         before = text[max(0, span[0] - 120) : span[0]]
         if re.search(r"""["']content-type["']\s*:\s*$""", before, re.IGNORECASE):
             return False
-        if re.match(r"\W*error\b", text[span[0] : span[1]], re.IGNORECASE):
+        if re.search(r"\b(?:ERROR|ERR|error)\b\s*(?::|=)", before, re.IGNORECASE):
             return False
         return True
-    if re.search(
-        r"\bErr\s*\(|\berror\b|\bassert(?:_eq|_ne)?\s*!|\bpanic!|\bunwrap\b",
-        line,
-        re.IGNORECASE,
-    ):
-        return False
     if "\n" in match_text:
         return False
     if re.search(r"content-type|application/json", match_text, re.IGNORECASE):
@@ -255,7 +259,7 @@ def _prompt_like(
         re.IGNORECASE,
     ):
         return False
-    outside = _outside_strings(line)
+    outside = code
     if re.search(
         r"\.json\b|serde_json|json!|to_string|from_str|Value::|\bparse\b|\bparser\b",
         outside,
