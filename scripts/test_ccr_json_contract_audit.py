@@ -114,6 +114,18 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(first["path"], "client.py")
         self.assertEqual(first["line"], 1)
 
+    def test_cli_output_format_is_not_prompt_evidence(self):
+        report = self._scan({"client.py": 'args = ["--output-format", "json"]\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_json_field_access_is_not_prompt_evidence(self):
+        report = self._scan({"client.py": "let reply = completion.json.to_string();\n"})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_prompt_match_does_not_cross_lines(self):
+        found = audit.scan_text('x = "Return two."\njson = 1\n')
+        self.assertNotIn("prompt_contracts", found)
+
     def test_long_triple_quoted_prompt_counts(self):
         text = (
             'prompt = """\n'

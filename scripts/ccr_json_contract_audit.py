@@ -63,7 +63,7 @@ TOOL_MARKER = re.compile(
     re.IGNORECASE,
 )
 PROMPT_JSON = re.compile(
-    r"(?is)(?:\breturn\b|\boutput\b|\bemit\b|\brespond\b|\breply\b|\banswer with\b).{0,100}\bjson\b"
+    r"(?i)(?:\breturn\b|\boutput\b|\bemit\b|\brespond\b|\breply\b|\banswer with\b)[^\n]{0,100}\bjson\b"
     r"|\bjson only\b|\ball json\b"
     r"|\bonly the json\b|\bno prose\b|\bno code fences\b|\bno markdown fences\b"
 )
@@ -171,6 +171,13 @@ def _prompt_like(text: str, pos: int) -> bool:
         return False
     if re.search(
         r"\bErr\s*\(|\berror\b|\bassert(?:_eq|_ne)?\s*!|\bpanic!|\bunwrap\b",
+        line,
+        re.IGNORECASE,
+    ):
+        return False
+    if re.search(
+        r"--output-format|content-type|application/json|\.json\b|serde_json|"
+        r"json!|to_string|from_str|Value::|\bparse\b|\bparser\b",
         line,
         re.IGNORECASE,
     ):
