@@ -196,6 +196,15 @@ class ScanTests(unittest.TestCase):
         report = self._scan({"client.rs": 'panic!("reply must be json: {e}");\n'})
         self.assertEqual(report["summary"]["prompt_contracts"], 0)
 
+    def test_error_macro_call_is_not_prompt_evidence(self):
+        report = self._scan({"client.rs": 'tracing::error!("Return JSON");\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_multiline_error_call_is_not_prompt_evidence(self):
+        text = 'handle_error(\n    "Return JSON"\n);\n'
+        found = audit.scan_text(text)
+        self.assertNotIn("prompt_contracts", found)
+
     def test_error_handler_call_is_not_prompt_evidence(self):
         report = self._scan({"client.py": 'handle_error("Return JSON")\n'})
         self.assertEqual(report["summary"]["prompt_contracts"], 0)
