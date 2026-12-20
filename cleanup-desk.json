@@ -57,5 +57,32 @@
     "hygiene.orphan-script": 1,
     "pep8.N802": 2,
     "pep8.N818": 1
+  },
+  "contract": {
+    "required": [
+      "AGENTS.md",
+      "CONTRIBUTING.md",
+      "README.md",
+      "docs/architecture.md",
+      ".gitignore"
+    ],
+    "ignore_lines": [
+      ".sindexer/",
+      "/build/",
+      ".env",
+      "/.worktrees/"
+    ],
+    "forbidden": [
+      ".github/workflows"
+    ],
+    "evidence_dir": "evidence",
+    "evidence_keys": [
+      "schema_version",
+      "recorded_at",
+      "operator",
+      "non_claims"
+    ],
+    "evidence_objects_only": true,
+    "require_claude_symlink": true
   }
 }

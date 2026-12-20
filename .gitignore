@@ -43,3 +43,4 @@ rules.json
 rules.md
 # required by the rust-cargo canary
 target/
+.env
