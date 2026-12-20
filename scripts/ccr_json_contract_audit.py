@@ -311,7 +311,7 @@ def _prompt_like(
             return False
         if re.search(
             r"\b(?:ERROR|ERR|error)\b\s*(?::|=)", before_code, re.IGNORECASE
-        ):
+        ) or re.search(r"\b\w*error\w*\s*\(\s*$", before_code, re.IGNORECASE):
             return False
         if not before_code.strip():
             last = _last_code_line_before(text, line_start, spans, span_starts)

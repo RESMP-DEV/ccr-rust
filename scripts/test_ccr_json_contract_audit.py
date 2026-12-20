@@ -196,6 +196,10 @@ class ScanTests(unittest.TestCase):
         report = self._scan({"client.rs": 'panic!("reply must be json: {e}");\n'})
         self.assertEqual(report["summary"]["prompt_contracts"], 0)
 
+    def test_error_handler_call_is_not_prompt_evidence(self):
+        report = self._scan({"client.py": 'handle_error("Return JSON")\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
     def test_bail_message_with_json_is_not_prompt_evidence(self):
         report = self._scan({"client.rs": 'bail!("reply must be JSON");\n'})
         self.assertEqual(report["summary"]["prompt_contracts"], 0)
