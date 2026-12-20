@@ -224,10 +224,11 @@ def _prompt_like(
         return False
     if "\n" in match_text:
         return False
+    if re.search(r"content-type|application/json", line, re.IGNORECASE):
+        return False
     outside = _outside_strings(line)
     if re.search(
-        r"\.json\b|serde_json|json!|to_string|from_str|Value::|\bparse\b|\bparser\b"
-        r"|content-type|application/json",
+        r"\.json\b|serde_json|json!|to_string|from_str|Value::|\bparse\b|\bparser\b",
         outside,
         re.IGNORECASE,
     ):
