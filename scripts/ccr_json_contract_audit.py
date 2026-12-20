@@ -222,18 +222,17 @@ def _prompt_like(
         re.IGNORECASE,
     ):
         return False
-    if re.search(
-        r"""["']content-type["']\s*:|["']application/json["']""",
-        line,
-        re.IGNORECASE,
-    ):
-        return False
     span = _enclosing_span(pos, pos + len(match_text), spans, span_starts)
     if span is not None:
-        # A split instruction is prompt text only inside a triple-quoted
+        # A split instruction is prompt text only inside a multi-line
         # literal. A mispaired quote in shell or a Rust lifetime must not
         # turn a cross-line code match into prompt evidence.
         if "\n" in match_text and "\n" not in text[span[0] : span[1]]:
+            return False
+        # A string that is the value of a quoted Content-Type key is a
+        # header, not a prompt, even though it sits inside a string span.
+        before = text[max(0, span[0] - 120) : span[0]]
+        if re.search(r"""["']content-type["']\s*:\s*$""", before, re.IGNORECASE):
             return False
         return True
     if re.search(
@@ -245,6 +244,12 @@ def _prompt_like(
     if "\n" in match_text:
         return False
     if re.search(r"content-type|application/json", match_text, re.IGNORECASE):
+        return False
+    if re.search(
+        r"""["']content-type["']\s*:|["']application/json["']""",
+        line,
+        re.IGNORECASE,
+    ):
         return False
     outside = _outside_strings(line)
     if re.search(

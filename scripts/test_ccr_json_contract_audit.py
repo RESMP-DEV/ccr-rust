@@ -154,10 +154,21 @@ class ScanTests(unittest.TestCase):
         )
         self.assertEqual(report["summary"]["prompt_contracts"], 0)
 
-    def test_instruction_inside_rejected_cross_line_match_counts(self):
-        text = 'return fetch(url, headers={"X-Note": "Return JSON"})\n'
+    def test_instruction_inside_rejected_match_counts(self):
+        text = 'reply = "content-type" + "return valid json"\n'
         found = audit.scan_text(text)
         self.assertIn("prompt_contracts", found)
+
+    def test_prompt_after_header_on_same_line_counts(self):
+        report = self._scan(
+            {
+                "client.py": (
+                    'headers={"Content-Type": "application/json"}; '
+                    'prompt = "Return JSON"\n'
+                )
+            }
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
 
     def test_backslash_continued_prompt_counts(self):
         text = 'prompt = "Respond with valid \\\n JSON."\n'
