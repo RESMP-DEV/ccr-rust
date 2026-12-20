@@ -206,6 +206,17 @@ class ScanTests(unittest.TestCase):
         )
         self.assertEqual(report["summary"]["prompt_contracts"], 0)
 
+    def test_comment_mentioning_error_does_not_reject_prompt(self):
+        report = self._scan(
+            {"client.py": 'prompt = "Return JSON only" # on error, retry\n'}
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+
+    def test_error_binding_on_previous_line_does_not_reject_prompt(self):
+        text = 'except Exception as error:\n    prompt = "Return JSON only"\n'
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
     def test_prompt_starting_with_error_counts(self):
         report = self._scan({"client.py": 'prompt = "error: Return JSON only"\n'})
         self.assertEqual(report["summary"]["prompt_contracts"], 1)

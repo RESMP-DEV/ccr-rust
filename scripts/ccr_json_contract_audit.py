@@ -226,7 +226,11 @@ def _prompt_like(
         return False
     if re.search(r"--output-format", line, re.IGNORECASE):
         return False
-    code = _code_outside_spans(text, line_start, line_end, spans)
+    code = re.sub(
+        r"(?://|#).*$",
+        "",
+        _code_outside_spans(text, line_start, line_end, spans),
+    )
     if re.search(
         r"\b(?:bail|anyhow|ensure)\s*!|\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!"
         r"|\bpanic\s*!|\bexpect\s*\(|\bunwrap\b|\berror\b",
@@ -246,7 +250,10 @@ def _prompt_like(
         before = text[max(0, span[0] - 120) : span[0]]
         if re.search(r"""["']content-type["']\s*:\s*$""", before, re.IGNORECASE):
             return False
-        if re.search(r"\b(?:ERROR|ERR|error)\b\s*(?::|=)", before, re.IGNORECASE):
+        tail = before.rsplit("\n", 1)[-1]
+        if re.search(
+            r"\b(?:ERROR|ERR|error)\b\s*(?::|=)\s*$", tail, re.IGNORECASE
+        ):
             return False
         return True
     if "\n" in match_text:
