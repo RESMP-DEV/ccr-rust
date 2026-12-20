@@ -23,6 +23,7 @@ call sites and classifies their JSON contract, and ``audit`` combines both.
 from __future__ import annotations
 
 import argparse
+import bisect
 import http.client
 import json
 import re
@@ -53,7 +54,7 @@ CALL_SITE = re.compile(
     r"(?:/v1/chat/completions|/v1/messages|/v1/responses|"
     r"chat\.completions\.create|messages\.create|responses\.create|"
     r"\b(?:Async)?OpenAI\s*\(|\bAnthropic\s*\(|"
-    r"\bcomplete_validated\b|\bcomplete_once\b|\bllm\.complete\b)",
+    r"\bcomplete_validated\b|\bcomplete_once\b|\bconversation_validated\b|\bllm\.complete\b)",
     re.IGNORECASE,
 )
 SCHEMA_MARKER = re.compile(r"json_schema", re.IGNORECASE)
@@ -63,7 +64,7 @@ TOOL_MARKER = re.compile(
     re.IGNORECASE,
 )
 PROMPT_JSON = re.compile(
-    r"(?is)(?:\breturn\b|\boutput\b|\bemit\b|\brespond\b|\breply\b|\banswer with\b).{0,100}\bjson\b"
+    r"(?is)(?:\breturn\b|\boutput\b|\bemit\b|\brespond\b|\breply\b|\banswer with\b).{0,200}?\bjson\b"
     r"|\bjson only\b|\ball json\b"
     r"|\bonly the json\b|\bno prose\b|\bno code fences\b|\bno markdown fences\b"
 )
@@ -131,8 +132,17 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
+def _line_of(starts: list[int], pos: int) -> int:
+    return bisect.bisect_right(starts, pos)
+
+
+def _line_starts(text: str) -> list[int]:
+    """Offsets of every line start, so a position maps to a line in O(log n)."""
+    starts = [0]
+    for index, char in enumerate(text):
+        if char == "\n":
+            starts.append(index + 1)
+    return starts
 
 
 def _snippet(text: str, pos: int, width: int = 100) -> str:
@@ -143,21 +153,109 @@ def _snippet(text: str, pos: int, width: int = 100) -> str:
     return text[start:end].strip()[:width]
 
 
-def _line_text(text: str, pos: int) -> str:
+STRING_LITERAL = re.compile(
+    r'"""(?:\\.|[^\\])*?"""|\'\'\'(?:\\.|[^\\])*?\'\'\'|'
+    r"`(?:\\.|[^`\\])*`|"
+    r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+    re.S,
+)
+
+
+def _string_spans(text: str) -> list[tuple[int, int]]:
+    return [(match.start(), match.end()) for match in STRING_LITERAL.finditer(text)]
+
+
+def _enclosing_span(
+    start: int,
+    end: int,
+    spans: list[tuple[int, int]],
+    span_starts: list[int],
+) -> tuple[int, int] | None:
+    index = bisect.bisect_right(span_starts, start) - 1
+    if index < 0:
+        return None
+    span_start, span_end = spans[index]
+    if span_start <= start and end <= span_end:
+        return span_start, span_end
+    return None
+
+
+def _line_offsets(text: str, pos: int) -> tuple[int, int]:
     start = text.rfind("\n", 0, pos) + 1
     end = text.find("\n", pos)
     if end == -1:
         end = len(text)
-    return text[start:end]
+    return start, end
 
 
-def _inside_triple_quote(text: str, pos: int) -> bool:
-    """True when pos sits inside an unterminated triple-quoted literal."""
-    before = text[:pos]
-    return any(before.count(delim) % 2 == 1 for delim in ('"""', "'''"))
+def _code_outside_spans(
+    text: str,
+    line_start: int,
+    line_end: int,
+    spans: list[tuple[int, int]],
+    span_starts: list[int],
+) -> str:
+    """Return the line's code with every string literal removed."""
+    pieces: list[str] = []
+    cursor = line_start
+    index = max(0, bisect.bisect_right(span_starts, line_start) - 1)
+    for span_start, span_end in spans[index:]:
+        if span_end <= line_start or span_start >= line_end:
+            continue
+        if span_start > cursor:
+            pieces.append(text[cursor:span_start])
+        cursor = max(cursor, span_end)
+    if cursor < line_end:
+        pieces.append(text[cursor:line_end])
+    return " ".join(pieces)
 
 
-def _prompt_like(text: str, pos: int) -> bool:
+def _last_code_line_before(
+    text: str, line_start: int, spans: list[tuple[int, int]], span_starts: list[int]
+) -> str:
+    """Return the last non-blank code line before the current line."""
+    window_start = max(0, line_start - 400)
+    code = _code_outside_spans(text, window_start, line_start, spans, span_starts)
+    code = re.sub(r"(?://|#).*$", "", code, flags=re.MULTILINE)
+    lines = [line for line in code.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _overlaps_interpolation(
+    text: str, span_start: int, span_end: int, match_start: int, match_end: int
+) -> bool:
+    """True when a template-literal match overlaps a ${...} expression."""
+    index = span_start
+    while True:
+        start = text.find("${", index, span_end)
+        if start == -1:
+            return False
+        depth = 0
+        end = start
+        while end < span_end:
+            char = text[end]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    end += 1
+                    break
+            end += 1
+        if end > span_end:
+            return False
+        if match_start < end and match_end > start:
+            return True
+        index = end
+
+
+def _prompt_like(
+    text: str,
+    pos: int,
+    match_text: str,
+    spans: list[tuple[int, int]],
+    span_starts: list[int],
+) -> bool:
     """A JSON instruction is prompt evidence only in prompt-shaped context.
 
     The match may sit on a continuation line of a multi-line prompt string, so
@@ -165,18 +263,99 @@ def _prompt_like(text: str, pos: int) -> bool:
     are excluded; then either the line or a window around the match must look
     like a prompt.
     """
-    line = _line_text(text, pos)
+    line_start, line_end = _line_offsets(text, pos)
+    line = text[line_start:line_end]
     stripped = line.lstrip()
     if stripped.startswith(("//", "#", "--")):
         return False
+    if re.search(r"--output-format", line, re.IGNORECASE):
+        return False
+    code = re.sub(
+        r"(?://|#).*$",
+        "",
+        _code_outside_spans(text, line_start, line_end, spans, span_starts),
+    )
+    span = _enclosing_span(pos, pos + len(match_text), spans, span_starts)
+    if span is not None:
+        # A split instruction is prompt text only inside a multi-line
+        # literal. A mispaired quote in shell or a Rust lifetime must not
+        # turn a cross-line code match into prompt evidence.
+        if "\n" in match_text and "\n" not in text[span[0] : span[1]]:
+            return False
+        if text[span[0]] == "`" and _overlaps_interpolation(
+            text, span[0], span[1], pos, pos + len(match_text)
+        ):
+            return False
+        before_code = re.sub(
+            r"(?://|#).*$",
+            "",
+            _code_outside_spans(text, line_start, span[0], spans, span_starts),
+        )
+        before_code = re.sub(
+            r"(?<![A-Za-z0-9_])[A-Za-z]{1,2}$", "", before_code
+        )
+        if re.search(
+            r"\b(?:bail|anyhow|ensure)\s*!|\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!"
+            r"|\bpanic\s*!|\bexpect\s*\(|\bunwrap\b",
+            before_code,
+            re.IGNORECASE,
+        ):
+            return False
+        # A string that is the value of a quoted Content-Type key is a
+        # header, not a prompt, even though it sits inside a string span.
+        before = text[max(0, span[0] - 120) : span[0]]
+        raw_tail = before.rsplit("\n", 1)[-1]
+        if re.search(
+            r"""["']content-type["']\s*:\s*$""", raw_tail, re.IGNORECASE
+        ):
+            return False
+        if re.search(
+            r"\b(?:ERROR|ERR|error)\b\s*(?::|=)", before_code, re.IGNORECASE
+        ) or re.search(r"\b\w*error\w*\s*!?\s*\(\s*$", before_code, re.IGNORECASE):
+            return False
+        if not before_code.strip():
+            last = _last_code_line_before(text, line_start, spans, span_starts)
+            if (
+                re.search(
+                    r"\b(?:bail|anyhow|ensure)\s*!|\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!"
+                    r"|\bpanic\s*!|\bexpect\s*\(|\bunwrap\b",
+                    last,
+                    re.IGNORECASE,
+                )
+                or re.search(
+                    r"\b\w*error\w*\s*!?\s*\(\s*$", last, re.IGNORECASE
+                )
+            ) and not re.search(r"\b(?:except|catch)\b", last, re.IGNORECASE):
+                return False
+            if re.search(
+                r"\b(?:ERROR|ERR|error)\b\s*(?::|=)", last, re.IGNORECASE
+            ) and not re.search(r"\b(?:except|catch)\b", last, re.IGNORECASE):
+                return False
+        return True
     if re.search(
-        r"\bErr\s*\(|\berror\b|\bassert(?:_eq|_ne)?\s*!|\bpanic!|\bunwrap\b",
+        r"\b(?:bail|anyhow|ensure)\s*!|\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!"
+        r"|\bpanic\s*!|\bexpect\s*\(|\bunwrap\b|\berror\b",
+        code,
+        re.IGNORECASE,
+    ):
+        return False
+    if "\n" in match_text:
+        return False
+    if re.search(r"content-type|application/json", match_text, re.IGNORECASE):
+        return False
+    if re.search(
+        r"""["']content-type["']\s*:|["']application/json["']""",
         line,
         re.IGNORECASE,
     ):
         return False
-    if _inside_triple_quote(text, pos):
-        return True
+    outside = code
+    if re.search(
+        r"\.json\b|serde_json|json!|to_string|from_str|Value::|\bparse\b|\bparser\b",
+        outside,
+        re.IGNORECASE,
+    ):
+        return False
     if any(quote in line for quote in "\"'"):
         return True
     if re.search(r"\bprompt\b|\bmessages\b|\bsystem\b|\bcontent\b|format!", line, re.I):
@@ -229,19 +408,44 @@ def _iter_code_files(root: Path, include_tests: bool):
 def scan_text(text: str) -> dict[str, list[dict]]:
     """Return marker evidence for one file, capped per marker."""
     found: dict[str, list[dict]] = {}
+    spans = _string_spans(text)
+    span_starts = [span_start for span_start, _ in spans]
+    starts = _line_starts(text)
     for name, rx in MARKERS.items():
         evidence = []
         seen_lines: set[int] = set()
-        for match in rx.finditer(text):
-            line = _line_of(text, match.start())
-            if line in seen_lines:
-                continue
-            if name == "prompt_contracts" and not _prompt_like(text, match.start()):
-                continue
-            seen_lines.add(line)
-            evidence.append({"line": line, "text": _snippet(text, match.start())})
-            if len(evidence) >= MAX_MATCHES_PER_FILE:
-                break
+        if name == "prompt_contracts":
+            # A rejected code match may consume an instruction that sits in a
+            # string literal inside it. Advance by one character on rejection
+            # so that inner instruction is still examined.
+            position = 0
+            while position < len(text):
+                match = rx.search(text, position)
+                if match is None:
+                    break
+                if _prompt_like(
+                    text, match.start(), match.group(0), spans, span_starts
+                ):
+                    line = _line_of(starts, match.start())
+                    if line not in seen_lines:
+                        seen_lines.add(line)
+                        evidence.append(
+                            {"line": line, "text": _snippet(text, match.start())}
+                        )
+                    position = match.end()
+                else:
+                    position = match.start() + 1
+                if len(evidence) >= MAX_MATCHES_PER_FILE:
+                    break
+        else:
+            for match in rx.finditer(text):
+                line = _line_of(starts, match.start())
+                if line in seen_lines:
+                    continue
+                seen_lines.add(line)
+                evidence.append({"line": line, "text": _snippet(text, match.start())})
+                if len(evidence) >= MAX_MATCHES_PER_FILE:
+                    break
         if evidence:
             found[name] = evidence
     return found

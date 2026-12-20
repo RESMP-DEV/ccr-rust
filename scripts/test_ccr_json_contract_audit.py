@@ -97,6 +97,19 @@ class ScanTests(unittest.TestCase):
         )
         self.assertEqual(included["classification"]["contract"], audit.KIND_PROMPT_ONLY)
 
+    def test_conversation_validated_counts_as_call_site(self):
+        report = self._scan(
+            {
+                "client.py": (
+                    'prompt = "Return only JSON"\nx = json.loads(r)\n'
+                    "conversation_validated(h, s, slices, validate)\n"
+                )
+            }
+        )
+        self.assertEqual(report["summary"]["call_sites"], 1)
+        self.assertEqual(report["summary"]["validators"], 1)
+        self.assertEqual(report["summary"]["unvalidated_prompt_files"], 0)
+
     def test_test_filename_skipped_outside_test_directory(self):
         files = {"test_client.py": 'prompt = "return JSON"\nx = json.loads(r)\n'}
         report = self._scan(files)
@@ -113,6 +126,191 @@ class ScanTests(unittest.TestCase):
         first = report["markers"]["prompt_contracts"][0]
         self.assertEqual(first["path"], "client.py")
         self.assertEqual(first["line"], 1)
+
+    def test_cli_output_format_is_not_prompt_evidence(self):
+        report = self._scan({"client.py": 'args = ["--output-format", "json"]\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_json_field_access_is_not_prompt_evidence(self):
+        report = self._scan({"client.py": "let reply = completion.json.to_string();\n"})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_prompt_match_does_not_cross_lines_in_code(self):
+        found = audit.scan_text("x = Return two.\njson = 1\n")
+        self.assertNotIn("prompt_contracts", found)
+
+    def test_prompt_mentioning_parser_counts(self):
+        found = audit.scan_text('prompt = "Return only JSON; the parser reads the reply"\n')
+        self.assertIn("prompt_contracts", found)
+
+    def test_multiline_template_literal_prompt_counts(self):
+        text = "const prompt = `Return valid\nJSON.`;\n"
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
+    def test_quoted_header_value_with_instruction_is_not_prompt_evidence(self):
+        report = self._scan(
+            {"client.py": 'r = fetch(url, headers={"Content-Type": "Return JSON"})\n'}
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_instruction_inside_rejected_match_counts(self):
+        text = 'reply = "content-type" + "return valid json"\n'
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
+    def test_prompt_after_header_on_same_line_counts(self):
+        report = self._scan(
+            {
+                "client.py": (
+                    'headers={"Content-Type": "application/json"}; '
+                    'prompt = "Return JSON"\n'
+                )
+            }
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+
+    def test_backslash_continued_prompt_counts(self):
+        text = 'prompt = "Respond with valid \\\n JSON."\n'
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
+    def test_header_plus_json_loads_is_not_prompt_evidence(self):
+        report = self._scan(
+            {
+                "client.py": (
+                    'r = fetch(url, headers={"Content-Type": "application/json"}); '
+                    "reply = json.loads(r)\n"
+                )
+            }
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_prompt_concatenation_mentioning_content_type_counts(self):
+        report = self._scan(
+            {"client.py": 'prompt = "Content-Type: application/json. Return " + "only JSON"\n'}
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+
+    def test_panic_message_with_json_is_not_prompt_evidence(self):
+        report = self._scan({"client.rs": 'panic!("reply must be json: {e}");\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_error_macro_call_is_not_prompt_evidence(self):
+        report = self._scan({"client.rs": 'tracing::error!("Return JSON");\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_multiline_error_call_is_not_prompt_evidence(self):
+        text = 'handle_error(\n    "Return JSON"\n);\n'
+        found = audit.scan_text(text)
+        self.assertNotIn("prompt_contracts", found)
+
+    def test_error_handler_call_is_not_prompt_evidence(self):
+        report = self._scan({"client.py": 'handle_error("Return JSON")\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_bail_message_with_json_is_not_prompt_evidence(self):
+        report = self._scan({"client.rs": 'bail!("reply must be JSON");\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_error_string_with_json_is_not_prompt_evidence(self):
+        report = self._scan(
+            {"client.rs": 'const ERROR: &str = "error: expected return json";\n'}
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_previous_string_fragment_mentioning_error_does_not_reject(self):
+        text = 'prompt = (\n    "Retry on error: "\n    "Return JSON only"\n)\n'
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
+    def test_prompt_next_to_expect_call_counts(self):
+        text = (
+            "let prompt = serde_json::to_string(&serde_json::json! "
+            '({"content": "Return JSON"})).expect("serialize");\n'
+        )
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
+    def test_prompt_next_to_unwrap_counts(self):
+        text = 'prompt = "Return only JSON"; value = parsed.unwrap()\n'
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
+    def test_prefixed_error_string_is_not_prompt_evidence(self):
+        report = self._scan({"client.py": 'error = f"reply must be JSON"\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_continued_prefixed_error_string_is_not_prompt_evidence(self):
+        text = 'error = (\n    f"reply must be JSON"\n)\n'
+        found = audit.scan_text(text)
+        self.assertNotIn("prompt_contracts", found)
+
+    def test_inner_error_string_is_not_prompt_evidence(self):
+        text = 'return Err(\n    "Return JSON"\n);\n'
+        found = audit.scan_text(text)
+        self.assertNotIn("prompt_contracts", found)
+
+    def test_template_interpolation_is_not_prompt_evidence(self):
+        report = self._scan({"client.js": "const prompt = `value: ${reply.json}`;\n"})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_comment_mentioning_error_does_not_reject_prompt(self):
+        report = self._scan(
+            {"client.py": 'prompt = "Return JSON only" # on error, retry\n'}
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+
+    def test_error_binding_on_previous_line_with_continuation_rejects(self):
+        text = 'error = (\n    "Return JSON only"\n)\n'
+        found = audit.scan_text(text)
+        self.assertNotIn("prompt_contracts", found)
+
+    def test_error_binding_on_previous_line_does_not_reject_prompt(self):
+        text = 'except Exception as error:\n    prompt = "Return JSON only"\n'
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
+    def test_prompt_starting_with_error_counts(self):
+        report = self._scan({"client.py": 'prompt = "error: Return JSON only"\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+
+    def test_multiline_prompt_mentioning_unwrap_counts(self):
+        text = 'prompt = """\nReply with JSON after unwrap\n"""\n'
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
+    def test_prompt_mentioning_error_counts(self):
+        report = self._scan({"client.py": 'prompt = "Return JSON even on error"\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+
+    def test_prompt_mentioning_unwrap_counts(self):
+        report = self._scan({"client.py": 'prompt = "Reply with JSON after unwrap"\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+
+    def test_err_constructor_with_json_is_not_prompt_evidence(self):
+        report = self._scan({"client.rs": 'return Err(anyhow!("reply must be json"));\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_content_type_header_code_is_not_prompt_evidence(self):
+        report = self._scan(
+            {"client.py": 'return fetch(url, {headers: {"Content-Type": "application/json"}})\n'}
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_prompt_mentioning_content_type_counts(self):
+        report = self._scan(
+            {"client.py": 'prompt = "Return JSON with Content-Type: application/json"\n'}
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+
+    def test_prompt_inside_json_macro_counts(self):
+        found = audit.scan_text('serde_json::json!({"prompt": "Return JSON"})\n')
+        self.assertIn("prompt_contracts", found)
+
+    def test_split_prompt_inside_triple_quote_counts(self):
+        found = audit.scan_text('prompt = """\nRespond to the question with valid\nJSON.\n"""\n')
+        self.assertIn("prompt_contracts", found)
 
     def test_long_triple_quoted_prompt_counts(self):
         text = (
