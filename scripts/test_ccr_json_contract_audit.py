@@ -212,6 +212,11 @@ class ScanTests(unittest.TestCase):
         )
         self.assertEqual(report["summary"]["prompt_contracts"], 1)
 
+    def test_error_binding_on_previous_line_with_continuation_rejects(self):
+        text = 'error = (\n    "Return JSON only"\n)\n'
+        found = audit.scan_text(text)
+        self.assertNotIn("prompt_contracts", found)
+
     def test_error_binding_on_previous_line_does_not_reject_prompt(self):
         text = 'except Exception as error:\n    prompt = "Return JSON only"\n'
         found = audit.scan_text(text)

@@ -255,6 +255,14 @@ def _prompt_like(
             r"\b(?:ERROR|ERR|error)\b\s*(?::|=)\s*$", tail, re.IGNORECASE
         ):
             return False
+        if not tail.strip():
+            preceding = before.rsplit("\n", 1)[0] if "\n" in before else ""
+            lines = [line for line in preceding.splitlines() if line.strip()]
+            last = lines[-1] if lines else ""
+            if re.search(
+                r"\b(?:ERROR|ERR|error)\b\s*(?::|=)", last, re.IGNORECASE
+            ) and not re.search(r"\b(?:except|catch)\b", last, re.IGNORECASE):
+                return False
         return True
     if "\n" in match_text:
         return False
