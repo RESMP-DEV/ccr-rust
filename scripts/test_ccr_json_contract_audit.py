@@ -114,6 +114,17 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(first["path"], "client.py")
         self.assertEqual(first["line"], 1)
 
+    def test_long_triple_quoted_prompt_counts(self):
+        text = (
+            'prompt = """\n'
+            + "x" * 400
+            + "\nReturn only JSON\n"
+            + "y" * 400
+            + '\n"""'
+        )
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
 
 class ProbeTests(unittest.TestCase):
     def _mock_post(self, content: str, served_model: str = "glm-5.4", status: int = 200):
@@ -224,8 +235,10 @@ class ProbeTests(unittest.TestCase):
     def test_malformed_choices_are_invalid_response(self):
         parsed = audit._parse_response(json.dumps({"model": "glm-5.4", "choices": "nope"}))
         self.assertEqual(parsed["state"], "invalid_response")
+        self.assertIn("choices is not a list", parsed["error"])
         parsed = audit._parse_response(json.dumps({"model": "glm-5.4", "choices": ["nope"]}))
         self.assertEqual(parsed["state"], "invalid_response")
+        self.assertIn("choices[0] is not an object", parsed["error"])
 
     def test_bearer_token_refused_over_non_loopback_http(self):
         with self.assertRaises(ValueError):
@@ -339,6 +352,14 @@ class AuditTests(unittest.TestCase):
         )
         self.assertEqual(report["verdict"]["severity"], "low")
         self.assertEqual(report["verdict"]["id"], "served-model-unknown")
+
+    def test_fail_on_high_blocks_an_inconclusive_probe(self):
+        report = {
+            "summary": {"high": 0, "medium": 1, "low": 0, "info": 0},
+            "verdict": {"id": "probe-inconclusive", "severity": "medium"},
+            "findings": [],
+        }
+        self.assertEqual(audit._audit_exit(report, "high"), 1)
 
     def test_schema_requested_but_route_drops(self):
         report = self._run(

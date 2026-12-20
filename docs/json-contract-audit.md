@@ -100,7 +100,7 @@ need it.
 | Verdict | Severity | Meaning |
 | --- | --- | --- |
 | `schema-requested-but-route-drops` | high | A `json_schema` request is silently lost on the probed route |
-| `probe-inconclusive` | medium | The probe errored or returned invalid JSON; enforcement is unknown, not disproven |
+| `probe-inconclusive` | medium | The probe errored or returned invalid JSON; enforcement is unknown, not disproven, and `--fail-on high` still blocks on it |
 | `prompt-only-unvalidated` | high if enforced, else medium | Prompt JSON with no validation or retry |
 | `served-model-fallback` | medium | The served model differs from the pin |
 | `json-object-only` | low | Only `json_object`, so keys and types still need validation |
@@ -136,7 +136,8 @@ ccr-json-contract-audit selftest
 
 `probe` exits 1 for `--fail-on not-enforced`, `fallback`, or `any`. `scan`
 exits 1 for `--fail-on anti-pattern` or `any`. `audit` exits 1 for
-`--fail-on high` or `any`. The default is `none`, so a report is never a
+`--fail-on high` (including an inconclusive probe, because a failed measurement
+is not a clean result) or `any`. The default is `none`, so a report is never a
 failure unless the caller asks for one.
 
 ## Non-claims

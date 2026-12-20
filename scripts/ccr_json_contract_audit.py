@@ -151,6 +151,12 @@ def _line_text(text: str, pos: int) -> str:
     return text[start:end]
 
 
+def _inside_triple_quote(text: str, pos: int) -> bool:
+    """True when pos sits inside an unterminated triple-quoted literal."""
+    before = text[:pos]
+    return any(before.count(delim) % 2 == 1 for delim in ('"""', "'''"))
+
+
 def _prompt_like(text: str, pos: int) -> bool:
     """A JSON instruction is prompt evidence only in prompt-shaped context.
 
@@ -159,6 +165,8 @@ def _prompt_like(text: str, pos: int) -> bool:
     are excluded; then either the line or a window around the match must look
     like a prompt.
     """
+    if _inside_triple_quote(text, pos):
+        return True
     line = _line_text(text, pos)
     stripped = line.lstrip()
     if stripped.startswith(("//", "#", "--")):
@@ -373,12 +381,12 @@ def _parse_response(raw: str) -> dict:
     choices = payload.get("choices")
     if not isinstance(choices, list):
         out["state"] = "invalid_response"
-        out["error"] = "choices is not a list"
+        out["error"] = f"choices is not a list: {raw[:300]}"
         return out
     first = choices[0] if choices else {}
     if not isinstance(first, dict):
         out["state"] = "invalid_response"
-        out["error"] = "choices[0] is not an object"
+        out["error"] = f"choices[0] is not an object: {raw[:300]}"
         return out
     out["finish_reason"] = first.get("finish_reason")
     message = first.get("message") or {}
@@ -908,7 +916,12 @@ def _audit_exit(report: dict, fail_on: str) -> int:
     if fail_on == "none":
         return 0
     if fail_on == "high":
-        return 1 if report["summary"]["high"] else 0
+        return (
+            1
+            if report["summary"]["high"]
+            or report["verdict"]["id"] == "probe-inconclusive"
+            else 0
+        )
     if fail_on == "any":
         return 1 if report["findings"] else 0
     return 0
