@@ -23,6 +23,7 @@ call sites and classifies their JSON contract, and ``audit`` combines both.
 from __future__ import annotations
 
 import argparse
+import bisect
 import http.client
 import json
 import re
@@ -131,8 +132,17 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _line_of(text: str, pos: int) -> int:
-    return text.count("\n", 0, pos) + 1
+def _line_of(starts: list[int], pos: int) -> int:
+    return bisect.bisect_right(starts, pos)
+
+
+def _line_starts(text: str) -> list[int]:
+    """Offsets of every line start, so a position maps to a line in O(log n)."""
+    starts = [0]
+    for index, char in enumerate(text):
+        if char == "\n":
+            starts.append(index + 1)
+    return starts
 
 
 def _snippet(text: str, pos: int, width: int = 100) -> str:
@@ -274,6 +284,7 @@ def scan_text(text: str) -> dict[str, list[dict]]:
     """Return marker evidence for one file, capped per marker."""
     found: dict[str, list[dict]] = {}
     spans = _string_spans(text)
+    starts = _line_starts(text)
     for name, rx in MARKERS.items():
         evidence = []
         seen_lines: set[int] = set()
@@ -282,7 +293,7 @@ def scan_text(text: str) -> dict[str, list[dict]]:
                 text, match.start(), match.group(0), spans
             ):
                 continue
-            line = _line_of(text, match.start())
+            line = _line_of(starts, match.start())
             if line in seen_lines:
                 continue
             seen_lines.add(line)
