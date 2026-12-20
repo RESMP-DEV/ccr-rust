@@ -216,9 +216,11 @@ def _prompt_like(
         return False
     if re.search(r"--output-format", line, re.IGNORECASE):
         return False
+    code = _outside_strings(line)
     if re.search(
-        r"\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!|\bpanic!",
-        line,
+        r"\b(?:bail|anyhow|ensure)\s*!|\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!"
+        r"|\bpanic\s*!|\bexpect\s*\(|\bunwrap\b",
+        code,
         re.IGNORECASE,
     ):
         return False
@@ -233,6 +235,8 @@ def _prompt_like(
         # header, not a prompt, even though it sits inside a string span.
         before = text[max(0, span[0] - 120) : span[0]]
         if re.search(r"""["']content-type["']\s*:\s*$""", before, re.IGNORECASE):
+            return False
+        if re.match(r"\W*error\b", text[span[0] : span[1]], re.IGNORECASE):
             return False
         return True
     if re.search(

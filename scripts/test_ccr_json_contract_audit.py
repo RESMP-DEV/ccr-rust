@@ -196,6 +196,24 @@ class ScanTests(unittest.TestCase):
         report = self._scan({"client.rs": 'panic!("reply must be json: {e}");\n'})
         self.assertEqual(report["summary"]["prompt_contracts"], 0)
 
+    def test_bail_message_with_json_is_not_prompt_evidence(self):
+        report = self._scan({"client.rs": 'bail!("reply must be JSON");\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_error_string_with_json_is_not_prompt_evidence(self):
+        report = self._scan(
+            {"client.rs": 'const ERROR: &str = "error: expected return json";\n'}
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_prompt_mentioning_error_counts(self):
+        report = self._scan({"client.py": 'prompt = "Return JSON even on error"\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+
+    def test_prompt_mentioning_unwrap_counts(self):
+        report = self._scan({"client.py": 'prompt = "Reply with JSON after unwrap"\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+
     def test_err_constructor_with_json_is_not_prompt_evidence(self):
         report = self._scan({"client.rs": 'return Err(anyhow!("reply must be json"));\n'})
         self.assertEqual(report["summary"]["prompt_contracts"], 0)
