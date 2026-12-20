@@ -125,6 +125,11 @@ class ScanTests(unittest.TestCase):
         found = audit.scan_text(text)
         self.assertIn("prompt_contracts", found)
 
+    def test_comment_after_odd_triple_quote_is_excluded(self):
+        text = 'x = """\n# Return only JSON\n'
+        found = audit.scan_text(text)
+        self.assertNotIn("prompt_contracts", found)
+
 
 class ProbeTests(unittest.TestCase):
     def _mock_post(self, content: str, served_model: str = "glm-5.4", status: int = 200):

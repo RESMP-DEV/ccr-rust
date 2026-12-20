@@ -165,8 +165,6 @@ def _prompt_like(text: str, pos: int) -> bool:
     are excluded; then either the line or a window around the match must look
     like a prompt.
     """
-    if _inside_triple_quote(text, pos):
-        return True
     line = _line_text(text, pos)
     stripped = line.lstrip()
     if stripped.startswith(("//", "#", "--")):
@@ -177,6 +175,8 @@ def _prompt_like(text: str, pos: int) -> bool:
         re.IGNORECASE,
     ):
         return False
+    if _inside_triple_quote(text, pos):
+        return True
     if any(quote in line for quote in "\"'"):
         return True
     if re.search(r"\bprompt\b|\bmessages\b|\bsystem\b|\bcontent\b|format!", line, re.I):
