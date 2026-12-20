@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Unit tests for ccr_json_contract_audit."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from io import StringIO
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import ccr_json_contract_audit as audit
+
+
+class ScanTests(unittest.TestCase):
+    def _scan(self, files: dict[str, str], include_tests: bool = False) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, text in files.items():
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text)
+            return audit.scan_tree(root, include_tests=include_tests)
+
+    def test_prompt_only_unvalidated(self):
+        report = self._scan(
+            {"client.py": 'client = OpenAI()\nprompt = "Return only JSON"\nx = json.loads(reply)\n'}
+        )
+        self.assertEqual(report["classification"]["contract"], audit.KIND_PROMPT_ONLY)
+        self.assertEqual(report["classification"]["anti_pattern"], "prompt_only_unvalidated")
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+        self.assertEqual(report["summary"]["parsers"], 1)
+
+    def test_prompt_only_validated(self):
+        report = self._scan(
+            {
+                "client.py": (
+                    'client = OpenAI()\nprompt = "Return only JSON"\nx = json.loads(reply)\n'
+                    "for attempt in range(3):\n    validate(x)\n"
+                )
+            }
+        )
+        self.assertEqual(report["classification"]["validation"], "present")
+        self.assertEqual(report["classification"]["anti_pattern"], "none")
+
+    def test_json_schema_request(self):
+        report = self._scan(
+            {
+                "client.py": (
+                    'r = c.post(url, json={"response_format": '
+                    '{"type": "json_schema", "json_schema": {"strict": True}}})\n'
+                )
+            }
+        )
+        self.assertEqual(report["classification"]["contract"], audit.KIND_SCHEMA)
+        self.assertEqual(report["summary"]["json_schema_requests"], 1)
+
+    def test_json_object_request(self):
+        report = self._scan(
+            {"client.py": 'r = c.post(url, json={"response_format": {"type": "json_object"}})\n'}
+        )
+        self.assertEqual(report["classification"]["contract"], audit.KIND_JSON_OBJECT)
+
+    def test_mixed_contract(self):
+        report = self._scan(
+            {
+                "a.py": '{"response_format": {"type": "json_schema"}}\n',
+                "b.py": 'prompt = "return JSON"\nx = json.loads(r)\n',
+            }
+        )
+        self.assertEqual(report["classification"]["contract"], audit.KIND_MIXED)
+
+    def test_tool_contract(self):
+        report = self._scan(
+            {
+                "client.py": (
+                    'r = c.chat.completions.create(tools=[{"type": "function"}], '
+                    'tool_choice="auto")\n'
+                )
+            }
+        )
+        self.assertEqual(report["classification"]["contract"], audit.KIND_TOOL)
+
+    def test_no_llm_calls(self):
+        report = self._scan({"app.py": "print('hello')\n"})
+        self.assertEqual(report["classification"]["contract"], audit.KIND_NONE)
+
+    def test_tests_skipped_by_default(self):
+        report = self._scan({"tests/test_client.py": 'prompt = "return JSON"\nx = json.loads(r)\n'})
+        self.assertEqual(report["classification"]["contract"], audit.KIND_NONE)
+        included = self._scan(
+            {"tests/test_client.py": 'prompt = "return JSON"\nx = json.loads(r)\n'}, include_tests=True
+        )
+        self.assertEqual(included["classification"]["contract"], audit.KIND_PROMPT_ONLY)
+
+    def test_evidence_lines(self):
+        report = self._scan({"client.py": 'prompt = "Return only JSON"\nx = json.loads(reply)\n'})
+        first = report["markers"]["prompt_contracts"][0]
+        self.assertEqual(first["path"], "client.py")
+        self.assertEqual(first["line"], 1)
+
+
+class ProbeTests(unittest.TestCase):
+    def _mock_post(self, content: str, served_model: str = "glm-5.4", status: int = 200):
+        raw = json.dumps(
+            {
+                "model": served_model,
+                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            }
+        )
+        return mock.patch.object(
+            audit,
+            "_http_post_json",
+            return_value=(status, raw, {"content-type": "application/json"}),
+        )
+
+    def test_schema_enforced(self):
+        fixed_schema = {
+            "type": "object",
+            "properties": {"k_ab12": {"type": "string"}, "n_ab12": {"type": "integer"}},
+            "required": ["k_ab12", "n_ab12"],
+            "additionalProperties": False,
+        }
+        with mock.patch.object(
+            audit, "_probe_schema", return_value=("k_ab12", "n_ab12", fixed_schema)
+        ):
+            with self._mock_post(json.dumps({"k_ab12": "x", "n_ab12": 7})) as post:
+                report = audit.probe_route("http://x/v1", ["zai,glm-5.4"])
+        self.assertEqual(report["summary"]["json_schema_all_enforced"], True)
+        probe = report["probes"][0]
+        self.assertEqual(probe["outcome"], "enforced")
+        self.assertFalse(probe["fallback"])
+        body = post.call_args_list[0][0][1]
+        self.assertEqual(body["response_format"]["type"], "json_schema")
+        required = body["response_format"]["json_schema"]["schema"]["required"]
+        self.assertNotIn("name", required)
+        self.assertNotIn("count", required)
+        self.assertIn("name", body["messages"][0]["content"])
+
+    def test_prompt_followed(self):
+        with self._mock_post(json.dumps({"name": "x", "count": 1})):
+            report = audit.probe_route("http://x/v1", ["zai,glm-5.4"])
+        self.assertEqual(report["probes"][0]["outcome"], "prompt_followed")
+        self.assertEqual(report["summary"]["json_schema_all_enforced"], False)
+
+    def test_fallback(self):
+        with self._mock_post(json.dumps({"k_ab12": "x", "n_ab12": 7})):
+            report = audit.probe_route("http://x/v1", ["minimax,MiniMax-M3.1-Flash"])
+        self.assertEqual(report["summary"]["fallbacks"], ["minimax,MiniMax-M3.1-Flash"])
+
+    def test_http_error(self):
+        with mock.patch.object(
+            audit, "_http_post_json", return_value=(404, '{"error": "no route"}', {})
+        ):
+            report = audit.probe_route("http://x/v1", ["zai,glm-5.4"])
+        self.assertEqual(report["probes"][0]["outcome"], "error")
+
+    def test_invalid_content_json(self):
+        with self._mock_post("not json"):
+            report = audit.probe_route("http://x/v1", ["zai,glm-5.4"])
+        self.assertEqual(report["probes"][0]["outcome"], "invalid_json")
+
+
+class AuditTests(unittest.TestCase):
+    def _run(self, code: str, enforced: bool | None, fallbacks: list[str] | None = None) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "client.py").write_text(code)
+            fake_route = {
+                "summary": {"json_schema_all_enforced": enforced, "fallbacks": fallbacks or []},
+                "probes": [],
+            }
+            with mock.patch.object(audit, "probe_route", return_value=fake_route):
+                return audit.audit(root, "http://x/v1", ["zai,glm-5.4"])
+
+    def test_prompt_only_validated_on_enforced_route_is_informational(self):
+        report = self._run(
+            'client = OpenAI()\nprompt = "Return only JSON"\nx = json.loads(r)\nfor attempt in range(3):\n    validate(x)\n',
+            enforced=True,
+        )
+        self.assertEqual(report["verdict"]["id"], "prompt-only-on-schema-capable-route")
+        self.assertEqual(report["verdict"]["severity"], "info")
+        self.assertEqual(report["summary"]["high"], 0)
+
+    def test_prompt_only_unvalidated_on_enforced_route_is_high(self):
+        report = self._run('prompt = "Return only JSON"\nx = json.loads(r)\n', enforced=True)
+        self.assertEqual(report["verdict"]["id"], "prompt-only-unvalidated")
+        self.assertEqual(report["verdict"]["severity"], "high")
+        self.assertEqual(report["summary"]["high"], 1)
+
+    def test_prompt_only_unvalidated_without_enforcement_is_medium(self):
+        report = self._run('prompt = "Return only JSON"\nx = json.loads(r)\n', enforced=False)
+        self.assertEqual(report["verdict"]["id"], "prompt-only-unvalidated")
+        self.assertEqual(report["verdict"]["severity"], "medium")
+
+    def test_schema_requested_but_route_drops(self):
+        report = self._run(
+            'r = c.post(url, json={"response_format": {"type": "json_schema"}})\n',
+            enforced=False,
+        )
+        self.assertEqual(report["verdict"]["id"], "schema-requested-but-route-drops")
+        self.assertEqual(report["verdict"]["severity"], "high")
+
+    def test_fallback_is_medium(self):
+        report = self._run(
+            'r = c.post(url, json={"response_format": {"type": "json_schema"}})\n',
+            enforced=True,
+            fallbacks=["minimax,MiniMax-M3.1-Flash"],
+        )
+        self.assertEqual(report["verdict"]["severity"], "medium")
+
+    def test_clean_repo(self):
+        report = self._run("print('hello')\n", enforced=True)
+        self.assertEqual(report["verdict"]["id"], "clean")
+        self.assertEqual(report["summary"]["high"], 0)
+
+
+class CliTests(unittest.TestCase):
+    def _capture(self):
+        buffer = StringIO()
+        return mock.patch("sys.stdout", buffer), buffer
+
+    def test_selftest(self):
+        patcher, buffer = self._capture()
+        with patcher:
+            code = audit.main(["selftest"])
+        self.assertEqual(code, 0)
+        payload = json.loads(buffer.getvalue())
+        self.assertTrue(payload["ok"])
+
+    def test_scan_json_and_fail_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "client.py").write_text('prompt = "return JSON"\nx = json.loads(r)\n')
+            patcher, buffer = self._capture()
+            with patcher:
+                code = audit.main(["scan", "--root", tmp, "--json"])
+            self.assertEqual(code, 0)
+            payload = json.loads(buffer.getvalue())
+            self.assertEqual(payload["classification"]["contract"], audit.KIND_PROMPT_ONLY)
+            patcher, buffer = self._capture()
+            with patcher:
+                code = audit.main(["scan", "--root", tmp, "--json", "--fail-on", "anti-pattern"])
+            self.assertEqual(code, 1)
+
+    def test_probe_fail_on_not_enforced(self):
+        raw = json.dumps(
+            {
+                "model": "glm-5.4",
+                "choices": [{"message": {"content": '{"name": "x", "count": 1}'}}],
+            }
+        )
+        with mock.patch.object(
+            audit, "_http_post_json", return_value=(200, raw, {"content-type": "application/json"})
+        ):
+            patcher, buffer = self._capture()
+            with patcher:
+                code = audit.main(
+                    ["probe", "--base-url", "http://x/v1", "--model", "zai,glm-5.4", "--json"]
+                )
+            self.assertEqual(code, 0)
+            payload = json.loads(buffer.getvalue())
+            self.assertEqual(payload["summary"]["json_schema_all_enforced"], False)
+        with mock.patch.object(
+            audit, "_http_post_json", return_value=(200, raw, {"content-type": "application/json"})
+        ):
+            patcher, _ = self._capture()
+            with patcher:
+                code = audit.main(
+                    [
+                        "probe",
+                        "--base-url",
+                        "http://x/v1",
+                        "--model",
+                        "zai,glm-5.4",
+                        "--json",
+                        "--fail-on",
+                        "not-enforced",
+                    ]
+                )
+            self.assertEqual(code, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

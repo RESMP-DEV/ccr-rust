@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added `scripts/ccr_json_contract_audit.py` and the `ccr-json-contract-audit`
+  wrapper. `probe` sends a contradictory `response_format: json_schema`
+  request whose nonce keys differ from the prompt keys, so a reply carrying
+  the schema keys proves enforcement and a reply carrying the prompt keys
+  proves the model merely followed the prompt; it also records served-model
+  fallback. `scan` classifies prompt-only, `json_object`, `json_schema`, and
+  tool contracts, and `audit` combines both. Live 2026-12-20 on
+  `127.0.0.1:3458/v1`: both requested routes enforced the schema, with
+  `minimax,MiniMax-M3.1-Flash` served by `glm-5.4`. The Anthropic Messages
+  translation still drops `response_format`, so prompt-only with validation
+  remains the correct contract on that path.
 - The Codex live-catalog scrub now removes polling guidance by content instead
   of by marker. The previous patterns only recognised a clause after a
   semicolon and a sentence containing the word `poll`, so guidance in any
