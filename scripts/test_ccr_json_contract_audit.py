@@ -106,7 +106,7 @@ class ScanTests(unittest.TestCase):
 
     def test_missing_root_raises(self):
         with self.assertRaises(NotADirectoryError):
-            audit.scan_tree("/nonexistent/path/for/audit/test")
+            audit.scan_tree(Path("/nonexistent/path/for/audit/test"))
 
     def test_evidence_lines(self):
         report = self._scan({"client.py": 'prompt = "Return only JSON"\nx = json.loads(reply)\n'})

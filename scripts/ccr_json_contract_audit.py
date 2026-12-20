@@ -435,7 +435,7 @@ def _probe_once(
     max_tokens: int,
     api_key: str | None,
 ) -> dict:
-    string_key = number_key = None
+    string_key = number_key = ""
     if probe == "json_schema":
         string_key, number_key, schema = _probe_schema()
         response_format = {
