@@ -163,7 +163,7 @@ def _line_text(text: str, pos: int) -> str:
 
 STRING_LITERAL = re.compile(
     r'"""(?:\\.|[^\\])*?"""|\'\'\'(?:\\.|[^\\])*?\'\'\'|'
-    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+    r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
     re.S,
 )
 
@@ -205,6 +205,12 @@ def _prompt_like(
         return False
     if re.search(r"--output-format", line, re.IGNORECASE):
         return False
+    if re.search(
+        r"\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!|\bpanic!",
+        line,
+        re.IGNORECASE,
+    ):
+        return False
     span = _enclosing_span(pos, pos + len(match_text), spans)
     if span is not None:
         # A split instruction is prompt text only inside a triple-quoted
@@ -224,7 +230,7 @@ def _prompt_like(
         return False
     if "\n" in match_text:
         return False
-    if re.search(r"content-type|application/json", line, re.IGNORECASE):
+    if re.search(r"content-type|application/json", match_text, re.IGNORECASE):
         return False
     outside = _outside_strings(line)
     if re.search(
