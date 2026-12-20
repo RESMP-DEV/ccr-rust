@@ -216,10 +216,7 @@ def _prompt_like(
         # A split instruction is prompt text only inside a triple-quoted
         # literal. A mispaired quote in shell or a Rust lifetime must not
         # turn a cross-line code match into prompt evidence.
-        if "\n" in match_text and text[span[0] : span[0] + 3] not in (
-            '"""',
-            "'''",
-        ):
+        if "\n" in match_text and "\n" not in text[span[0] : span[1]]:
             return False
         return True
     if re.search(
@@ -231,6 +228,12 @@ def _prompt_like(
     if "\n" in match_text:
         return False
     if re.search(r"content-type|application/json", match_text, re.IGNORECASE):
+        return False
+    if re.search(
+        r"""["']content-type["']\s*:|["']application/json["']""",
+        line,
+        re.IGNORECASE,
+    ):
         return False
     outside = _outside_strings(line)
     if re.search(
