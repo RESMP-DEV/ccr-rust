@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Thin wrapper so the audit can be installed on PATH and invoked by name.
+set -euo pipefail
+exec python3 "$(dirname "$0")/ccr_json_contract_audit.py" "$@"
