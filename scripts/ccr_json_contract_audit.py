@@ -163,6 +163,7 @@ def _line_text(text: str, pos: int) -> str:
 
 STRING_LITERAL = re.compile(
     r'"""(?:\\.|[^\\])*?"""|\'\'\'(?:\\.|[^\\])*?\'\'\'|'
+    r"`(?:\\.|[^`\\])*`|"
     r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
     re.S,
 )
@@ -173,11 +174,17 @@ def _string_spans(text: str) -> list[tuple[int, int]]:
 
 
 def _enclosing_span(
-    start: int, end: int, spans: list[tuple[int, int]]
+    start: int,
+    end: int,
+    spans: list[tuple[int, int]],
+    span_starts: list[int],
 ) -> tuple[int, int] | None:
-    for span_start, span_end in spans:
-        if span_start <= start and end <= span_end:
-            return span_start, span_end
+    index = bisect.bisect_right(span_starts, start) - 1
+    if index < 0:
+        return None
+    span_start, span_end = spans[index]
+    if span_start <= start and end <= span_end:
+        return span_start, span_end
     return None
 
 
@@ -190,7 +197,11 @@ def _outside_strings(line: str) -> str:
 
 
 def _prompt_like(
-    text: str, pos: int, match_text: str, spans: list[tuple[int, int]]
+    text: str,
+    pos: int,
+    match_text: str,
+    spans: list[tuple[int, int]],
+    span_starts: list[int],
 ) -> bool:
     """A JSON instruction is prompt evidence only in prompt-shaped context.
 
@@ -211,7 +222,13 @@ def _prompt_like(
         re.IGNORECASE,
     ):
         return False
-    span = _enclosing_span(pos, pos + len(match_text), spans)
+    if re.search(
+        r"""["']content-type["']\s*:|["']application/json["']""",
+        line,
+        re.IGNORECASE,
+    ):
+        return False
+    span = _enclosing_span(pos, pos + len(match_text), spans, span_starts)
     if span is not None:
         # A split instruction is prompt text only inside a triple-quoted
         # literal. A mispaired quote in shell or a Rust lifetime must not
@@ -228,12 +245,6 @@ def _prompt_like(
     if "\n" in match_text:
         return False
     if re.search(r"content-type|application/json", match_text, re.IGNORECASE):
-        return False
-    if re.search(
-        r"""["']content-type["']\s*:|["']application/json["']""",
-        line,
-        re.IGNORECASE,
-    ):
         return False
     outside = _outside_strings(line)
     if re.search(
@@ -295,22 +306,43 @@ def scan_text(text: str) -> dict[str, list[dict]]:
     """Return marker evidence for one file, capped per marker."""
     found: dict[str, list[dict]] = {}
     spans = _string_spans(text)
+    span_starts = [span_start for span_start, _ in spans]
     starts = _line_starts(text)
     for name, rx in MARKERS.items():
         evidence = []
         seen_lines: set[int] = set()
-        for match in rx.finditer(text):
-            if name == "prompt_contracts" and not _prompt_like(
-                text, match.start(), match.group(0), spans
-            ):
-                continue
-            line = _line_of(starts, match.start())
-            if line in seen_lines:
-                continue
-            seen_lines.add(line)
-            evidence.append({"line": line, "text": _snippet(text, match.start())})
-            if len(evidence) >= MAX_MATCHES_PER_FILE:
-                break
+        if name == "prompt_contracts":
+            # A rejected code match may consume an instruction that sits in a
+            # string literal inside it. Advance by one character on rejection
+            # so that inner instruction is still examined.
+            position = 0
+            while position < len(text):
+                match = rx.search(text, position)
+                if match is None:
+                    break
+                if _prompt_like(
+                    text, match.start(), match.group(0), spans, span_starts
+                ):
+                    line = _line_of(starts, match.start())
+                    if line not in seen_lines:
+                        seen_lines.add(line)
+                        evidence.append(
+                            {"line": line, "text": _snippet(text, match.start())}
+                        )
+                    position = match.end()
+                else:
+                    position = match.start() + 1
+                if len(evidence) >= MAX_MATCHES_PER_FILE:
+                    break
+        else:
+            for match in rx.finditer(text):
+                line = _line_of(starts, match.start())
+                if line in seen_lines:
+                    continue
+                seen_lines.add(line)
+                evidence.append({"line": line, "text": _snippet(text, match.start())})
+                if len(evidence) >= MAX_MATCHES_PER_FILE:
+                    break
         if evidence:
             found[name] = evidence
     return found

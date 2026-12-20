@@ -143,6 +143,22 @@ class ScanTests(unittest.TestCase):
         found = audit.scan_text('prompt = "Return only JSON; the parser reads the reply"\n')
         self.assertIn("prompt_contracts", found)
 
+    def test_multiline_template_literal_prompt_counts(self):
+        text = "const prompt = `Return valid\nJSON.`;\n"
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
+    def test_quoted_header_value_with_instruction_is_not_prompt_evidence(self):
+        report = self._scan(
+            {"client.py": 'r = fetch(url, headers={"Content-Type": "Return JSON"})\n'}
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_instruction_inside_rejected_cross_line_match_counts(self):
+        text = 'return fetch(url, headers={"X-Note": "Return JSON"})\n'
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
     def test_backslash_continued_prompt_counts(self):
         text = 'prompt = "Respond with valid \\\n JSON."\n'
         found = audit.scan_text(text)
