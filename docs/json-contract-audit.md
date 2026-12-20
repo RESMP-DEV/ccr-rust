@@ -76,8 +76,11 @@ claim that CCR cannot enforce a schema is route-specific, not universal.
 
 Prompt evidence must sit in prompt-shaped context: a quoted string or a
 prompt-building keyword, not a comment, an error message, a CLI
-`--output-format json` flag, or a `completion.json` field access, with a
-window around the match so a multi-line prompt string still counts. A validator
+`--output-format json` flag, or a `completion.json` field access. A
+cross-line instruction counts only inside a triple-quoted literal, so a
+mispaired quote in shell or a Rust lifetime cannot turn code into prompt
+evidence. `conversation_validated` counts as an LLM call site, so its
+validator is not discarded. A validator
 counts only in a file that also makes an LLM call, so deploy helpers and
 build scripts do not masquerade as validation paths. Validation is scoped per
 file: a validator in one client does not cover an unvalidated client in

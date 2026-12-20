@@ -53,7 +53,7 @@ CALL_SITE = re.compile(
     r"(?:/v1/chat/completions|/v1/messages|/v1/responses|"
     r"chat\.completions\.create|messages\.create|responses\.create|"
     r"\b(?:Async)?OpenAI\s*\(|\bAnthropic\s*\(|"
-    r"\bcomplete_validated\b|\bcomplete_once\b|\bllm\.complete\b)",
+    r"\bcomplete_validated\b|\bcomplete_once\b|\bconversation_validated\b|\bllm\.complete\b)",
     re.IGNORECASE,
 )
 SCHEMA_MARKER = re.compile(r"json_schema", re.IGNORECASE)
@@ -63,7 +63,7 @@ TOOL_MARKER = re.compile(
     re.IGNORECASE,
 )
 PROMPT_JSON = re.compile(
-    r"(?i)(?:\breturn\b|\boutput\b|\bemit\b|\brespond\b|\breply\b|\banswer with\b)[^\n]{0,100}\bjson\b"
+    r"(?is)(?:\breturn\b|\boutput\b|\bemit\b|\brespond\b|\breply\b|\banswer with\b).{0,200}?\bjson\b"
     r"|\bjson only\b|\ball json\b"
     r"|\bonly the json\b|\bno prose\b|\bno code fences\b|\bno markdown fences\b"
 )
@@ -151,13 +151,37 @@ def _line_text(text: str, pos: int) -> str:
     return text[start:end]
 
 
-def _inside_triple_quote(text: str, pos: int) -> bool:
-    """True when pos sits inside an unterminated triple-quoted literal."""
-    before = text[:pos]
-    return any(before.count(delim) % 2 == 1 for delim in ('"""', "'''"))
+STRING_LITERAL = re.compile(
+    r'"""(?:\\.|[^\\])*?"""|\'\'\'(?:\\.|[^\\])*?\'\'\'|'
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+    re.S,
+)
 
 
-def _prompt_like(text: str, pos: int) -> bool:
+def _string_spans(text: str) -> list[tuple[int, int]]:
+    return [(match.start(), match.end()) for match in STRING_LITERAL.finditer(text)]
+
+
+def _enclosing_span(
+    start: int, end: int, spans: list[tuple[int, int]]
+) -> tuple[int, int] | None:
+    for span_start, span_end in spans:
+        if span_start <= start and end <= span_end:
+            return span_start, span_end
+    return None
+
+
+def _outside_strings(line: str) -> str:
+    return re.sub(
+        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        " ",
+        line,
+    )
+
+
+def _prompt_like(
+    text: str, pos: int, match_text: str, spans: list[tuple[int, int]]
+) -> bool:
     """A JSON instruction is prompt evidence only in prompt-shaped context.
 
     The match may sit on a continuation line of a multi-line prompt string, so
@@ -169,21 +193,34 @@ def _prompt_like(text: str, pos: int) -> bool:
     stripped = line.lstrip()
     if stripped.startswith(("//", "#", "--")):
         return False
+    if re.search(r"--output-format|content-type|application/json", line, re.IGNORECASE):
+        return False
+    span = _enclosing_span(pos, pos + len(match_text), spans)
+    if span is not None:
+        # A split instruction is prompt text only inside a triple-quoted
+        # literal. A mispaired quote in shell or a Rust lifetime must not
+        # turn a cross-line code match into prompt evidence.
+        if "\n" in match_text and text[span[0] : span[0] + 3] not in (
+            '"""',
+            "'''",
+        ):
+            return False
+        return True
     if re.search(
         r"\bErr\s*\(|\berror\b|\bassert(?:_eq|_ne)?\s*!|\bpanic!|\bunwrap\b",
         line,
         re.IGNORECASE,
     ):
         return False
+    if "\n" in match_text:
+        return False
+    outside = _outside_strings(line)
     if re.search(
-        r"--output-format|content-type|application/json|\.json\b|serde_json|"
-        r"json!|to_string|from_str|Value::|\bparse\b|\bparser\b",
-        line,
+        r"\.json\b|serde_json|json!|to_string|from_str|Value::|\bparse\b|\bparser\b",
+        outside,
         re.IGNORECASE,
     ):
         return False
-    if _inside_triple_quote(text, pos):
-        return True
     if any(quote in line for quote in "\"'"):
         return True
     if re.search(r"\bprompt\b|\bmessages\b|\bsystem\b|\bcontent\b|format!", line, re.I):
@@ -236,14 +273,17 @@ def _iter_code_files(root: Path, include_tests: bool):
 def scan_text(text: str) -> dict[str, list[dict]]:
     """Return marker evidence for one file, capped per marker."""
     found: dict[str, list[dict]] = {}
+    spans = _string_spans(text)
     for name, rx in MARKERS.items():
         evidence = []
         seen_lines: set[int] = set()
         for match in rx.finditer(text):
+            if name == "prompt_contracts" and not _prompt_like(
+                text, match.start(), match.group(0), spans
+            ):
+                continue
             line = _line_of(text, match.start())
             if line in seen_lines:
-                continue
-            if name == "prompt_contracts" and not _prompt_like(text, match.start()):
                 continue
             seen_lines.add(line)
             evidence.append({"line": line, "text": _snippet(text, match.start())})

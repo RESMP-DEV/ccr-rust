@@ -97,6 +97,19 @@ class ScanTests(unittest.TestCase):
         )
         self.assertEqual(included["classification"]["contract"], audit.KIND_PROMPT_ONLY)
 
+    def test_conversation_validated_counts_as_call_site(self):
+        report = self._scan(
+            {
+                "client.py": (
+                    'prompt = "Return only JSON"\nx = json.loads(r)\n'
+                    "conversation_validated(h, s, slices, validate)\n"
+                )
+            }
+        )
+        self.assertEqual(report["summary"]["call_sites"], 1)
+        self.assertEqual(report["summary"]["validators"], 1)
+        self.assertEqual(report["summary"]["unvalidated_prompt_files"], 0)
+
     def test_test_filename_skipped_outside_test_directory(self):
         files = {"test_client.py": 'prompt = "return JSON"\nx = json.loads(r)\n'}
         report = self._scan(files)
@@ -122,9 +135,21 @@ class ScanTests(unittest.TestCase):
         report = self._scan({"client.py": "let reply = completion.json.to_string();\n"})
         self.assertEqual(report["summary"]["prompt_contracts"], 0)
 
-    def test_prompt_match_does_not_cross_lines(self):
-        found = audit.scan_text('x = "Return two."\njson = 1\n')
+    def test_prompt_match_does_not_cross_lines_in_code(self):
+        found = audit.scan_text("x = Return two.\njson = 1\n")
         self.assertNotIn("prompt_contracts", found)
+
+    def test_prompt_mentioning_parser_counts(self):
+        found = audit.scan_text('prompt = "Return only JSON; the parser reads the reply"\n')
+        self.assertIn("prompt_contracts", found)
+
+    def test_prompt_inside_json_macro_counts(self):
+        found = audit.scan_text('serde_json::json!({"prompt": "Return JSON"})\n')
+        self.assertIn("prompt_contracts", found)
+
+    def test_split_prompt_inside_triple_quote_counts(self):
+        found = audit.scan_text('prompt = """\nRespond to the question with valid\nJSON.\n"""\n')
+        self.assertIn("prompt_contracts", found)
 
     def test_long_triple_quoted_prompt_counts(self):
         text = (
