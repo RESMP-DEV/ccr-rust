@@ -143,6 +143,12 @@ class ScanTests(unittest.TestCase):
         found = audit.scan_text('prompt = "Return only JSON; the parser reads the reply"\n')
         self.assertIn("prompt_contracts", found)
 
+    def test_prompt_mentioning_content_type_counts(self):
+        report = self._scan(
+            {"client.py": 'prompt = "Return JSON with Content-Type: application/json"\n'}
+        )
+        self.assertEqual(report["summary"]["prompt_contracts"], 1)
+
     def test_prompt_inside_json_macro_counts(self):
         found = audit.scan_text('serde_json::json!({"prompt": "Return JSON"})\n')
         self.assertIn("prompt_contracts", found)

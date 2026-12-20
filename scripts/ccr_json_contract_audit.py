@@ -203,7 +203,7 @@ def _prompt_like(
     stripped = line.lstrip()
     if stripped.startswith(("//", "#", "--")):
         return False
-    if re.search(r"--output-format|content-type|application/json", line, re.IGNORECASE):
+    if re.search(r"--output-format", line, re.IGNORECASE):
         return False
     span = _enclosing_span(pos, pos + len(match_text), spans)
     if span is not None:
@@ -226,7 +226,8 @@ def _prompt_like(
         return False
     outside = _outside_strings(line)
     if re.search(
-        r"\.json\b|serde_json|json!|to_string|from_str|Value::|\bparse\b|\bparser\b",
+        r"\.json\b|serde_json|json!|to_string|from_str|Value::|\bparse\b|\bparser\b"
+        r"|content-type|application/json",
         outside,
         re.IGNORECASE,
     ):
