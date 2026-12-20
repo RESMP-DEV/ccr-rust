@@ -206,6 +206,42 @@ class ScanTests(unittest.TestCase):
         )
         self.assertEqual(report["summary"]["prompt_contracts"], 0)
 
+    def test_previous_string_fragment_mentioning_error_does_not_reject(self):
+        text = 'prompt = (\n    "Retry on error: "\n    "Return JSON only"\n)\n'
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
+    def test_prompt_next_to_expect_call_counts(self):
+        text = (
+            "let prompt = serde_json::to_string(&serde_json::json! "
+            '({"content": "Return JSON"})).expect("serialize");\n'
+        )
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
+    def test_prompt_next_to_unwrap_counts(self):
+        text = 'prompt = "Return only JSON"; value = parsed.unwrap()\n'
+        found = audit.scan_text(text)
+        self.assertIn("prompt_contracts", found)
+
+    def test_prefixed_error_string_is_not_prompt_evidence(self):
+        report = self._scan({"client.py": 'error = f"reply must be JSON"\n'})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
+    def test_continued_prefixed_error_string_is_not_prompt_evidence(self):
+        text = 'error = (\n    f"reply must be JSON"\n)\n'
+        found = audit.scan_text(text)
+        self.assertNotIn("prompt_contracts", found)
+
+    def test_inner_error_string_is_not_prompt_evidence(self):
+        text = 'return Err(\n    "Return JSON"\n);\n'
+        found = audit.scan_text(text)
+        self.assertNotIn("prompt_contracts", found)
+
+    def test_template_interpolation_is_not_prompt_evidence(self):
+        report = self._scan({"client.js": "const prompt = `value: ${reply.json}`;\n"})
+        self.assertEqual(report["summary"]["prompt_contracts"], 0)
+
     def test_comment_mentioning_error_does_not_reject_prompt(self):
         report = self._scan(
             {"client.py": 'prompt = "Return JSON only" # on error, retry\n'}

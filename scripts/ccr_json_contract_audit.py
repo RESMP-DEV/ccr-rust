@@ -189,12 +189,17 @@ def _line_offsets(text: str, pos: int) -> tuple[int, int]:
 
 
 def _code_outside_spans(
-    text: str, line_start: int, line_end: int, spans: list[tuple[int, int]]
+    text: str,
+    line_start: int,
+    line_end: int,
+    spans: list[tuple[int, int]],
+    span_starts: list[int],
 ) -> str:
     """Return the line's code with every string literal removed."""
     pieces: list[str] = []
     cursor = line_start
-    for span_start, span_end in spans:
+    index = max(0, bisect.bisect_right(span_starts, line_start) - 1)
+    for span_start, span_end in spans[index:]:
         if span_end <= line_start or span_start >= line_end:
             continue
         if span_start > cursor:
@@ -203,6 +208,45 @@ def _code_outside_spans(
     if cursor < line_end:
         pieces.append(text[cursor:line_end])
     return " ".join(pieces)
+
+
+def _last_code_line_before(
+    text: str, line_start: int, spans: list[tuple[int, int]], span_starts: list[int]
+) -> str:
+    """Return the last non-blank code line before the current line."""
+    window_start = max(0, line_start - 400)
+    code = _code_outside_spans(text, window_start, line_start, spans, span_starts)
+    code = re.sub(r"(?://|#).*$", "", code, flags=re.MULTILINE)
+    lines = [line for line in code.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _overlaps_interpolation(
+    text: str, span_start: int, span_end: int, match_start: int, match_end: int
+) -> bool:
+    """True when a template-literal match overlaps a ${...} expression."""
+    index = span_start
+    while True:
+        start = text.find("${", index, span_end)
+        if start == -1:
+            return False
+        depth = 0
+        end = start
+        while end < span_end:
+            char = text[end]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    end += 1
+                    break
+            end += 1
+        if end > span_end:
+            return False
+        if match_start < end and match_end > start:
+            return True
+        index = end
 
 
 def _prompt_like(
@@ -229,15 +273,8 @@ def _prompt_like(
     code = re.sub(
         r"(?://|#).*$",
         "",
-        _code_outside_spans(text, line_start, line_end, spans),
+        _code_outside_spans(text, line_start, line_end, spans, span_starts),
     )
-    if re.search(
-        r"\b(?:bail|anyhow|ensure)\s*!|\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!"
-        r"|\bpanic\s*!|\bexpect\s*\(|\bunwrap\b|\berror\b",
-        code,
-        re.IGNORECASE,
-    ):
-        return False
     span = _enclosing_span(pos, pos + len(match_text), spans, span_starts)
     if span is not None:
         # A split instruction is prompt text only inside a multi-line
@@ -245,25 +282,58 @@ def _prompt_like(
         # turn a cross-line code match into prompt evidence.
         if "\n" in match_text and "\n" not in text[span[0] : span[1]]:
             return False
+        if text[span[0]] == "`" and _overlaps_interpolation(
+            text, span[0], span[1], pos, pos + len(match_text)
+        ):
+            return False
+        before_code = re.sub(
+            r"(?://|#).*$",
+            "",
+            _code_outside_spans(text, line_start, span[0], spans, span_starts),
+        )
+        before_code = re.sub(
+            r"(?<![A-Za-z0-9_])[A-Za-z]{1,2}$", "", before_code
+        )
+        if re.search(
+            r"\b(?:bail|anyhow|ensure)\s*!|\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!"
+            r"|\bpanic\s*!|\bexpect\s*\(|\bunwrap\b",
+            before_code,
+            re.IGNORECASE,
+        ):
+            return False
         # A string that is the value of a quoted Content-Type key is a
         # header, not a prompt, even though it sits inside a string span.
         before = text[max(0, span[0] - 120) : span[0]]
-        if re.search(r"""["']content-type["']\s*:\s*$""", before, re.IGNORECASE):
-            return False
-        tail = before.rsplit("\n", 1)[-1]
+        raw_tail = before.rsplit("\n", 1)[-1]
         if re.search(
-            r"\b(?:ERROR|ERR|error)\b\s*(?::|=)\s*$", tail, re.IGNORECASE
+            r"""["']content-type["']\s*:\s*$""", raw_tail, re.IGNORECASE
         ):
             return False
-        if not tail.strip():
-            preceding = before.rsplit("\n", 1)[0] if "\n" in before else ""
-            lines = [line for line in preceding.splitlines() if line.strip()]
-            last = lines[-1] if lines else ""
+        if re.search(
+            r"\b(?:ERROR|ERR|error)\b\s*(?::|=)", before_code, re.IGNORECASE
+        ):
+            return False
+        if not before_code.strip():
+            last = _last_code_line_before(text, line_start, spans, span_starts)
+            if re.search(
+                r"\b(?:bail|anyhow|ensure)\s*!|\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!"
+                r"|\bpanic\s*!|\bexpect\s*\(|\bunwrap\b",
+                last,
+                re.IGNORECASE,
+            ) and not re.search(r"\b(?:except|catch)\b", last, re.IGNORECASE):
+                return False
             if re.search(
                 r"\b(?:ERROR|ERR|error)\b\s*(?::|=)", last, re.IGNORECASE
             ) and not re.search(r"\b(?:except|catch)\b", last, re.IGNORECASE):
                 return False
         return True
+    if re.search(
+        r"\b(?:bail|anyhow|ensure)\s*!|\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!"
+        r"|\bpanic\s*!|\bexpect\s*\(|\bunwrap\b|\berror\b",
+        code,
+        re.IGNORECASE,
+    ):
+        return False
     if "\n" in match_text:
         return False
     if re.search(r"content-type|application/json", match_text, re.IGNORECASE):
