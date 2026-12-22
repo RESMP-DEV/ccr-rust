@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "recorded_at": "2026-12-20T07:21:50+00:00",
+  "operator": "MiniMax Code (mavis)",
+  "claims": {
+    "task": "Adopt the cleanup-desk stand-up contract in RESMP-DEV/ccr-rust.",
+    "contract_block": "cleanup-desk.json now carries the contract this repository is held to: the required files it has, the ignore lines, no Actions workflows and the evidence receipts. The justfile requirement is absent because this is a Rust repository and the Lapis contract's Python task runner is not part of it.",
+    "ignore_line": "`.env` joins the ignore lines, with the repository's other secret-bearing files.",
+    "receipt": "This receipt is the dated JSON evidence the contract requires; the repository's evidence directory held markdown only."
+  },
+  "non_claims": [
+    "This pull request changes no product code and no behavior.",
+    "The lock's ceilings are unchanged; only the contract the repository is held to is now written down in the repository.",
+    "A green contract run is evidence, never a merge decision and never approval."
+  ]
+}

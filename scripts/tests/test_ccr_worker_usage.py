@@ -72,7 +72,9 @@ class LauncherAttributionTests(unittest.TestCase):
                     shell_call(stamp, "codex-ccr-worker --cwd /repo 'a'", "call-1"),
                     shell_call(stamp, "ccr-worker --cwd /repo 'b'", "call-2"),
                     shell_call(
-                        stamp, "ccr-worker-lease --cwd /repo -- omp-worker 'c'", "call-3"
+                        stamp,
+                        "ccr-worker-lease --cwd /repo -- omp-worker 'c'",
+                        "call-3",
                     ),
                     shell_call(
                         stamp, "cd /repo && omp-worker --model neon 'd'", "call-4"

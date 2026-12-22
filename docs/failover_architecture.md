@@ -130,7 +130,7 @@ Verified against the tree at the revision above.
 - Generation guard: dispatch snapshots `generation` before an attempt;
   `record_success_if_current` (ratelimit.rs:185) clears backoff only if no
   newer 429 landed. Called from the streaming completion paths
-  (src/router/streaming/anthropic.rs:332, src/router/streaming/openai_translated.rs:451)
+  (src/router/streaming/anthropic/mod.rs:303, src/router/streaming/openai_translated/mod.rs:410)
   and from dispatch (src/router/dispatch.rs:1054, 1416).
 
 ### Streaming
