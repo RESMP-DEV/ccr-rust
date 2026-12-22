@@ -111,8 +111,10 @@ the worker primary after live calibration measured the legacy Token Plan Max M4
 budget at ~$3.20/5h (~$32/week), which parallel worker bursts exhausted in ~40
 minutes: on `config.json` and `config-auth.json` it sits in `additional_routes`
 behind both Z.AI tiers (`zai,glm-5.4` → `zai,glm-5.3-flash` →
-`minimax,MiniMax-M4`), with a tier gate (`maxPromptTokens: 100000`) whose
-reserve floors are `minIntervalRemainingPct: 15.0` (5h interval) and
+`minimax,MiniMax-M4`), with a tier gate (`maxPromptTokens: 1000000`, the
+published 1M-token model context window; since 2026-12-17 the prompt ceiling
+no longer shrinks with remaining quota, so the reserve floors alone decide
+whether the seat may serve) whose reserve floors are `minIntervalRemainingPct: 15.0` (5h interval) and
 `minWeeklyRemainingPct: 10.0` (weekly), tapering to
 `minIntervalRemainingPctAtReset: 5.0` inside the
 `intervalResetTaperWindowMs: 3600000` reset window, and whose promote

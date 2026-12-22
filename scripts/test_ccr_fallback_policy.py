@@ -984,6 +984,8 @@ class PolicyTests(unittest.TestCase):
     ) -> None:
         # 2026-12-16 operator direction: MiniMax 5h saturation retune.
         gate = policy._MINIMAX_DEEPSEEK_FLASH_TIER_GATE
+        self.assertEqual(gate["maxPromptTokens"], 1000000)
+        self.assertNotIn("maxPromptTokensAtFullQuota", gate)
         self.assertEqual(gate["minIntervalRemainingPct"], 20.0)
         self.assertEqual(gate["minWeeklyRemainingPct"], 15.0)
         self.assertEqual(gate["promoteMinIntervalRemainingPct"], 60.0)
@@ -1004,7 +1006,7 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(window["minWeeklyRemainingPct"], 10.0)
                 self.assertEqual(window["promoteMinIntervalRemainingPct"], 15.0)
                 self.assertEqual(window["promoteMinWeeklyRemainingPct"], 15.0)
-                self.assertEqual(window["maxPromptTokensAtFullQuota"], 200000)
+                self.assertNotIn("maxPromptTokensAtFullQuota", window)
 
         worker_gate = policy._M31_WORKER_TIER_GATE
         self.assertEqual(worker_gate["minIntervalRemainingPct"], 20.0)
@@ -1132,13 +1134,22 @@ class PolicyTests(unittest.TestCase):
                     set(derived["Router"]["quotaSources"]), {"minimax", "zai"}
                 )
 
-    def test_m31_gates_guard_the_minimax_request_limit(self) -> None:
-        # Every M3.1-Flash gate carries maxPromptTokens=180000 (<204800 limit).
+    def test_minimax_gates_guard_the_model_context_window_not_quota_headroom(
+        self,
+    ) -> None:
+        # 2026-12-17 operator direction: once the quota floors pass, let the
+        # request through. Every MiniMax gate uses the published 1M-token
+        # context window as its prompt guard and has no quota-scaled shrink.
         for name, gates in policy.MACHINE_CONSUMER_TIER_GATES.items():
-            with self.subTest(consumer=name):
-                gate = gates["minimax,MiniMax-M3.1-Flash"]
-                self.assertEqual(gate["maxPromptTokens"], 180000)
-                self.assertLess(gate["maxPromptTokens"], 204800)
+            for route, gate in gates.items():
+                if not route.startswith("minimax,"):
+                    continue
+                with self.subTest(consumer=name, route=route):
+                    self.assertEqual(gate["maxPromptTokens"], 1000000)
+                    self.assertNotIn("maxPromptTokensAtFullQuota", gate)
+                    for window in gate.get("windowOverrides", []):
+                        self.assertNotIn("maxPromptTokensAtFullQuota", window)
+                        self.assertNotIn("maxPromptTokens", window)
 
     def test_derive_filters_unreferenced_quota_sources_and_rejects_unknown(
         self,

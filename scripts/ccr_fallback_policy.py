@@ -204,16 +204,19 @@ MACHINE_QUOTA_SOURCES: dict[str, dict[str, Any]] = {
 # background M3.1-Flash drained the window. Priority-stratified gates now
 # let foreground M4 run down to a 15% interval / 10% weekly floor (tapering
 # to 5% in the final hour before reset), promote to front above 50% peak /
-# 25% off-peak, expand prompt ceilings at full quota (160K peak, 200K
-# off-peak), and apply dynamic reasoningPolicy modulation. Note that
+# 25% off-peak, and apply dynamic reasoningPolicy modulation. The prompt
+# ceiling is M4's published 1M-token context window, independent of quota:
+# reserve floors decide whether the seat may serve at all, so a large prompt
+# is not rejected while quota remains (2026-12-17 operator direction: once
+# the quota check passes, let the request through instead of shrinking the
+# prompt allowance with remaining quota). Note that
 # promoteMinWeeklyRemainingPct: 20.0 remains pinned year-round across both
 # peak and off-peak windows (off-peak lowers only
 # promoteMinIntervalRemainingPct from 50.0 to 25.0, so M4 promotes off-peak
 # only while weekly headroom is also >= 20%). Explicit/strict pins still
 # bypass the gate.
 _M4_MAIN_TIER_GATE: dict[str, Any] = {
-    "maxPromptTokens": 100000,
-    "maxPromptTokensAtFullQuota": 160000,
+    "maxPromptTokens": 1000000,
     "quotaSource": "minimax",
     "minIntervalRemainingPct": 15.0,
     "minWeeklyRemainingPct": 10.0,
@@ -239,7 +242,6 @@ _M4_MAIN_TIER_GATE: dict[str, Any] = {
             "startHourUtc": 15,
             "endHourUtc": 1,
             "promoteMinIntervalRemainingPct": 25.0,
-            "maxPromptTokensAtFullQuota": 200000,
             "reasoningPolicy": {
                 "toolContinuationMaxEffort": "medium",
                 "largePromptTokens": 120000,
@@ -258,10 +260,11 @@ _M4_MAIN_TIER_GATE: dict[str, Any] = {
 # prompts, retries, and hedges so interactive traffic remains available after
 # M4 steps aside while explicit/strict pins bypass.
 _M31_MAIN_TIER_GATE: dict[str, Any] = {
-    # MiniMax publishes a 204,800-token request limit; 180000 mirrors the M4
-    # guard so an oversized prompt moves to a larger-context tier instead of
-    # spending a hard 400 on the M3.1-Flash seat.
-    "maxPromptTokens": 180000,
+    # MiniMax's API reference lists a 1,000,000-token context window for
+    # MiniMax-M3.1-Flash; keep the router guard at the published window so an
+    # oversized prompt moves to a larger-context tier only when it genuinely
+    # exceeds the model limit, not on quota headroom.
+    "maxPromptTokens": 1000000,
     "quotaSource": "minimax",
     "minIntervalRemainingPct": 5.0,
     "minWeeklyRemainingPct": 5.0,
@@ -292,8 +295,8 @@ _M31_MAIN_TIER_GATE: dict[str, Any] = {
 # stale-telemetry detection is monitored via ccr-anomaly / poller health
 # alerts.
 _M31_WORKER_TIER_GATE: dict[str, Any] = {
-    # Same 204,800-token upstream limit guard as the main/auth M3.1-Flash gate.
-    "maxPromptTokens": 180000,
+    # Same 1M-token model context guard as the main/auth M3.1-Flash gate.
+    "maxPromptTokens": 1000000,
     "quotaSource": "minimax",
     "minIntervalRemainingPct": 20.0,
     "minWeeklyRemainingPct": 15.0,
@@ -349,8 +352,8 @@ _M31_WORKER_TIER_GATE: dict[str, Any] = {
 # merges field-by-field over base reasoningPolicy in ccr-rust, while explicit
 # overrides are repeated below for auditability.
 _M31_OCR_TIER_GATE: dict[str, Any] = {
-    # Same 204,800-token upstream limit guard as the main/auth M3.1-Flash gate.
-    "maxPromptTokens": 180000,
+    # Same 1M-token model context guard as the main/auth M3.1-Flash gate.
+    "maxPromptTokens": 1000000,
     "quotaSource": "minimax",
     "minIntervalRemainingPct": 35.0,
     "minWeeklyRemainingPct": 15.0,
@@ -381,12 +384,13 @@ _M31_OCR_TIER_GATE: dict[str, Any] = {
         }
     ],
 }
-# 2026-12-10: direct-route M4 pins on workers.json remain capped at 100K
-# prompt tokens and 50% interval / 20% weekly (bypassOnDirect=False,
-# bypassOnStrict=True, no promoteToFront) so background workers cannot bypass
-# foreground M4 reserves unless an operator passes X-CCR-Strict.
+# 2026-12-10: direct-route M4 pins on workers.json remain gated at 50%
+# interval / 20% weekly (bypassOnDirect=False, bypassOnStrict=True, no
+# promoteToFront) so background workers cannot bypass foreground M4 reserves
+# unless an operator passes X-CCR-Strict. The prompt ceiling is M4's 1M-token
+# context window, not a quota-shrunk allowance.
 _M4_WORKER_DIRECT_TIER_GATE: dict[str, Any] = {
-    "maxPromptTokens": 100000,
+    "maxPromptTokens": 1000000,
     "quotaSource": "minimax",
     "minIntervalRemainingPct": 50.0,
     "minWeeklyRemainingPct": 20.0,
@@ -510,9 +514,14 @@ _GEMINI_HYDROGEN_TIER_GATE: dict[str, Any] = {
 # interval / 20% weekly. Both off-peak windows drop to 10% interval / 10% weekly
 # floors with 15% / 15% promotion thresholds so the discounted seat still
 # splits load across MiniMax and Z.AI GLM-5.4.
+# 2026-12-17 operator direction: once the quota floors pass, allow the
+# request through instead of shrinking the prompt allowance with remaining
+# quota. The prompt ceiling is DeepSeek-Flash's published 1M-token context
+# window, so large Codex prompts (190K-324K) remain eligible on MiniMax while
+# quota remains; the reserve floors below still decide whether the seat may
+# serve at all.
 _MINIMAX_DEEPSEEK_FLASH_TIER_GATE: dict[str, Any] = {
-    "maxPromptTokens": 160000,
-    "maxPromptTokensAtFullQuota": 200000,
+    "maxPromptTokens": 1000000,
     "quotaSource": "minimax",
     "minIntervalRemainingPct": 20.0,
     "minWeeklyRemainingPct": 15.0,
@@ -542,7 +551,6 @@ _MINIMAX_DEEPSEEK_FLASH_TIER_GATE: dict[str, Any] = {
             "minWeeklyRemainingPct": 10.0,
             "promoteMinIntervalRemainingPct": 15.0,
             "promoteMinWeeklyRemainingPct": 15.0,
-            "maxPromptTokensAtFullQuota": 200000,
             "reasoningPolicy": {
                 "maxEffort": "max",
                 "toolContinuationMaxEffort": "medium",
@@ -562,7 +570,6 @@ _MINIMAX_DEEPSEEK_FLASH_TIER_GATE: dict[str, Any] = {
             "minWeeklyRemainingPct": 10.0,
             "promoteMinIntervalRemainingPct": 15.0,
             "promoteMinWeeklyRemainingPct": 15.0,
-            "maxPromptTokensAtFullQuota": 200000,
             "reasoningPolicy": {
                 "maxEffort": "max",
                 "toolContinuationMaxEffort": "medium",
@@ -619,9 +626,9 @@ MACHINE_CONSUMER_DIRECT_ROUTES: dict[str, tuple[str, ...]] = {
     # direct-only first judgment seat (never in worker Router.tiers) so
     # parallelizable workers cannot drain the ~$3.20/5h Token Plan M4 budget.
     # 2026-12-10: direct worker M4 pins are gated by _M4_WORKER_DIRECT_TIER_GATE
-    # (100K prompt cap, 50% interval / 20% weekly, bypassOnDirect=False,
-    # bypassOnStrict=True) so background workers cannot bypass foreground M4
-    # reserves unless an operator passes X-CCR-Strict.
+    # (1M model-context prompt cap, 50% interval / 20% weekly,
+    # bypassOnDirect=False, bypassOnStrict=True) so background workers cannot
+    # bypass foreground M4 reserves unless an operator passes X-CCR-Strict.
     # On config.json and config-auth.json, M4 sits in additional_routes behind
     # both Z.AI tiers so it triggers automatically only when GLM-5.4 and
     # GLM-5.3-Flash are both out (and explicit/strict M4 pins still work).
@@ -1004,7 +1011,13 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # Codex local-epoch compaction gate prices cached input correctly.
     # Routes, consumers, quota sources, and other providers are unchanged.
     # Recomputed with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "66f5fafaa17d78220a2d4deaeadbb2b7089c0d5e7f182435941bdd387d8fab90"
+    # 2026-12-17 (follow-up): operator direction to let requests through once
+    # the quota floors pass instead of shrinking prompt eligibility with
+    # remaining quota. Every MiniMax tier gate now carries maxPromptTokens
+    # 1,000,000 (the published 1M-token model context window) and no
+    # maxPromptTokensAtFullQuota, across base gates and window overrides.
+    # Recomputed with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "a2c576564c659e33f5303a0e777899df29305a1e67cb5dd11e5b1a8de793e431"
 )
 
 

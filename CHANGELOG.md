@@ -39,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over the paragraph, keeps the layout of the text it does not remove,
   protects the managed rules block that names the anti-pattern, and reports
   the residue it cannot remove, so `--check` stays honest.
+- MiniMax tier gates no longer shrink prompt eligibility with remaining quota.
+  Every `minimax,*` gate (`DeepSeek-Flash`, `MiniMax-M4`,
+  `MiniMax-M3.1-Flash` on all consumers) now uses the published 1,000,000-token
+  model context window as its `maxPromptTokens` guard and drops
+  `maxPromptTokensAtFullQuota` from base gates and window overrides. Once the
+  quota reserve floors pass, requests with large Codex prompts (observed
+  190K-324K tokens) are served on MiniMax instead of being gated out and
+  surfacing a synthetic 429 when Z.AI is out of quota. `MACHINE_POLICY_INTEGRITY_SHA256`
+  is repinned.
 - The shared policy now publishes `cacheReadDiscount: 0.2391` for the `zai`
   provider, derived from Z.AI's GLM-5.4 Coding Plan credit multipliers
   (cached input 1.1 / input 4.6). The previous protocol default 0.10
