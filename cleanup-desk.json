@@ -70,7 +70,7 @@
       ".sindexer/",
       "/build/",
       ".env",
-      "/.worktrees/"
+      ".worktrees/"
     ],
     "forbidden": [
       ".github/workflows"
@@ -82,7 +82,7 @@
       "operator",
       "non_claims"
     ],
-    "evidence_objects_only": true,
+    "evidence_objects_only": false,
     "require_claude_symlink": true
   }
 }
