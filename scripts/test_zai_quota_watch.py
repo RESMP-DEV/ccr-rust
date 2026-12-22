@@ -775,7 +775,8 @@ class ZaiQuotaWatchTests(unittest.TestCase):
                 ],
             }
         }
-        snap = watch.extract_ccr_snapshot(record)
+        snap = cast(dict[str, Any], watch.extract_ccr_snapshot(record))
+        self.assertIn("interval_remaining_pct", snap)
         self.assertEqual(snap["interval_remaining_pct"], 90.0)
         self.assertEqual(snap["end_time"], 1_000_000_000)
         self.assertEqual(snap["weekly_remaining_pct"], 60.0)
@@ -800,7 +801,8 @@ class ZaiQuotaWatchTests(unittest.TestCase):
                 ],
             }
         }
-        snap = watch.extract_ccr_snapshot(record)
+        snap = cast(dict[str, Any], watch.extract_ccr_snapshot(record))
+        self.assertIn("interval_remaining_pct", snap)
         self.assertEqual(snap["interval_remaining_pct"], 80.0)
         self.assertNotIn("end_time", snap)
         self.assertNotIn("weekly_remaining_pct", snap)
