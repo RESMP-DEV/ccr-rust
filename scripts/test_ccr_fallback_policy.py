@@ -999,9 +999,7 @@ class PolicyTests(unittest.TestCase):
             [(10, 1), (4, 6)],
         )
         for window in gate["windowOverrides"]:
-            with self.subTest(
-                start=window["startHourUtc"], end=window["endHourUtc"]
-            ):
+            with self.subTest(start=window["startHourUtc"], end=window["endHourUtc"]):
                 self.assertEqual(window["minIntervalRemainingPct"], 10.0)
                 self.assertEqual(window["minWeeklyRemainingPct"], 10.0)
                 self.assertEqual(window["promoteMinIntervalRemainingPct"], 15.0)

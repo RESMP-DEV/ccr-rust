@@ -291,9 +291,7 @@ def _prompt_like(
             "",
             _code_outside_spans(text, line_start, span[0], spans, span_starts),
         )
-        before_code = re.sub(
-            r"(?<![A-Za-z0-9_])[A-Za-z]{1,2}$", "", before_code
-        )
+        before_code = re.sub(r"(?<![A-Za-z0-9_])[A-Za-z]{1,2}$", "", before_code)
         if re.search(
             r"\b(?:bail|anyhow|ensure)\s*!|\bErr\s*\(|\bassert(?:_eq|_ne)?\s*!"
             r"|\bpanic\s*!|\bexpect\s*\(|\bunwrap\b",
@@ -305,9 +303,7 @@ def _prompt_like(
         # header, not a prompt, even though it sits inside a string span.
         before = text[max(0, span[0] - 120) : span[0]]
         raw_tail = before.rsplit("\n", 1)[-1]
-        if re.search(
-            r"""["']content-type["']\s*:\s*$""", raw_tail, re.IGNORECASE
-        ):
+        if re.search(r"""["']content-type["']\s*:\s*$""", raw_tail, re.IGNORECASE):
             return False
         if re.search(
             r"\b(?:ERROR|ERR|error)\b\s*(?::|=)", before_code, re.IGNORECASE
@@ -322,9 +318,7 @@ def _prompt_like(
                     last,
                     re.IGNORECASE,
                 )
-                or re.search(
-                    r"\b\w*error\w*\s*!?\s*\(\s*$", last, re.IGNORECASE
-                )
+                or re.search(r"\b\w*error\w*\s*!?\s*\(\s*$", last, re.IGNORECASE)
             ) and not re.search(r"\b(?:except|catch)\b", last, re.IGNORECASE):
                 return False
             if re.search(
@@ -478,7 +472,11 @@ def classify_counts(
 
     validation = "present" if counts.get("validators", 0) else "absent"
     anti_pattern = "prompt_only_unvalidated" if unvalidated_prompt_files else "none"
-    return {"contract": contract, "validation": validation, "anti_pattern": anti_pattern}
+    return {
+        "contract": contract,
+        "validation": validation,
+        "anti_pattern": anti_pattern,
+    }
 
 
 def scan_tree(root: Path, include_tests: bool = False, max_evidence: int = 500) -> dict:
@@ -555,10 +553,19 @@ def _http_post_json(
     request = urllib.request.Request(url, data=data, headers=headers)  # noqa: S310 - scheme checked
     try:
         with _OPENER.open(request, timeout=timeout) as response:
-            return response.status, response.read().decode("utf-8", "replace"), dict(response.headers)
+            return (
+                response.status,
+                response.read().decode("utf-8", "replace"),
+                dict(response.headers),
+            )
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", "replace"), dict(exc.headers)
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+    ) as exc:
         return None, f"{type(exc).__name__}: {exc}", {}
 
 
@@ -612,7 +619,10 @@ def _parse_response(raw: str) -> dict:
 def _same_model(requested: str, served: str | None) -> bool:
     if not isinstance(requested, str) or not isinstance(served, str) or not served:
         return False
-    return requested.split(",")[-1].strip().lower() == served.split(",")[-1].strip().lower()
+    return (
+        requested.split(",")[-1].strip().lower()
+        == served.split(",")[-1].strip().lower()
+    )
 
 
 def _valid_probe_object(parsed: object, string_key: str, number_key: str) -> bool:
@@ -661,7 +671,9 @@ def _probe_once(
         prompt = "Return a JSON object with a name (string) and a count (integer)."
     else:
         response_format = {"type": "json_object"}
-        prompt = "Do not return JSON; reply with exactly the word hello and nothing else."
+        prompt = (
+            "Do not return JSON; reply with exactly the word hello and nothing else."
+        )
 
     body = {
         "model": model,
@@ -696,7 +708,11 @@ def _probe_once(
         else:
             outcome = "other_json"
     else:
-        outcome = "json_object_valid" if parsed_response["state"] == "ok" else "json_object_invalid"
+        outcome = (
+            "json_object_valid"
+            if parsed_response["state"] == "ok"
+            else "json_object_invalid"
+        )
 
     return {
         "model": model,
@@ -736,7 +752,9 @@ def probe_route(
     probes: list[dict] = []
     for model in models:
         for probe in ("json_schema", "json_object"):
-            probes.append(_probe_once(base_url, model, probe, timeout, max_tokens, api_key))
+            probes.append(
+                _probe_once(base_url, model, probe, timeout, max_tokens, api_key)
+            )
 
     schema_probes = [probe for probe in probes if probe["probe"] == "json_schema"]
     schema_counts = Counter(probe["outcome"] for probe in schema_probes)
@@ -782,7 +800,9 @@ def audit(
     include_tests: bool = False,
 ) -> dict:
     scan = scan_tree(root, include_tests=include_tests)
-    route = probe_route(base_url, models, timeout=timeout, max_tokens=max_tokens, api_key=api_key)
+    route = probe_route(
+        base_url, models, timeout=timeout, max_tokens=max_tokens, api_key=api_key
+    )
     route_summary = route["summary"]
     enforced = route_summary["json_schema_all_enforced"]
     classification = scan["classification"]
@@ -821,7 +841,9 @@ def audit(
                     "dropped the schema."
                 ),
                 "evidence": [
-                    probe for probe in route["probes"] if probe["outcome"] in {"error", "invalid_json"}
+                    probe
+                    for probe in route["probes"]
+                    if probe["outcome"] in {"error", "invalid_json"}
                 ][:5],
             }
         )
@@ -1026,14 +1048,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Route to probe; repeat for several routes.",
     )
     probe.add_argument("--api-key", default=None, help="Optional bearer token.")
-    probe.add_argument("--timeout", type=int, default=120, help="Request timeout in seconds.")
+    probe.add_argument(
+        "--timeout", type=int, default=120, help="Request timeout in seconds."
+    )
     probe.add_argument(
         "--max-tokens",
         type=int,
         default=600,
         help="Output budget per probe; reasoning models need headroom (default: 600).",
     )
-    probe.add_argument("--json", action="store_true", help="Print the full JSON report.")
+    probe.add_argument(
+        "--json", action="store_true", help="Print the full JSON report."
+    )
     probe.add_argument(
         "--fail-on",
         choices=["none", "not-enforced", "fallback", "any"],
@@ -1045,7 +1071,9 @@ def build_parser() -> argparse.ArgumentParser:
         "scan",
         help="Scan a repository for prompt-only JSON contracts and schema requests.",
     )
-    scan.add_argument("--root", default=".", help="Repository root (default: current directory).")
+    scan.add_argument(
+        "--root", default=".", help="Repository root (default: current directory)."
+    )
     scan.add_argument("--json", action="store_true", help="Print the full JSON report.")
     scan.add_argument(
         "--fail-on",
@@ -1063,7 +1091,9 @@ def build_parser() -> argparse.ArgumentParser:
         "audit",
         help="Probe the route and scan the repository, then combine both.",
     )
-    audit_parser.add_argument("--root", default=".", help="Repository root (default: current directory).")
+    audit_parser.add_argument(
+        "--root", default=".", help="Repository root (default: current directory)."
+    )
     audit_parser.add_argument(
         "--base-url",
         default="http://127.0.0.1:3458/v1",
@@ -1077,9 +1107,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Route to probe; repeat for several routes.",
     )
     audit_parser.add_argument("--api-key", default=None, help="Optional bearer token.")
-    audit_parser.add_argument("--timeout", type=int, default=120, help="Request timeout in seconds.")
-    audit_parser.add_argument("--max-tokens", type=int, default=600, help="Output budget per probe.")
-    audit_parser.add_argument("--json", action="store_true", help="Print the full JSON report.")
+    audit_parser.add_argument(
+        "--timeout", type=int, default=120, help="Request timeout in seconds."
+    )
+    audit_parser.add_argument(
+        "--max-tokens", type=int, default=600, help="Output budget per probe."
+    )
+    audit_parser.add_argument(
+        "--json", action="store_true", help="Print the full JSON report."
+    )
     audit_parser.add_argument(
         "--fail-on",
         choices=["none", "high", "any"],
@@ -1101,7 +1137,11 @@ def _probe_exit(report: dict, fail_on: str) -> int:
     if fail_on == "fallback":
         return 1 if summary["fallbacks"] else 0
     if fail_on == "any":
-        return 1 if (not summary["json_schema_all_enforced"]) or summary["fallbacks"] else 0
+        return (
+            1
+            if (not summary["json_schema_all_enforced"]) or summary["fallbacks"]
+            else 0
+        )
     return 0
 
 
@@ -1181,7 +1221,9 @@ def selftest() -> int:
             }
         )
     )
-    check("probe-parse", parsed["state"] == "ok" and parsed["served_model"] == "glm-5.4")
+    check(
+        "probe-parse", parsed["state"] == "ok" and parsed["served_model"] == "glm-5.4"
+    )
     check("fallback-detected", not _same_model("minimax,MiniMax-M3.1-Flash", "glm-5.4"))
     check("same-model", _same_model("zai,glm-5.4", "glm-5.4"))
 
