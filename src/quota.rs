@@ -483,7 +483,7 @@ async fn poll_once(
                 // every poll, so the age comes from the file's own mtime.
                 if let Ok(modified) = meta.modified() {
                     if let Ok(age) = modified.elapsed() {
-                        if let Ok(stamped) = Instant::now().checked_sub(age) {
+                        if let Some(stamped) = Instant::now().checked_sub(age) {
                             snap.captured_at = stamped;
                         }
                     }
