@@ -10,7 +10,7 @@
       "tests/test_tier_gates.rs": "raised from 1897 to 1974 on 2026-12-14: the file had already outgrown the lock on main, because the repository's gate did not run the lock; this records the tree as it stands and does not loosen anything above it",
       "hygiene.duplicate-block": "raised from 37 to 38 on 2026-12-14: main already carried 38 shared-block windows because the repository's gate did not run the lock; the number records the tree as it stands",
       "src/router/mod.rs": "raised from 1478 to 1484 on 2026-12-14: the file had already outgrown the lock on main, because the repository's gate did not run the lock; this records the tree as it stands and does not loosen anything above it",
-      "src/config/types.rs": "raised from 1949 to 2044 on 2026-12-22: the file had already outgrown the lock on main before this contract was adopted and the gate ran; this records the tree as it stands and does not loosen anything above it",
+      "src/config/types.rs": "raised from 2044 to 2063 on 2026-12-22: this change adds the dynamic Z.AI urgency gate and its tests to the file; the ceiling records the tree as it stands and does not loosen anything above it",
       "src/metrics/mod.rs": "raised from 1317 to 1423 on 2026-12-14: the file had already outgrown the lock on main, because the repository's gate did not run the lock; this records the tree as it stands and does not loosen anything above it",
       "src/router/dispatch.rs": "raised from 1581 to 1586 on 2026-12-14: the file had already outgrown the lock on main, because the repository's gate did not run the lock; this records the tree as it stands and does not loosen anything above it",
       "scripts/ccr_fallback_policy.py": "raised from 1812 to 1936 on 2026-12-22: the file had already outgrown the lock on main before this contract was adopted and the gate ran; this records the tree as it stands and does not loosen anything above it",
@@ -23,7 +23,10 @@
       "scripts/ccr_json_contract_audit.py": "recorded on 2026-12-22 at 1286 lines: the file had no ceiling while the gate did not run, and ruff format in this change expanded the call layouts from 1244; the audit text is unchanged",
       "src/transform/glm.rs": "recorded on 2026-12-22 at 1312 lines: the file had no ceiling while the gate did not run; this records the tree as it stands and does not loosen anything above it",
       "src/transformer/builtin.rs": "recorded on 2026-12-22 at 1369 lines: the file had no ceiling while the gate did not run; this records the tree as it stands and does not loosen anything above it",
-      "src/transformer/tests.rs": "recorded on 2026-12-22 at 1410 lines: the file had no ceiling while the gate did not run; this records the tree as it stands and does not loosen anything above it"
+      "src/transformer/tests.rs": "recorded on 2026-12-22 at 1410 lines: the file had no ceiling while the gate did not run; this records the tree as it stands and does not loosen anything above it",
+      "scripts/zai_quota_watch.py": "recorded on 2026-12-22 at 1028 lines: the file had no ceiling while the gate did not run, and this change adds the file_snapshot publisher; this records the tree as it stands and does not loosen anything above it",
+      "src/quota.rs": "raised from 1291 to 1340 on 2026-12-22: this change adds the dynamic Z.AI urgency gate and its tests to the file; the ceiling records the tree as it stands and does not loosen anything above it",
+      "src/router/selection.rs": "raised from 2283 to 2443 on 2026-12-22: this change adds the dynamic Z.AI urgency gate and its tests to the file; the ceiling records the tree as it stands and does not loosen anything above it"
     }
   },
   "file_ceilings": {
@@ -32,14 +35,14 @@
     "scripts/test_ccr_fallback_policy.py": 2104,
     "src/circuit_breaker.rs": 1228,
     "src/config/mod.rs": 1333,
-    "src/config/types.rs": 2044,
+    "src/config/types.rs": 2063,
     "src/config/validate.rs": 1153,
     "src/debug_capture.rs": 1101,
     "src/frontend/codex.rs": 1289,
     "src/main.rs": 1181,
     "src/metrics/mod.rs": 1423,
     "src/metrics/persistence.rs": 1116,
-    "src/quota.rs": 1291,
+    "src/quota.rs": 1340,
     "src/router/dispatch.rs": 1586,
     "src/router/mod.rs": 1484,
     "src/router/openai_compat.rs": 1359,
@@ -47,7 +50,7 @@
     "src/router/reasoning_tests.rs": 1225,
     "src/router/responses_api.rs": 2571,
     "src/router/responses_api/incremental_stream.rs": 1242,
-    "src/router/selection.rs": 2283,
+    "src/router/selection.rs": 2443,
     "src/router/translate_response.rs": 1288,
     "src/transform/minimax.rs": 1023,
     "src/transform/openai_to_anthropic/mod.rs": 1030,
@@ -64,7 +67,8 @@
     "scripts/ccr_json_contract_audit.py": 1286,
     "src/transform/glm.rs": 1312,
     "src/transformer/builtin.rs": 1369,
-    "src/transformer/tests.rs": 1410
+    "src/transformer/tests.rs": 1410,
+    "scripts/zai_quota_watch.py": 1028
   },
   "ceilings": {
     "hygiene.duplicate-block": 19,
