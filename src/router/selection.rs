@@ -319,17 +319,24 @@ fn gate_allows_candidate(
     true
 }
 
+/// Minimum denominator (15 minutes) when computing 5-hour window burn-down
+/// urgency (`remaining_pct / remaining_hours`), avoiding spikes in the final
+/// seconds before rollover.
+const MIN_URGENCY_WINDOW_MS: u64 = 15 * 60 * 1000;
+
 /// Evaluate whether a surviving tier should be promoted ahead of `Router.default`.
 ///
-/// When `promoteMinIntervalRemainingPct` or `promoteMinWeeklyRemainingPct` is
-/// configured, promotion fails closed on missing or stale quota snapshots so
-/// stale telemetry never promotes a metered tier ahead of a flat-rate default.
+/// When `promoteMinIntervalRemainingPct`, `promoteMinWeeklyRemainingPct`, or
+/// `promoteMinUrgencyPctPerHour` is configured, promotion fails closed on
+/// missing or stale quota snapshots so stale telemetry never promotes a tier
+/// blindly.
 fn gate_allows_promotion(eff: &EffectiveTierGate<'_>, snapshot: Option<&QuotaSnapshot>) -> bool {
     if !eff.promote_to_front {
         return false;
     }
     if eff.promote_min_interval_remaining_pct.is_none()
         && eff.promote_min_weekly_remaining_pct.is_none()
+        && eff.promote_min_urgency_pct_per_hour.is_none()
     {
         return true;
     }
@@ -356,6 +363,22 @@ fn gate_allows_promotion(eff: &EffectiveTierGate<'_>, snapshot: Option<&QuotaSna
             .weekly_remaining_pct
             .is_some_and(|rem| rem >= promote_weekly)
         {
+            return false;
+        }
+    }
+    if let Some(min_urgency) = eff.promote_min_urgency_pct_per_hour {
+        let (Some(rem_pct), Some(remains_ms)) = (
+            snapshot.interval_remaining_pct,
+            snapshot.effective_interval_remains_ms(),
+        ) else {
+            return false;
+        };
+        if remains_ms == 0 {
+            return false;
+        }
+        let hours_left = (remains_ms.max(MIN_URGENCY_WINDOW_MS) as f64) / 3_600_000.0;
+        let urgency_pct_per_hour = rem_pct / hours_left;
+        if urgency_pct_per_hour < min_urgency {
             return false;
         }
     }
@@ -2270,6 +2293,143 @@ mod tests {
         );
         assert_eq!(
             promoted_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "minimax,MiniMax-M4",
+                "zai,glm-5.4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+    }
+
+    #[test]
+    fn promote_min_urgency_keeps_primary_first_when_urgent_and_yields_when_comfortable() {
+        let mut router = base_router(json!({
+            "zai,glm-5.4": {
+                "quotaSource": "zai_plan",
+                "promoteToFront": true,
+                "promoteMinUrgencyPctPerHour": 25.0
+            },
+            "minimax,MiniMax-M4": {
+                "quotaSource": "minimax_plan",
+                "promoteToFront": true,
+                "promoteMinIntervalRemainingPct": 35.0,
+                "promoteMinWeeklyRemainingPct": 20.0
+            }
+        }));
+        router["quotaSources"]["zai_plan"] = json!({
+            "kind": "file_snapshot",
+            "snapshotFile": "/tmp/zai.json"
+        });
+        let config = load_test_config(router);
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+        let tiers = vec![
+            "zai,glm-5.4".to_string(),
+            "minimax,MiniMax-M4".to_string(),
+            "minimax,MiniMax-M3.1-Flash".to_string(),
+        ];
+
+        // Healthy MiniMax eligible for promotion.
+        quota.update(
+            "minimax_plan",
+            QuotaSnapshot {
+                interval_remaining_pct: Some(80.0),
+                weekly_remaining_pct: Some(50.0),
+                interval_remains_ms: Some(3_600_000),
+                weekly_remains_ms: None,
+                captured_at: Instant::now(),
+            },
+        );
+
+        // Case 1: Z.AI has 90% left with 2h remaining -> 45%/hr >= 25%/hr -> Z.AI stays first.
+        quota.update(
+            "zai_plan",
+            QuotaSnapshot {
+                interval_remaining_pct: Some(90.0),
+                weekly_remaining_pct: None,
+                interval_remains_ms: Some(7_200_000),
+                weekly_remains_ms: None,
+                captured_at: Instant::now(),
+            },
+        );
+        let (urgent_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
+        assert_eq!(
+            urgent_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "zai,glm-5.4",
+                "minimax,MiniMax-M4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+
+        // Case 2: Z.AI has 80% left with 4.5h remaining -> 17.8%/hr < 25%/hr -> MiniMax promotes ahead.
+        quota.update(
+            "zai_plan",
+            QuotaSnapshot {
+                interval_remaining_pct: Some(80.0),
+                weekly_remaining_pct: None,
+                interval_remains_ms: Some(16_200_000),
+                weekly_remains_ms: None,
+                captured_at: Instant::now(),
+            },
+        );
+        let (comfortable_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
+        assert_eq!(
+            comfortable_order
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "minimax,MiniMax-M4",
+                "zai,glm-5.4",
+                "minimax,MiniMax-M3.1-Flash"
+            ]
+        );
+
+        // Case 3: Z.AI remains_ms == 0 fails closed -> MiniMax promotes ahead.
+        quota.update(
+            "zai_plan",
+            QuotaSnapshot {
+                interval_remaining_pct: Some(90.0),
+                weekly_remaining_pct: None,
+                interval_remains_ms: Some(0),
+                weekly_remains_ms: None,
+                captured_at: Instant::now(),
+            },
+        );
+        let (zero_ms_order, _) = candidate_order_at_utc_hour(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(100),
+            12,
+        );
+        assert_eq!(
+            zero_ms_order
                 .iter()
                 .map(|(t, _)| t.as_str())
                 .collect::<Vec<_>>(),

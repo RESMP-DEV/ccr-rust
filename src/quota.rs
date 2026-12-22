@@ -477,7 +477,19 @@ async fn poll_once(
                     return None;
                 }
             };
-            let parsed = QuotaTracker::parse_minimax_remains_percent(&body);
+            let parsed = QuotaTracker::parse_minimax_remains_percent(&body).map(|mut snap| {
+                // A file snapshot is only as fresh as the file. Stamping it at
+                // read time would let a dead watcher's last payload look new on
+                // every poll, so the age comes from the file's own mtime.
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(age) = modified.elapsed() {
+                        if let Some(stamped) = Instant::now().checked_sub(age) {
+                            snap.captured_at = stamped;
+                        }
+                    }
+                }
+                snap
+            });
             if parsed.is_none() {
                 tracing::warn!(
                     source = %name,
@@ -796,6 +808,43 @@ mod tests {
                 "FIFO snapshot must be rejected as non-regular"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn file_snapshot_freshness_comes_from_the_file_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("quota.json");
+        std::fs::write(
+            &file_path,
+            serde_json::to_vec(&json!({"interval_remaining_pct": 63.0})).unwrap(),
+        )
+        .unwrap();
+        // Age the file without sleeping: the snapshot must inherit this age.
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&file_path)
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(600))
+            .unwrap();
+        drop(file);
+
+        let src = QuotaSourceConfig {
+            kind: QuotaSourceKind::FileSnapshot,
+            url: None,
+            api_key: None,
+            poll_interval_ms: 5000,
+            stale_after_ms: 60000,
+            request_timeout_ms: 1000,
+            snapshot_file: Some(file_path.to_str().unwrap().to_string()),
+        };
+        let client = reqwest::Client::new();
+        let snap = poll_once(&client, "aged_file", &src)
+            .await
+            .expect("aged file snapshot still parses");
+        assert!(
+            snap.captured_at.elapsed() >= Duration::from_secs(599),
+            "the snapshot must carry the file's age, not the read time"
+        );
     }
 
     #[test]

@@ -732,3 +732,116 @@ class ZaiQuotaWatchTests(unittest.TestCase):
         record = json.loads(lines[0])
         self.assertEqual(record["mode"], "watch")
         self.assertTrue(record["quota"]["ok"])
+
+    def test_snapshot_file_written_atomically_on_once(self) -> None:
+        snap_path = Path(self.tmp.name) / "latest.json"
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = watch.main(
+                [
+                    "--once",
+                    "--key-file",
+                    str(self.key_file),
+                    "--origin",
+                    self.origin,
+                    "--snapshot-file",
+                    str(snap_path),
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(snap_path.exists())
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        self.assertIn("interval_remaining_pct", snap)
+        self.assertGreaterEqual(snap["interval_remaining_pct"], 0.0)
+        self.assertLessEqual(snap["interval_remaining_pct"], 100.0)
+        self.assertIn("end_time", snap)
+        self.assertIsInstance(snap["end_time"], int)
+
+    def test_snapshot_picks_the_nearest_reset_window_and_names_the_other(self) -> None:
+        record = {
+            "quota": {
+                "ok": True,
+                "limits": [
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "percentage": 40.0,
+                        "next_reset_time": 2_000_000_000,
+                    },
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "percentage": 10.0,
+                        "next_reset_time": 1_000_000_000,
+                    },
+                ],
+            }
+        }
+        snap = cast(dict[str, Any], watch.extract_ccr_snapshot(record))
+        self.assertIn("interval_remaining_pct", snap)
+        self.assertEqual(snap["interval_remaining_pct"], 90.0)
+        self.assertEqual(snap["end_time"], 1_000_000_000)
+        self.assertEqual(snap["weekly_remaining_pct"], 60.0)
+        self.assertEqual(snap["weekly_end_time"], 2_000_000_000)
+        self.assertIsInstance(snap["captured_at"], int)
+
+    def test_snapshot_rejects_non_finite_quota_values(self) -> None:
+        record = {
+            "quota": {
+                "ok": True,
+                "limits": [
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "percentage": "NaN",
+                        "next_reset_time": 1.0,
+                    },
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "percentage": 20.0,
+                        "next_reset_time": "Infinity",
+                    },
+                ],
+            }
+        }
+        snap = cast(dict[str, Any], watch.extract_ccr_snapshot(record))
+        self.assertIn("interval_remaining_pct", snap)
+        self.assertEqual(snap["interval_remaining_pct"], 80.0)
+        self.assertNotIn("end_time", snap)
+        self.assertNotIn("weekly_remaining_pct", snap)
+
+    def test_snapshot_is_invalidated_when_a_poll_cannot_refresh_it(self) -> None:
+        snap_path = Path(self.tmp.name) / "latest.json"
+        snap_path.write_text('{"interval_remaining_pct": 50.0}\n', encoding="utf-8")
+        watch.publish_snapshot(str(snap_path), {"quota": {"ok": False, "limits": []}})
+        self.assertFalse(snap_path.exists())
+
+    def test_snapshot_write_failure_removes_the_temp_file(self) -> None:
+        target = Path(self.tmp.name) / "target.json"
+        with mock.patch.object(
+            watch.os, "replace", side_effect=OSError("replace failed")
+        ):
+            with self.assertRaises(OSError):
+                watch.write_snapshot_atomic(target, {"interval_remaining_pct": 1.0})
+        leftovers = [
+            path.name
+            for path in Path(self.tmp.name).iterdir()
+            if path.name.startswith(".target.json")
+        ]
+        self.assertEqual(leftovers, [])
+
+    def test_once_mode_prints_the_record_when_the_snapshot_cannot_be_written(
+        self,
+    ) -> None:
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = watch.main(
+                [
+                    "--once",
+                    "--key-file",
+                    str(self.key_file),
+                    "--origin",
+                    self.origin,
+                    "--snapshot-file",
+                    ".",
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout.getvalue().strip(), "")

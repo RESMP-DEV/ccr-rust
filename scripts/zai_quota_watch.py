@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -57,19 +58,26 @@ def redact(text: str, secret: str | None) -> str:
 
 
 def to_float(value: Any) -> float | None:
-    """Return ``value`` as a float, or None when it is absent or not numeric."""
+    """Return ``value`` as a finite float, or None when it is unusable.
+
+    A quota number that is not finite (``nan``, ``inf``, ``"Infinity"``) is
+    not a measurement: returning None makes the caller skip the entry instead
+    of publishing a fake percentage or overflowing a reset-time conversion.
+    """
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        number = float(value)
+        return number if math.isfinite(number) else None
     if isinstance(value, str):
         text = value.strip().rstrip("%")
         if not text:
             return None
         try:
-            return float(text)
+            number = float(text)
         except ValueError:
             return None
+        return number if math.isfinite(number) else None
     return None
 
 
@@ -800,6 +808,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSONL file --watch appends to (default: %(default)s)",
     )
     parser.add_argument(
+        "--snapshot-file",
+        default=None,
+        help="optional path to atomically write a ccr-rust file_snapshot JSON on each successful quota poll",
+    )
+    parser.add_argument(
         "--key-file",
         default=DEFAULT_KEY_FILE,
         help="JSON credentials file holding CCR_ZAI_API_KEY (default: %(default)s)",
@@ -822,6 +835,98 @@ def build_parser() -> argparse.ArgumentParser:
         help="model-usage window length in hours (default: %(default)s)",
     )
     return parser
+
+
+def extract_ccr_snapshot(record: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Extract a ccr-rust file_snapshot payload from a poll record.
+
+    A plan can expose more than one ``TOKENS_LIMIT`` window. The window with
+    the nearest reset horizon is the rolling interval; a later horizon is the
+    longer cap. Both are published under the keys the reader already parses,
+    so the interval fields can never be filled from the weekly window.
+    ``captured_at`` is the producer's epoch-millisecond stamp: the reader
+    ages the snapshot from the file, not from its own read time.
+    """
+    quota = record.get("quota")
+    if not isinstance(quota, Mapping) or not quota.get("ok"):
+        return None
+    limits = quota.get("limits")
+    if not isinstance(limits, Sequence):
+        return None
+    windows: list[tuple[float, float | None]] = []
+    for entry in limits:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("type") != "TOKENS_LIMIT":
+            continue
+        used_pct = to_float(entry.get("percentage"))
+        if used_pct is None:
+            continue
+        windows.append(
+            (
+                max(0.0, min(100.0, 100.0 - used_pct)),
+                to_float(entry.get("next_reset_time")),
+            )
+        )
+    if not windows:
+        return None
+    windows.sort(key=lambda window: (window[1] is None, window[1] or 0.0))
+    interval_pct, interval_reset = windows[0]
+    payload: dict[str, Any] = {
+        "interval_remaining_pct": interval_pct,
+        "captured_at": int(time.time() * 1000),
+    }
+    if interval_reset is not None and interval_reset > 0:
+        payload["end_time"] = round(interval_reset)
+    weekly_pct, weekly_reset = windows[-1]
+    if len(windows) > 1 and weekly_reset is not None and weekly_reset != interval_reset:
+        payload["weekly_remaining_pct"] = weekly_pct
+        payload["weekly_end_time"] = round(weekly_reset)
+    return payload
+
+
+def write_snapshot_atomic(snapshot_path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write a JSON snapshot file via a sibling temp file + os.replace."""
+    if not snapshot_path.name:
+        raise ValueError(f"snapshot path has no file name: {snapshot_path}")
+    snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = snapshot_path.with_name(f".{snapshot_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(
+            json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        os.replace(tmp_path, snapshot_path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def invalidate_snapshot(snapshot_path: Path) -> None:
+    """Remove a snapshot the watcher could not refresh.
+
+    A stale percentage is worse than no percentage: the reader fails closed
+    on a missing file, but would keep promoting a tier on a frozen number.
+    """
+    try:
+        snapshot_path.unlink(missing_ok=True)
+    except OSError as error:
+        print(
+            f"error: cannot remove stale snapshot {snapshot_path}: {error}",
+            file=sys.stderr,
+        )
+
+
+def publish_snapshot(snapshot_file: str, record: Mapping[str, Any]) -> None:
+    """Publish one poll's snapshot, or invalidate the previous one."""
+    snapshot_path = Path(snapshot_file)
+    snap = extract_ccr_snapshot(record)
+    if snap is None:
+        invalidate_snapshot(snapshot_path)
+        return
+    try:
+        write_snapshot_atomic(snapshot_path, snap)
+    except (OSError, ValueError) as error:
+        print(f"error: cannot write snapshot {snapshot_file}: {error}", file=sys.stderr)
 
 
 def watch_loop(monitor: ZaiMonitor, args: argparse.Namespace) -> int:
@@ -854,6 +959,8 @@ def watch_loop(monitor: ZaiMonitor, args: argparse.Namespace) -> int:
             except OSError as error:
                 print(f"error: cannot write {out_path}: {error}", file=sys.stderr)
                 return 2
+            if args.snapshot_file:
+                publish_snapshot(args.snapshot_file, record)
             if record["errors"]:
                 first = record["errors"][0]
                 print(
@@ -891,6 +998,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             previous_state=None,
             mode="once",
         )
+        if args.snapshot_file:
+            snapshot_path = Path(args.snapshot_file)
+            if not snapshot_path.name:
+                print(
+                    f"error: --snapshot-file has no file name: {args.snapshot_file}",
+                    file=sys.stderr,
+                )
+                return 2
+            snap = extract_ccr_snapshot(record)
+            if snap is None:
+                invalidate_snapshot(snapshot_path)
+            else:
+                try:
+                    write_snapshot_atomic(snapshot_path, snap)
+                except (OSError, ValueError) as error:
+                    print(
+                        f"error: cannot write snapshot {args.snapshot_file}: {error}",
+                        file=sys.stderr,
+                    )
+                    print(json.dumps(record, sort_keys=True))
+                    return 2
         print(json.dumps(record, sort_keys=True))
         return 3 if record["errors"] else 0
     return watch_loop(monitor, args)
