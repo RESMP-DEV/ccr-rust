@@ -33,6 +33,8 @@ use web_search::apply_web_search_route;
 
 mod cache_economics;
 mod compaction;
+mod dynamic_order;
+pub mod routing_telemetry;
 mod selection;
 pub mod thought_signatures;
 
@@ -58,6 +60,9 @@ pub async fn health(
             "status": "ok",
             "tiers": policy.config.backend_tiers(),
             "default": router.default,
+            "build_sha": option_env!("BUILD_SHA").unwrap_or("unknown"),
+            "config_schema_version": crate::config::CONFIG_SCHEMA_VERSION,
+            "policy_sha256": router.policy_sha256,
         }))
         .into_response()
     } else {
@@ -481,10 +486,41 @@ async fn handle_messages_scoped(
     } else {
         selection::sticky_conversation_key(&request)
     };
+    let sticky_provider = sticky_key
+        .as_deref()
+        .and_then(|key| state.sticky_sessions.preferred_provider(key));
     if let Some(key) = sticky_key.as_deref() {
         state
             .sticky_sessions
             .stable_partition(key, &mut ordered, pinned_prefix_len);
+    }
+    let dynamic_order_outcome = dynamic_order::apply_dynamic_order(
+        config,
+        &state.quota_tracker,
+        &ordered,
+        pinned_prefix_len,
+        chrono::Utc::now(),
+        workload.prompt_tokens,
+        sticky_provider.as_deref(),
+    );
+    if let Some(outcome) = dynamic_order_outcome.as_ref() {
+        ordered = outcome.ordered.clone();
+        let sticky_tier = sticky_provider.as_deref().and_then(|provider| {
+            ordered
+                .iter()
+                .find(|(tier, _)| tier.split(',').next() == Some(provider))
+                .map(|(tier, _)| tier.clone())
+        });
+        state.routing_telemetry.record_decision(
+            &ccr_request_id,
+            requested_model,
+            workload.prompt_tokens,
+            sticky_tier.as_deref(),
+            outcome.cache_bonus,
+            outcome.scored.clone(),
+            outcome.reordered,
+            chrono::Utc::now(),
+        );
     }
 
     // Detect frontend type from headers and request. OpenAI-compatible callers
@@ -539,7 +575,7 @@ async fn handle_messages_scoped(
     // and re-cascades instead of synthesizing a terminal 429/503, keeping
     // the client's request in flight so harness-level retry limits (Claude
     // Code, Codex, ...) are never reached.
-    let sweeps = config.router().retry_sweeps;
+    let sweeps = config.router().retry_sweeps.clone();
     let hold_deadline = (sweeps.max_hold_ms > 0)
         .then(|| start + std::time::Duration::from_millis(sweeps.max_hold_ms));
     // A true per-request cascade deadline. Unlike maxHoldMs, this bounds the
@@ -825,6 +861,7 @@ async fn handle_messages_scoped(
                     // rate-limit-shaped signal for terminal synthesis, not a
                     // deterministic non-rate-limit failure.
                     saw_admission_deferral = true;
+                    state.routing_telemetry.record_admission_deferred(tier);
                     saw_retryable_failure = true;
                     if !deferred_tiers.iter().any(|(existing, _)| existing == tier) {
                         deferred_tiers.push((tier.to_string(), tier_name.to_string()));
@@ -906,6 +943,9 @@ async fn handle_messages_scoped(
                             );
                         }
 
+                        state
+                            .routing_telemetry
+                            .record_outcome(&ccr_request_id, tier, true);
                         let response = record_anthropic_response_tools_from_response(
                             response,
                             telemetry_frontend,
@@ -1047,6 +1087,9 @@ async fn handle_messages_scoped(
                             "fail-mode transformer rejected the request; not retrying or cascading: {e}"
                         );
                         record_failure(tier_name, "transform_rejected");
+                        state
+                            .routing_telemetry
+                            .record_outcome(&ccr_request_id, tier, false);
                         // `on_error: "fail"` exists so a correctness-critical
                         // transform (PII redaction) is never bypassed. Retrying
                         // the same tier re-runs a deterministic failure, and
@@ -1174,6 +1217,11 @@ async fn handle_messages_scoped(
     }
 
     record_hold_wait(start.elapsed().as_secs_f64());
+    if let Some(route) = last_attempted_route.as_deref() {
+        state
+            .routing_telemetry
+            .record_outcome(&ccr_request_id, route, false);
+    }
     if (saw_rate_limit || saw_admission_deferral) && !saw_non_rate_limit_failure {
         // A terminal 429 must always carry a Retry-After: the upstream hint
         // when one was seen, otherwise at least the sweep cooldown floor so

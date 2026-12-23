@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 import unittest.mock
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,15 @@ class PolicyTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
+        # The generic fixture configs intentionally omit provider endpoints;
+        # validation of generated configs is exercised by dedicated mocked tests
+        # below, so keep the ambient PATH binary out of every other sync test.
+        self._real_validator_binary = policy.validator_binary
+        validator_patch = unittest.mock.patch.object(
+            policy, "validator_binary", return_value=None
+        )
+        validator_patch.start()
+        self.addCleanup(validator_patch.stop)
         self.policy: dict[str, Any] = {
             "version": 1,
             "routes": ["fast,x", "fast,y", "full,z", "last,k"],
@@ -477,10 +487,11 @@ class PolicyTests(unittest.TestCase):
     ) -> None:
         # 2026-12-04: MiniMax M4 is a direct-only first judgment seat (never in
         # Router.tiers). 2026-12-07: both Strata routes left the automatic
-        # chains. 2026-12-15: GLM-5.4 is the task-worker primary (GLM-first).
+        # chains. 2026-12-22 Pass 2: GLM-5.3-Flash is the task-worker primary
+        # with an explicit four-tier order.
         self.assertEqual(
             policy.MACHINE_CONSUMERS["workers.json"],
-            "zai,glm-5.4",
+            "zai,glm-5.3-flash",
         )
         self.assertEqual(
             policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES,
@@ -696,16 +707,16 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertEqual(
             policy.MACHINE_CONSUMERS["workers.json"],
-            "zai,glm-5.4",
+            "zai,glm-5.3-flash",
         )
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
 
-    def test_worker_chain_uses_m31_flash_primary_ahead_of_glm54(
+    def test_worker_chain_leads_with_glm53_flash_and_keeps_the_shared_chain(
         self,
     ) -> None:
-        # 2026-12-04: MiniMax-M3.1-Flash led the task-worker lane; since
-        # 2026-12-15 GLM-5.4 leads (GLM-first). MiniMax M4 remains a
-        # direct-only judgment seat.
+        # 2026-12-22 Pass 2: GLM-5.3-Flash leads the task-worker lane with the
+        # explicit order glm-5.3-flash -> DeepSeek-Flash -> glm-5.4 ->
+        # MiniMax-M3.1-Flash. MiniMax M4 remains a direct-only judgment seat.
         # 2026-12-07: Strata left the automatic chain. 2026-12-09: zai-alt
         # and local35 left the automatic chain too.
         self.assertEqual(
@@ -721,7 +732,16 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(
             policy.MACHINE_CONSUMERS["workers.json"],
-            "zai,glm-5.4",
+            "zai,glm-5.3-flash",
+        )
+        self.assertEqual(
+            policy.MACHINE_CONSUMER_TIERS["workers.json"],
+            (
+                "zai,glm-5.3-flash",
+                "minimax,DeepSeek-Flash",
+                "zai,glm-5.4",
+                "minimax,MiniMax-M3.1-Flash",
+            ),
         )
 
     def test_gemini_hydrogen_is_registered_but_unrouted(self) -> None:
@@ -820,9 +840,9 @@ class PolicyTests(unittest.TestCase):
                 "minimax,MiniMax-M3.1-Flash",
             ],
             "workers.json": [
-                "zai,glm-5.4",
-                "minimax,DeepSeek-Flash",
                 "zai,glm-5.3-flash",
+                "minimax,DeepSeek-Flash",
+                "zai,glm-5.4",
                 "minimax,MiniMax-M3.1-Flash",
             ],
         }
@@ -1447,7 +1467,8 @@ class PolicyTests(unittest.TestCase):
         # evidence/glm54-vision-qualification-20261123.md.
         # 2026-12-04 user direction: GLM-5.3-Flash is a real cheap route and
         # MiniMax M4 is a direct-only first judgment seat. 2026-12-06: the
-        # task-worker lane is local-first on the two B550 lanes.
+        # task-worker lane is local-first on the two B550 lanes. 2026-12-22
+        # Pass 2: workers lead with GLM-5.3-Flash and dynamic tier ordering.
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(policy.MACHINE_CONSUMERS["config-auth.json"], "zai,glm-5.4")
         self.assertEqual(policy.MACHINE_CONSUMERS["reviewers.json"], "zai,glm-5.4")
@@ -1456,7 +1477,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("zai,glm-5.3-flash", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
             policy.MACHINE_CONSUMERS["workers.json"],
-            "zai,glm-5.4",
+            "zai,glm-5.3-flash",
         )
 
     def test_glm53_is_aliased_onto_glm54_but_glm53_flash_is_real(self) -> None:
@@ -1486,7 +1507,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(policy.MACHINE_CONSUMERS[consumer], "zai,glm-5.4")
         self.assertEqual(
             policy.MACHINE_CONSUMERS["workers.json"],
-            "zai,glm-5.4",
+            "zai,glm-5.3-flash",
         )
 
     def test_glm54_aliases_replace_the_glm53_aliases(self) -> None:
@@ -1780,6 +1801,476 @@ class PolicyTests(unittest.TestCase):
             policy.ensure_binary_executes(fake)
         self.assertIn("exit 0", fake.read_text(encoding="utf-8"))
         self.assertEqual(list(self.root.glob(".fake-ccr-rust.reinode.*")), [])
+
+    def test_workers_dynamic_order_sticky_sessions_and_policy_sha256(self) -> None:
+        machine_policy = policy.default_policy()
+        expected_sha = hashlib.sha256(
+            json.dumps(machine_policy, sort_keys=True).encode()
+        ).hexdigest()
+        base_config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+            },
+        }
+        workers = policy.derive(
+            copy.deepcopy(base_config), machine_policy, "workers.json"
+        )
+        router = workers["Router"]
+        self.assertEqual(router["default"], "zai,glm-5.3-flash")
+        self.assertEqual(
+            router["tiers"],
+            [
+                "zai,glm-5.3-flash",
+                "minimax,DeepSeek-Flash",
+                "zai,glm-5.4",
+                "minimax,MiniMax-M3.1-Flash",
+            ],
+        )
+        self.assertEqual(
+            router["stickySessions"], {"enabled": True, "ttlMs": 3_600_000}
+        )
+        order = router["dynamicOrder"]
+        self.assertTrue(order["enabled"])
+        self.assertEqual(
+            sorted(order["weights"]),
+            sorted(
+                [
+                    "costExponent",
+                    "headroomWeight",
+                    "weeklyScarcityPower",
+                    "urgencyBoostWeight",
+                    "targetUrgencyPctPerHour",
+                    "burnRatePenaltyWeight",
+                    "maxBurnRatePctPerHour",
+                    "stickyBonusMax",
+                    "stickyFullTokens",
+                ]
+            ),
+        )
+        routes = [
+            "zai,glm-5.3-flash",
+            "minimax,DeepSeek-Flash",
+            "zai,glm-5.4",
+            "minimax,MiniMax-M3.1-Flash",
+        ]
+        self.assertEqual([tier["route"] for tier in order["tiers"]], routes)
+        by_route = {tier["route"]: tier for tier in order["tiers"]}
+        self.assertEqual(by_route["zai,glm-5.3-flash"]["quotaSource"], "zai")
+        self.assertEqual(by_route["zai,glm-5.3-flash"]["baseWeight"], 1.4)
+        self.assertEqual(by_route["zai,glm-5.3-flash"]["baseCost"], 0.25)
+        self.assertEqual(by_route["zai,glm-5.3-flash"]["cacheReadDiscount"], 0.80)
+        self.assertEqual(by_route["minimax,DeepSeek-Flash"]["quotaSource"], "minimax")
+        self.assertEqual(by_route["minimax,DeepSeek-Flash"]["baseWeight"], 1.2)
+        self.assertEqual(by_route["minimax,DeepSeek-Flash"]["baseCost"], 1.0)
+        self.assertEqual(by_route["zai,glm-5.4"]["quotaSource"], "zai")
+        self.assertEqual(by_route["zai,glm-5.4"]["baseWeight"], 1.0)
+        self.assertEqual(by_route["minimax,MiniMax-M3.1-Flash"]["baseWeight"], 0.6)
+        self.assertNotIn("costWindows", by_route["minimax,MiniMax-M3.1-Flash"])
+        self.assertEqual(router["policySha256"], expected_sha)
+        for consumer in machine_policy["consumers"]:
+            with self.subTest(consumer=consumer):
+                derived = policy.derive(
+                    copy.deepcopy(base_config), machine_policy, consumer
+                )
+                self.assertEqual(derived["Router"]["policySha256"], expected_sha)
+        for consumer in ("config.json", "config-auth.json", "reviewers.json"):
+            with self.subTest(consumer=consumer):
+                derived = policy.derive(
+                    copy.deepcopy(base_config), machine_policy, consumer
+                )
+                self.assertNotIn("dynamicOrder", derived["Router"])
+                self.assertNotIn("stickySessions", derived["Router"])
+
+    def test_worker_dynamic_cost_windows_are_exact_before_and_after_cutover(
+        self,
+    ) -> None:
+        machine_policy = policy.default_policy()
+        order = machine_policy["consumers"]["workers.json"]["dynamic_order"]
+        tiers = {tier["route"]: tier for tier in order["tiers"]}
+        day_names = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+        def matches(window: dict[str, Any], dt: datetime) -> bool:
+            if window.get("effectiveFromUtc"):
+                if dt < datetime.fromisoformat(
+                    window["effectiveFromUtc"].replace("Z", "+00:00")
+                ):
+                    return False
+            if window.get("effectiveUntilUtc"):
+                if dt >= datetime.fromisoformat(
+                    window["effectiveUntilUtc"].replace("Z", "+00:00")
+                ):
+                    return False
+            hour = dt.hour
+            start = window.get("startHourUtc", 0)
+            end = window.get("endHourUtc", 0)
+            all_day = window.get("allDay", False)
+            target = (
+                dt.weekday()
+                if all_day or start < end or hour >= start
+                else (dt.weekday() - 1) % 7
+            )
+            days = window.get("daysOfWeek")
+            if days and day_names[target] not in {day.lower() for day in days}:
+                return False
+            if all_day:
+                return True
+            if start == end:
+                return False
+            if start < end:
+                return start <= hour < end
+            return hour >= start or hour < end
+
+        def effective_cost(tier: dict[str, Any], dt: datetime) -> tuple[float, float]:
+            cost = tier["baseCost"]
+            multiplier = 1.0
+            for window in tier.get("costWindows", []):
+                if not matches(window, dt):
+                    continue
+                if "baseCostOverride" in window:
+                    cost = window["baseCostOverride"]
+                if "multiplier" in window:
+                    multiplier *= window["multiplier"]
+            return cost * multiplier, multiplier
+
+        # Independent oracle: peak/off-peak multipliers must appear exactly
+        # once, never squared by overlapping off-peak windows.
+        def weekday_glm_peak(dt: datetime) -> bool:
+            return dt.weekday() < 5 and 6 <= dt.hour < 10
+
+        def weekday_deepseek_peak(dt: datetime) -> bool:
+            return dt.weekday() < 5 and (1 <= dt.hour < 4 or 6 <= dt.hour < 10)
+
+        cases = (
+            (
+                "zai,glm-5.3-flash",
+                weekday_glm_peak,
+                0.25,
+                0.50,
+            ),
+            (
+                "minimax,DeepSeek-Flash",
+                weekday_deepseek_peak,
+                1.0,
+                1.0,
+            ),
+            (
+                "zai,glm-5.4",
+                weekday_glm_peak,
+                1.0,
+                1.0,
+            ),
+        )
+        for route, is_peak, base_before, base_after in cases:
+            tier = tiers[route]
+            for base_dt, base_cost in (
+                (datetime(2026, 12, 14, 0, tzinfo=timezone.utc), base_before),
+                (datetime(2026, 12, 28, 0, tzinfo=timezone.utc), base_after),
+            ):
+                for offset in range(24 * 7):
+                    dt = base_dt + timedelta(hours=offset)
+                    expected_multiplier = 1.0 if is_peak(dt) else 0.5
+                    cost, multiplier = effective_cost(tier, dt)
+                    self.assertAlmostEqual(
+                        multiplier,
+                        expected_multiplier,
+                        places=12,
+                        msg=f"{route} multiplier at {dt.isoformat()}",
+                    )
+                    self.assertAlmostEqual(
+                        cost,
+                        base_cost * expected_multiplier,
+                        places=12,
+                        msg=f"{route} effective cost at {dt.isoformat()}",
+                    )
+
+        reserve = tiers["minimax,MiniMax-M3.1-Flash"]
+        for base_dt in (
+            datetime(2026, 12, 14, 0, tzinfo=timezone.utc),
+            datetime(2026, 12, 28, 0, tzinfo=timezone.utc),
+        ):
+            for offset in range(24 * 7):
+                dt = base_dt + timedelta(hours=offset)
+                self.assertEqual(effective_cost(reserve, dt), (1.0, 1.0))
+
+        deepseek = tiers["minimax,DeepSeek-Flash"]
+        for iso, expected in (
+            ("2026-12-25T09:59:00+00:00", 1.0),  # Fri peak
+            ("2026-12-25T10:00:00+00:00", 0.5),  # continuous weekend starts
+            ("2026-12-26T02:00:00+00:00", 0.5),  # Sat 02:00 off-peak
+            ("2026-12-27T02:00:00+00:00", 0.5),  # Sun 02:00 off-peak
+            ("2026-12-28T00:59:00+00:00", 0.5),  # continuous weekend ends
+            ("2026-12-28T01:00:00+00:00", 1.0),  # Mon peak
+        ):
+            dt = datetime.fromisoformat(iso)
+            self.assertAlmostEqual(
+                effective_cost(deepseek, dt)[0],
+                expected,
+                places=12,
+                msg=iso,
+            )
+
+    def test_worker_deepseek_gate_drops_static_promotion_and_keeps_floors(
+        self,
+    ) -> None:
+        worker_gate = policy.MACHINE_CONSUMER_TIER_GATES["workers.json"][
+            "minimax,DeepSeek-Flash"
+        ]
+        for key in (
+            "promoteToFront",
+            "promoteMinIntervalRemainingPct",
+            "promoteMinWeeklyRemainingPct",
+        ):
+            self.assertNotIn(key, worker_gate)
+        self.assertEqual(worker_gate["maxPromptTokens"], 1_000_000)
+        self.assertEqual(worker_gate["minIntervalRemainingPct"], 20.0)
+        self.assertEqual(worker_gate["minWeeklyRemainingPct"], 15.0)
+        self.assertEqual(worker_gate["intervalResetTaperWindowMs"], 3_600_000)
+        self.assertEqual(worker_gate["minIntervalRemainingPctAtReset"], 10.0)
+        self.assertTrue(worker_gate["bypassOnDirect"])
+        self.assertTrue(worker_gate["bypassOnStrict"])
+        windows = worker_gate["windowOverrides"]
+        self.assertEqual(
+            [
+                (window["daysOfWeek"], window["startHourUtc"], window["endHourUtc"])
+                for window in windows
+            ],
+            [
+                (["mon", "tue", "wed", "thu"], 10, 1),
+                (["mon", "tue", "wed", "thu", "fri"], 4, 6),
+                (["sat", "sun"], 0, 12),
+                (["sat", "sun"], 12, 0),
+                (["mon"], 0, 1),
+                (["fri"], 10, 0),
+            ],
+        )
+        for window in windows:
+            with self.subTest(window=window):
+                self.assertEqual(window["minIntervalRemainingPct"], 10.0)
+                self.assertEqual(window["minWeeklyRemainingPct"], 10.0)
+                for key in (
+                    "promoteToFront",
+                    "promoteMinIntervalRemainingPct",
+                    "promoteMinWeeklyRemainingPct",
+                ):
+                    self.assertNotIn(key, window)
+
+        # Main/auth keep the static off-peak 15%/15% promotion because they do
+        # not run dynamicOrder.
+        shared = policy._MINIMAX_DEEPSEEK_FLASH_TIER_GATE
+        self.assertTrue(shared["promoteToFront"])
+        self.assertEqual(shared["promoteMinIntervalRemainingPct"], 60.0)
+        self.assertEqual(shared["promoteMinWeeklyRemainingPct"], 20.0)
+        for window in shared["windowOverrides"]:
+            self.assertEqual(window["promoteMinIntervalRemainingPct"], 15.0)
+            self.assertEqual(window["promoteMinWeeklyRemainingPct"], 15.0)
+            self.assertNotIn("daysOfWeek", window)
+        self.assertEqual(
+            policy.MACHINE_CONSUMER_TIER_GATES["config.json"]["minimax,DeepSeek-Flash"],
+            shared,
+        )
+
+    def test_explicit_consumer_tiers_must_preserve_the_route_set(self) -> None:
+        custom = copy.deepcopy(self.policy)
+        custom["consumers"]["worker.json"]["tiers"] = ["fast,x", "last,k"]
+        with self.assertRaisesRegex(ValueError, "explicit tiers must reorder"):
+            policy.derive(copy.deepcopy(self.config), custom, "worker.json")
+        custom["consumers"]["worker.json"]["tiers"] = [
+            "fast,x",
+            "fast,x",
+            "full,z",
+            "last,k",
+        ]
+        with self.assertRaisesRegex(ValueError, "duplicate explicit tiers"):
+            policy.derive(copy.deepcopy(self.config), custom, "worker.json")
+        custom["consumers"]["worker.json"]["tiers"] = [
+            "fast,x",
+            "full,z",
+            "last,k",
+            "fast,y",
+        ]
+        derived = policy.derive(copy.deepcopy(self.config), custom, "worker.json")
+        self.assertEqual(
+            derived["Router"]["tiers"],
+            ["fast,x", "full,z", "last,k", "fast,y"],
+        )
+
+    def test_validator_binary_prefers_ccr_rust_bin(self) -> None:
+        fake = self.root / "ccr-rust"
+        fake.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake.chmod(0o755)
+        with (
+            unittest.mock.patch.object(
+                policy, "validator_binary", self._real_validator_binary
+            ),
+            unittest.mock.patch.dict(os.environ, {"CCR_RUST_BIN": str(fake)}),
+        ):
+            self.assertEqual(policy.validator_binary(), str(fake))
+        with (
+            unittest.mock.patch.object(
+                policy, "validator_binary", self._real_validator_binary
+            ),
+            unittest.mock.patch.dict(os.environ, {"CCR_RUST_BIN": "missing-ccr-rust"}),
+            unittest.mock.patch.object(policy.shutil, "which", return_value=None),
+        ):
+            self.assertIsNone(policy.validator_binary())
+
+    def test_sync_validates_generated_configs_with_ccr_rust(self) -> None:
+        fake = self.root / "ccr-rust"
+        fake.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake.chmod(0o755)
+        completed = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="valid\n", stderr=""
+        )
+        with (
+            unittest.mock.patch.object(
+                policy, "validator_binary", return_value=str(fake)
+            ),
+            unittest.mock.patch.object(
+                policy.subprocess, "run", return_value=completed
+            ) as run,
+        ):
+            result = policy.sync(self.root)
+        self.assertEqual(
+            result["validation"],
+            {name: "valid" for name in self.policy["consumers"]},
+        )
+        self.assertEqual(run.call_count, len(self.policy["consumers"]))
+        for call in run.call_args_list:
+            argv = call.args[0]
+            self.assertEqual(argv[0], str(fake))
+            self.assertEqual(argv[1], "--config")
+            self.assertTrue(argv[2].endswith(".json"))
+            self.assertEqual(argv[3], "validate")
+            self.assertEqual(
+                call.kwargs["env"]["CCR_ALLOW_UNEXPANDED_CREDENTIALS"], "true"
+            )
+
+    def test_sync_fails_closed_when_validator_rejects_a_config(self) -> None:
+        before = {
+            name: (self.root / name).read_text(encoding="utf-8")
+            for name in self.policy["consumers"]
+        }
+        rejected = subprocess.CompletedProcess(
+            args=[],
+            returncode=1,
+            stdout="",
+            stderr="unknown field Router.bogus",
+        )
+        with (
+            unittest.mock.patch.object(
+                policy, "validator_binary", return_value="/fake/ccr-rust"
+            ),
+            unittest.mock.patch.object(policy.subprocess, "run", return_value=rejected),
+        ):
+            with self.assertRaisesRegex(ValueError, "ccr-rust validate rejected"):
+                policy.sync(self.root)
+        for name, text in before.items():
+            self.assertEqual((self.root / name).read_text(encoding="utf-8"), text)
+
+    def test_sync_records_validator_unavailable_without_failing(self) -> None:
+        with unittest.mock.patch.object(policy, "validator_binary", return_value=None):
+            result = policy.sync(self.root)
+        self.assertEqual(
+            result["validation"],
+            {name: "validator_unavailable" for name in self.policy["consumers"]},
+        )
+
+    def test_sync_attests_live_health_policy_sha256(self) -> None:
+        class Response:
+            def __init__(self, payload: bytes) -> None:
+                self.payload = payload
+
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self.payload
+
+        digest = hashlib.sha256(
+            json.dumps(self.policy, sort_keys=True).encode()
+        ).hexdigest()
+        ports = {"worker.json": 1111, "interactive.json": 2222}
+        with (
+            unittest.mock.patch.object(policy, "validator_binary", return_value=None),
+            unittest.mock.patch.dict(policy.MACHINE_CONSUMER_PORTS, ports),
+            unittest.mock.patch(
+                "urllib.request.urlopen",
+                return_value=Response(
+                    json.dumps({"status": "ok", "policy_sha256": digest}).encode()
+                ),
+            ) as urlopen,
+        ):
+            result = policy.sync(self.root, check=True)
+        self.assertEqual(
+            result["health"],
+            {"worker.json": "match", "interactive.json": "match"},
+        )
+        self.assertEqual(urlopen.call_count, 2)
+        for call in urlopen.call_args_list:
+            self.assertIn("/health?details=1", call.args[0])
+            self.assertEqual(call.kwargs["timeout"], policy.HEALTH_TIMEOUT_SECONDS)
+        self.assertEqual(
+            result["health_detail"]["worker.json"]["policy_sha256"], digest
+        )
+
+    def test_sync_reports_unreachable_mismatched_and_unregistered_health(
+        self,
+    ) -> None:
+        class Response:
+            def __init__(self, payload: bytes) -> None:
+                self.payload = payload
+
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self.payload
+
+        ports = {"worker.json": 1111, "interactive.json": 2222}
+        with (
+            unittest.mock.patch.object(policy, "validator_binary", return_value=None),
+            unittest.mock.patch.dict(policy.MACHINE_CONSUMER_PORTS, ports),
+            unittest.mock.patch(
+                "urllib.request.urlopen", side_effect=OSError("connection refused")
+            ),
+        ):
+            unreachable = policy.sync(self.root, check=True)
+        self.assertEqual(
+            unreachable["health"],
+            {"worker.json": "unreachable", "interactive.json": "unreachable"},
+        )
+
+        stale = Response(
+            json.dumps({"status": "ok", "policy_sha256": "0" * 64}).encode()
+        )
+        with (
+            unittest.mock.patch.object(policy, "validator_binary", return_value=None),
+            unittest.mock.patch.dict(policy.MACHINE_CONSUMER_PORTS, ports),
+            unittest.mock.patch("urllib.request.urlopen", return_value=stale),
+        ):
+            mismatch = policy.sync(self.root, check=True)
+        self.assertEqual(
+            mismatch["health"],
+            {"worker.json": "mismatch", "interactive.json": "mismatch"},
+        )
+
+        with unittest.mock.patch.object(policy, "validator_binary", return_value=None):
+            not_checked = policy.sync(self.root, check=True)
+        self.assertEqual(
+            not_checked["health"],
+            {
+                "worker.json": "not_checked",
+                "interactive.json": "not_checked",
+            },
+        )
 
 
 if __name__ == "__main__":

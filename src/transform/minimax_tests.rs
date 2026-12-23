@@ -31,6 +31,35 @@ fn test_transform_request_m31_uses_native_thinking_and_canonical_model() {
 }
 
 #[test]
+fn test_transform_request_m3_normalizes_disabled_thinking_to_adaptive() {
+    let transformer = MinimaxTransformer;
+    let request = json!({
+        "model": "MiniMax-M3.1-Flash",
+        "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": "Hello"}]
+    });
+
+    let transformed = transformer.transform_request(request).unwrap();
+    assert_eq!(transformed["thinking"], json!({"type": "adaptive"}));
+    assert_ne!(transformed["thinking"]["type"], "disabled");
+}
+
+#[test]
+fn test_transform_request_m3_strips_rejected_none_effort_spellings() {
+    let transformer = MinimaxTransformer;
+    let request = json!({
+        "model": "MiniMax-M3.1-Flash",
+        "reasoning_effort": "none",
+        "output_config": {"effort": "none", "other": true},
+        "messages": [{"role": "user", "content": "Hello"}]
+    });
+
+    let transformed = transformer.transform_request(request).unwrap();
+    assert_eq!(transformed["reasoning_effort"], "low");
+    assert!(transformed["output_config"].get("effort").is_none());
+}
+
+#[test]
 fn test_transform_request_sanitizes_malformed_assistant_history() {
     let transformer = MinimaxTransformer;
     let user_content = r#"Keep this literal <tool_call> example and quotes: ""."#;

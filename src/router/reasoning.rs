@@ -16,8 +16,9 @@ use crate::metrics::{record_reasoning_policy_change, record_reasoning_policy_eva
 use crate::quota::QuotaTracker;
 
 use super::compaction::CompactionKind;
-use super::selection::{current_utc_hour, fresh_snapshot, RequestWorkload};
+use super::selection::{fresh_snapshot, RequestWorkload};
 use super::types::{AnthropicRequest, InboundPassthrough};
+use chrono::{Datelike, Timelike};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ReasoningContext<'a> {
@@ -298,6 +299,56 @@ fn ensure_object_mut<'a>(
     entry.as_object_mut().expect("ensured JSON object")
 }
 
+fn is_minimax_m3_attempt(provider: &Provider, body: &Value) -> bool {
+    crate::transform::minimax::is_minimax_provider_name(&provider.name, &provider.api_base_url)
+        && body
+            .get("model")
+            .and_then(Value::as_str)
+            .is_some_and(crate::transform::minimax::is_m3_model)
+}
+
+/// MiniMax M3 rejects `thinking.type: disabled` and reasoning effort `none`
+/// with HTTP 400 error 2013. Keep adaptive thinking and clamp any disabled
+/// effort to `low`.
+fn normalize_minimax_m3_reasoning(obj: &mut Map<String, Value>) -> bool {
+    let mut changed = false;
+    let thinking_disabled = obj.get("thinking").is_none_or(is_thinking_disabled);
+    if thinking_disabled {
+        obj.insert("thinking".to_string(), json!({ "type": "adaptive" }));
+        changed = true;
+    }
+
+    let clamp_none = |obj: &mut Map<String, Value>, key: &str| {
+        if obj
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|effort| effort.eq_ignore_ascii_case("none"))
+        {
+            obj.insert(key.to_string(), Value::String("low".to_string()));
+            true
+        } else {
+            false
+        }
+    };
+
+    changed |= clamp_none(obj, "reasoning_effort");
+    if let Some(reasoning) = obj.get_mut("reasoning").and_then(Value::as_object_mut) {
+        changed |= clamp_none(reasoning, "effort");
+    }
+    if let Some(output_config) = obj.get_mut("output_config").and_then(Value::as_object_mut) {
+        changed |= clamp_none(output_config, "effort");
+    }
+    changed
+}
+
+fn sanitize_minimax_m3_body(provider: &Provider, body: &mut Value) -> bool {
+    if !is_minimax_m3_attempt(provider, body) {
+        return false;
+    }
+    body.as_object_mut()
+        .is_some_and(normalize_minimax_m3_reasoning)
+}
+
 pub(super) fn apply_reasoning_policy(
     provider: &Provider,
     tier: &str,
@@ -316,8 +367,9 @@ pub(super) fn apply_reasoning_policy(
             attempt_label(ctx.attempt_index, ctx.is_hedge),
             ctx.compaction.as_label(),
         );
-        return false;
+        return sanitize_minimax_m3_body(provider, body);
     }
+    let minimax_m3 = is_minimax_m3_attempt(provider, body);
     let Some(obj) = body.as_object_mut() else {
         record_reasoning_policy_evaluation(
             tier,
@@ -331,6 +383,9 @@ pub(super) fn apply_reasoning_policy(
         );
         return false;
     };
+    if minimax_m3 {
+        normalize_minimax_m3_reasoning(obj);
+    }
 
     let (skip_client_unknown, client_known) = match client_requested {
         ClientEffort::Absent => (false, None),
@@ -357,6 +412,11 @@ pub(super) fn apply_reasoning_policy(
             if !skip_effort {
                 requested_effort = client_known;
                 if let Some((eff, why)) = resolve_target_effort(requested_effort, ctx) {
+                    let eff = if minimax_m3 && eff == ReasoningEffort::None {
+                        ReasoningEffort::Low
+                    } else {
+                        eff
+                    };
                     let wire =
                         eff.as_openai_str(super::dispatch::is_gemini_openai_endpoint(provider));
                     obj.insert(
@@ -373,7 +433,7 @@ pub(super) fn apply_reasoning_policy(
                 && obj.get("thinking").is_some_and(Value::is_object)
             {
                 let target_effort = effective_effort.or(requested_effort);
-                if target_effort == Some(ReasoningEffort::None) {
+                if target_effort == Some(ReasoningEffort::None) && !minimax_m3 {
                     let disabled = json!({ "type": "disabled" });
                     if obj.get("thinking") != Some(&disabled) {
                         obj.insert("thinking".to_string(), disabled);
@@ -388,6 +448,11 @@ pub(super) fn apply_reasoning_policy(
             if !skip_effort {
                 requested_effort = client_known;
                 if let Some((eff, why)) = resolve_target_effort(requested_effort, ctx) {
+                    let eff = if minimax_m3 && eff == ReasoningEffort::None {
+                        ReasoningEffort::Low
+                    } else {
+                        eff
+                    };
                     let reasoning_obj = ensure_object_mut(obj, "reasoning");
                     reasoning_obj.insert(
                         "effort".to_string(),
@@ -408,7 +473,10 @@ pub(super) fn apply_reasoning_policy(
                     requested_effort = Some(ReasoningEffort::None);
                 }
                 if let Some((eff, why)) = resolve_target_effort(requested_effort, ctx) {
-                    if eff == ReasoningEffort::None && !provider.force_adaptive_thinking {
+                    if eff == ReasoningEffort::None
+                        && !provider.force_adaptive_thinking
+                        && !minimax_m3
+                    {
                         obj.insert("thinking".to_string(), json!({ "type": "disabled" }));
                         if let Some(Value::Object(oc_obj)) = obj.get_mut("output_config") {
                             oc_obj.remove("effort");
@@ -419,7 +487,17 @@ pub(super) fn apply_reasoning_policy(
                         effective_effort = Some(eff);
                         reason = Some(why);
                         effort_changed = true;
-                    } else if let Some(wire) = eff.as_anthropic_str() {
+                    } else if minimax_m3 && eff == ReasoningEffort::None {
+                        obj.insert("thinking".to_string(), json!({ "type": "adaptive" }));
+                        let oc_obj = ensure_object_mut(obj, "output_config");
+                        oc_obj.insert("effort".to_string(), Value::String("low".to_string()));
+                        effective_effort = Some(ReasoningEffort::Low);
+                        reason = Some(why);
+                        effort_changed = true;
+                    } else if let Some(wire) = eff
+                        .as_anthropic_str()
+                        .or_else(|| (minimax_m3 && eff == ReasoningEffort::None).then_some("low"))
+                    {
                         let oc_obj = ensure_object_mut(obj, "output_config");
                         oc_obj.insert("effort".to_string(), Value::String(wire.to_string()));
                         effective_effort = Some(eff);
@@ -528,9 +606,10 @@ pub(super) fn modulate_attempt_request(
             attempt,
             request_kind,
         );
-        return false;
+        return sanitize_minimax_m3_body(provider, body);
     };
-    let eff = gate.effective_at_utc_hour(current_utc_hour());
+    let now = chrono::Utc::now();
+    let eff = gate.effective_at_utc_datetime(now.weekday(), u8::try_from(now.hour()).unwrap_or(0));
     let Some(policy) = eff.reasoning_policy.as_ref() else {
         record_reasoning_policy_evaluation(
             tier,
@@ -542,7 +621,7 @@ pub(super) fn modulate_attempt_request(
             attempt,
             request_kind,
         );
-        return false;
+        return sanitize_minimax_m3_body(provider, body);
     };
     if is_strict && policy.bypass_on_strict {
         record_reasoning_policy_evaluation(
@@ -555,7 +634,7 @@ pub(super) fn modulate_attempt_request(
             attempt,
             request_kind,
         );
-        return false;
+        return sanitize_minimax_m3_body(provider, body);
     }
     let interval_remaining_pct = if policy.quota_low_interval_pct.is_some() {
         fresh_snapshot(config, quota_tracker, eff.quota_source)

@@ -195,7 +195,18 @@ SOURCE_ROOT = ROOT / "src"
 # scanning (config/env_refs.rs), doctor verdict and tier-order handling
 # (doctor.rs), and client-key header assertions (main_tests.rs).
 # Measured total 68341; no hotspot ceilings changed.
-TOTAL_CEILING = 68_341
+# Re-pinned 2026-12-22 for Pass 1A dynamic routing and telemetry: the
+# dynamic_order config module, strict dotted-path unknown-key validation,
+# weekday-aware tier-gate windows, bounded quota burn-rate telemetry, the
+# MiniMax M3 reasoning fix, and their unit tests. Measured total 69614;
+# config/mod.rs remains at its 1172-line hotspot ceiling.
+# Re-pinned 2026-12-22 for Pass 1B dynamic routing telemetry: the Pass 1B
+# dynamic-order config schema and dotted-path validation, the deterministic
+# utilization- and peak/off-peak-aware scorer (router/dynamic_order.rs), the
+# bounded routing-decision ring buffer and /v1/routing/state handler
+# (router/routing_telemetry.rs), and their unit tests. Measured total 71415;
+# no hotspot ceilings changed.
+TOTAL_CEILING = 71_422
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is

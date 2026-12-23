@@ -323,6 +323,19 @@ impl AdmissionTracker {
     pub fn record_rejection(&self, key: &str) {
         self.state(key, None, None).record_rejection(key);
     }
+
+    /// Current in-flight count and AIMD limit for `key`, or `None` when the
+    /// route has never been configured or used. Read-only: unlike
+    /// [`Self::at_capacity`], this never installs default state.
+    pub fn inflight_and_limit(&self, key: &str) -> Option<(usize, usize)> {
+        let tiers = self.tiers.lock().expect("admission state lock");
+        tiers.get(key).map(|state| {
+            (
+                usize::try_from(state.inflight.load(Ordering::Acquire)).unwrap_or(usize::MAX),
+                usize::try_from(state.limit.load(Ordering::Acquire)).unwrap_or(usize::MAX),
+            )
+        })
+    }
 }
 
 #[cfg(test)]

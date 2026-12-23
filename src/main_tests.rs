@@ -37,13 +37,62 @@ fn app(authenticated: bool) -> (Router, tempfile::TempDir) {
 }
 
 #[tokio::test]
+async fn health_details_adds_build_schema_and_policy_metadata() {
+    let (router, _directory) = app(false);
+    let plain_router = router.clone();
+    let response = router
+        .oneshot(
+            Request::get("/health?details=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["status"], "ok");
+    assert!(json["build_sha"].is_string());
+    assert_eq!(json["config_schema_version"], 1);
+    assert!(json.get("policy_sha256").is_some());
+
+    let plain = plain_router
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(plain.status(), StatusCode::OK);
+    let plain_body = axum::body::to_bytes(plain.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(plain_body.as_ref(), b"ok");
+}
+
+#[tokio::test]
 async fn local_listener_remains_unauthenticated_and_auth_listener_gates_api() {
     let (local_router, _local_dir) = app(false);
     let local = local_router
+        .clone()
         .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(local.status(), StatusCode::OK);
+    let local_routing = local_router
+        .oneshot(
+            Request::get("/v1/routing/state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(local_routing.status(), StatusCode::OK);
+    let routing_body = axum::body::to_bytes(local_routing.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let routing_json: serde_json::Value = serde_json::from_slice(&routing_body).unwrap();
+    assert!(routing_json.get("live_tier_scores").is_some());
+    assert_eq!(routing_json["config_schema_version"], 1);
 
     let (auth_router, _auth_dir) = app(true);
     let authenticated = auth_router
@@ -52,6 +101,16 @@ async fn local_listener_remains_unauthenticated_and_auth_listener_gates_api() {
         .await
         .unwrap();
     assert_eq!(authenticated.status(), StatusCode::UNAUTHORIZED);
+    let authenticated_routing = auth_router
+        .clone()
+        .oneshot(
+            Request::get("/v1/routing/state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authenticated_routing.status(), StatusCode::UNAUTHORIZED);
 
     let admin_reload = auth_router
         .oneshot(

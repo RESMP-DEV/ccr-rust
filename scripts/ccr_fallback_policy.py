@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -47,14 +48,25 @@ MACHINE_DEFAULT_FIRST_EVENT_TIMEOUT_MS = 120_000
 # the profile boundary instead of running past it.
 MACHINE_REQUEST_DEADLINE_MS = 1_800_000
 
+# Registered listener ports for the four machine consumers. Live
+# /health?details=1 attestation uses these; a consumer without a registered
+# port reports "not_checked" instead of probing an arbitrary port.
+MACHINE_CONSUMER_PORTS: dict[str, int] = {
+    "config.json": 3456,
+    "config-auth.json": 3461,
+    "workers.json": 3457,
+    "reviewers.json": 3458,
+}
+HEALTH_TIMEOUT_SECONDS = 1.5
+VALIDATOR_TIMEOUT_SECONDS = 30.0
+
 MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # 2026-12-04 user direction: MiniMax M4 is a direct-only first judgment
     # seat (kept out of Router.tiers so parallel workers and long-context main
     # loops do not burn the ~$3.20/5h Token Plan M4 budget). MiniMax-M3.1-Flash
-    # returns as the scoped-worker primary and flat-rate cloud tier (~15-17x
-    # more tokens per unit of MiniMax quota than M4), ahead of GLM-5.4;
-    # GLM-5.3-Flash sits ahead of M3.1-Flash for main/auth/OCR overflow and
-    # right behind M3.1-Flash on workers.
+    # is the flat-rate cloud tier (~15-17x more tokens per unit of MiniMax
+    # quota than M4) behind GLM-5.4; GLM-5.3-Flash sits ahead of M3.1-Flash
+    # for main/auth/OCR overflow and leads the workers lane.
     # 2026-12-09: the two dead seats left the chain. `zai-alt,glm-5.4` and
     # `local35,/Users/kearm/models/Qwen4-35B-A3B-MLX-GPTQ-MXFP4` are now
     # registered-not-routed; MACHINE_REGISTERED_NOT_ROUTED records the exact
@@ -80,8 +92,8 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # and nothing is scheduled for removal. This comment records a review date
     # only and changes no route, pin, provider definition, or behavior.
     "zai,glm-5.3-flash",
-    # 2026-12-04 user direction: MiniMax-M3.1-Flash returns as the flat-rate
-    # task-worker primary and shared cloud fallback ahead of GLM-5.4, leaving
+    # 2026-12-04 user direction: MiniMax-M3.1-Flash is the flat-rate
+    # task-worker fallback and shared cloud tier behind GLM-5.4, leaving
     # ~80% of each MiniMax 5-hour window open for explicit MiniMax-M4 judgment
     # calls while preserving Z.AI quota for main and hard-worker escalations.
     "minimax,MiniMax-M3.1-Flash",
@@ -150,11 +162,12 @@ MACHINE_CONSUMERS: dict[str, str] = {
     # stays a direct-only first judgment seat below.
     "config.json": "zai,glm-5.4",
     "config-auth.json": "zai,glm-5.4",
-    # 2026-12-15 user direction: the task-worker lane is GLM-first. GLM-5.4
-    # leads, GLM-5.3-Flash and MiniMax-M3.1-Flash follow as overflow. The
-    # B550 Strata lanes (local-first on 2026-12-06) are registered-not-routed
-    # and are not in the automatic chain.
-    "workers.json": "zai,glm-5.4",
+    # 2026-12-22 Pass 2: the task-worker lane is GLM-5.3-Flash-first with an
+    # exact four-tier order (zai,glm-5.3-flash -> minimax,DeepSeek-Flash ->
+    # zai,glm-5.4 -> minimax,MiniMax-M3.1-Flash), dynamic tier ordering, and
+    # sticky sessions. The B550 Strata lanes (local-first on 2026-12-06) are
+    # registered-not-routed and are not in the automatic chain.
+    "workers.json": "zai,glm-5.3-flash",
     # The reviewers lane keeps its distinct code-review route, but that route
     # is no longer the default: the lane now defaults to GLM-5.4 and the
     # OpenRouter pin moves to a direct-only seat below. SenseNova is not
@@ -178,6 +191,192 @@ MACHINE_CONSUMER_ADDITIONAL_ROUTES: dict[str, tuple[str, ...]] = {
         "minimax,MiniMax-M4",
     ),
     "workers.json": ("minimax,DeepSeek-Flash",),
+}
+# 2026-12-22 Pass 2: workers.json uses an explicit tier order instead of the
+# derive() candidate order. The route set is identical to the configured
+# primary + additional + shared-chain set, but GLM-5.4 now sits ahead of the
+# M3.1-Flash reserve fallback. derive() rejects an explicit list that adds or
+# drops a route, so this cannot silently widen or narrow the worker chain.
+MACHINE_CONSUMER_TIERS: dict[str, tuple[str, ...]] = {
+    "workers.json": (
+        "zai,glm-5.3-flash",
+        "minimax,DeepSeek-Flash",
+        "zai,glm-5.4",
+        "minimax,MiniMax-M3.1-Flash",
+    ),
+}
+# 2026-12-22 Pass 2: worker conversations stay on their last successful
+# provider family for one hour while eligible. Other consumers keep whatever
+# their on-disk config already carries; the policy does not touch them.
+MACHINE_CONSUMER_STICKY_SESSIONS: dict[str, dict[str, Any]] = {
+    "workers.json": {"enabled": True, "ttlMs": 3_600_000},
+}
+# 2026-12-22 Pass 2: dynamic tier ordering for the worker lane. The scorer
+# multiplies the multiplier of every matching cost window and applies the last
+# matching baseCostOverride, so the schedule below is partitioned into
+# non-overlapping windows. In particular, the Friday 10:00Z off-peak window
+# ends at 24:00Z instead of wrapping through Saturday 06:00Z: the Saturday
+# 00:00-06:00Z tail is already covered by the weekend all-day window, and
+# matching both would multiply 0.5 twice (0.25) in effective_cost_at.
+MACHINE_CONSUMER_DYNAMIC_ORDER: dict[str, dict[str, Any]] = {
+    "workers.json": {
+        "enabled": True,
+        "weights": {
+            "costExponent": 1.0,
+            "headroomWeight": 1.0,
+            "weeklyScarcityPower": 1.0,
+            "urgencyBoostWeight": 0.5,
+            "targetUrgencyPctPerHour": 20.0,
+            "burnRatePenaltyWeight": 0.5,
+            "maxBurnRatePctPerHour": 50.0,
+            "stickyBonusMax": 0.35,
+            "stickyFullTokens": 150_000.0,
+        },
+        "tiers": [
+            {
+                "route": "zai,glm-5.3-flash",
+                "quotaSource": "zai",
+                "baseWeight": 1.4,
+                "baseCost": 0.25,
+                "cacheReadDiscount": 0.80,
+                "costWindows": [
+                    {
+                        "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"],
+                        "startHourUtc": 6,
+                        "endHourUtc": 10,
+                        "multiplier": 1.0,
+                    },
+                    {
+                        "daysOfWeek": ["mon", "tue", "wed", "thu"],
+                        "startHourUtc": 10,
+                        "endHourUtc": 6,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["fri"],
+                        "startHourUtc": 10,
+                        "endHourUtc": 0,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["sat", "sun"],
+                        "allDay": True,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["mon"],
+                        "startHourUtc": 0,
+                        "endHourUtc": 6,
+                        "multiplier": 0.5,
+                    },
+                    # One all-day date-effective window raises the base cost
+                    # for peak and off-peak after 2026-12-24T00:00:00Z. It
+                    # carries no multiplier, so the schedule windows above
+                    # still contribute exactly one 1.0 or 0.5 factor.
+                    {
+                        "allDay": True,
+                        "effectiveFromUtc": "2026-12-24T00:00:00Z",
+                        "baseCostOverride": 0.50,
+                    },
+                ],
+            },
+            {
+                "route": "minimax,DeepSeek-Flash",
+                "quotaSource": "minimax",
+                "baseWeight": 1.2,
+                "baseCost": 1.0,
+                "cacheReadDiscount": 0.80,
+                "costWindows": [
+                    {
+                        "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"],
+                        "startHourUtc": 1,
+                        "endHourUtc": 4,
+                        "multiplier": 1.0,
+                    },
+                    {
+                        "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"],
+                        "startHourUtc": 4,
+                        "endHourUtc": 6,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"],
+                        "startHourUtc": 6,
+                        "endHourUtc": 10,
+                        "multiplier": 1.0,
+                    },
+                    {
+                        "daysOfWeek": ["mon", "tue", "wed", "thu"],
+                        "startHourUtc": 10,
+                        "endHourUtc": 1,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["fri"],
+                        "startHourUtc": 10,
+                        "endHourUtc": 0,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["sat", "sun"],
+                        "allDay": True,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["mon"],
+                        "startHourUtc": 0,
+                        "endHourUtc": 1,
+                        "multiplier": 0.5,
+                    },
+                ],
+            },
+            {
+                "route": "zai,glm-5.4",
+                "quotaSource": "zai",
+                "baseWeight": 1.0,
+                "baseCost": 1.0,
+                "cacheReadDiscount": 0.80,
+                "costWindows": [
+                    {
+                        "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"],
+                        "startHourUtc": 6,
+                        "endHourUtc": 10,
+                        "multiplier": 1.0,
+                    },
+                    {
+                        "daysOfWeek": ["mon", "tue", "wed", "thu"],
+                        "startHourUtc": 10,
+                        "endHourUtc": 6,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["fri"],
+                        "startHourUtc": 10,
+                        "endHourUtc": 0,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["sat", "sun"],
+                        "allDay": True,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["mon"],
+                        "startHourUtc": 0,
+                        "endHourUtc": 6,
+                        "multiplier": 0.5,
+                    },
+                ],
+            },
+            {
+                "route": "minimax,MiniMax-M3.1-Flash",
+                "quotaSource": "minimax",
+                "baseWeight": 0.6,
+                "baseCost": 1.0,
+                "cacheReadDiscount": 0.80,
+            },
+        ],
+    }
 }
 MACHINE_QUOTA_SOURCES: dict[str, dict[str, Any]] = {
     "minimax": {
@@ -584,6 +783,55 @@ _MINIMAX_DEEPSEEK_FLASH_TIER_GATE: dict[str, Any] = {
         },
     ],
 }
+# 2026-12-22 Pass 2: workers.json runs the dynamic tier scorer, so its
+# DeepSeek-Flash gate keeps the reserve floors (20% interval / 15% weekly on
+# peak, 10% / 10% off-peak, the 1M-token model-context prompt ceiling, and
+# the reset taper) but drops the static promoteToFront promotion and its
+# 15% / 15% off-peak thresholds. Promotion is now owned by Router.dynamicOrder
+# across every worker tier instead of being pinned by one gate. The off-peak
+# window overrides also carry daysOfWeek so weekday peak hours keep the base
+# floors while the continuous Friday 10:00Z -> Monday 01:00Z weekend off-peak
+# keeps the lower floors.
+_MINIMAX_DEEPSEEK_FLASH_WORKER_TIER_GATE: dict[str, Any] = copy.deepcopy(
+    _MINIMAX_DEEPSEEK_FLASH_TIER_GATE
+)
+for _promotion_key in (
+    "promoteToFront",
+    "promoteMinIntervalRemainingPct",
+    "promoteMinWeeklyRemainingPct",
+):
+    _MINIMAX_DEEPSEEK_FLASH_WORKER_TIER_GATE.pop(_promotion_key, None)
+_WORKER_DEEPSEEK_WINDOWS = _MINIMAX_DEEPSEEK_FLASH_WORKER_TIER_GATE["windowOverrides"]
+for _window in _WORKER_DEEPSEEK_WINDOWS:
+    for _promotion_key in (
+        "promoteMinIntervalRemainingPct",
+        "promoteMinWeeklyRemainingPct",
+    ):
+        _window.pop(_promotion_key, None)
+    if _window["startHourUtc"] == 10:
+        # Monday 10:00Z through Friday 01:00Z. Ending at 24:00Z on Friday
+        # (the separate window below) keeps Saturday 00:00-01:00Z out of this
+        # wrap, so it does not overlap the weekend window and the validator's
+        # non-overlap check stays satisfied.
+        _window["daysOfWeek"] = ["mon", "tue", "wed", "thu"]
+    else:
+        _window["daysOfWeek"] = ["mon", "tue", "wed", "thu", "fri"]
+for _start, _end in ((0, 12), (12, 0)):
+    _weekend = copy.deepcopy(_WORKER_DEEPSEEK_WINDOWS[0])
+    _weekend["daysOfWeek"] = ["sat", "sun"]
+    _weekend["startHourUtc"] = _start
+    _weekend["endHourUtc"] = _end
+    _WORKER_DEEPSEEK_WINDOWS.append(_weekend)
+_monday_tail = copy.deepcopy(_WORKER_DEEPSEEK_WINDOWS[0])
+_monday_tail["daysOfWeek"] = ["mon"]
+_monday_tail["startHourUtc"] = 0
+_monday_tail["endHourUtc"] = 1
+_WORKER_DEEPSEEK_WINDOWS.append(_monday_tail)
+_friday_day = copy.deepcopy(_WORKER_DEEPSEEK_WINDOWS[0])
+_friday_day["daysOfWeek"] = ["fri"]
+_friday_day["startHourUtc"] = 10
+_friday_day["endHourUtc"] = 0
+_WORKER_DEEPSEEK_WINDOWS.append(_friday_day)
 MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
     name: {
         "minimax,DeepSeek-Flash": copy.deepcopy(_MINIMAX_DEEPSEEK_FLASH_TIER_GATE),
@@ -598,14 +846,18 @@ MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
 # primary, additional, or direct routes; gates for unrouted tiers (the two
 # Strata routes and gemini-api,gemini-4-hydrogen) were removed 2026-12-14.
 # Main/auth carry the full M4 + M3.1-Flash gates, workers.json carries
-# its priority-stratified M3.1-Flash gate plus _M4_WORKER_DIRECT_TIER_GATE
-# (bypassOnDirect=False) for its direct-only M4 seat, and reviewers.json
-# carries M3.1-Flash only (no M4 gate). All four consumers carry
-# reasoningPolicy-only gates for Z.AI glm-5.4 and glm-5.3-flash.
+# its priority-stratified M3.1-Flash gate, the dynamic DeepSeek-Flash gate
+# (reserve floors without static promoteToFront), and
+# _M4_WORKER_DIRECT_TIER_GATE (bypassOnDirect=False) for its direct-only M4
+# seat, and reviewers.json carries M3.1-Flash only (no M4 gate). All four
+# consumers carry reasoningPolicy-only gates for Z.AI glm-5.4 and
+# glm-5.3-flash.
 MACHINE_CONSUMER_TIER_GATES.update(
     {
         "workers.json": {
-            "minimax,DeepSeek-Flash": copy.deepcopy(_MINIMAX_DEEPSEEK_FLASH_TIER_GATE),
+            "minimax,DeepSeek-Flash": copy.deepcopy(
+                _MINIMAX_DEEPSEEK_FLASH_WORKER_TIER_GATE
+            ),
             "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_WORKER_TIER_GATE),
             "minimax,MiniMax-M4": copy.deepcopy(_M4_WORKER_DIRECT_TIER_GATE),
             "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_WORKER_TIER_GATE),
@@ -1017,7 +1269,16 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # 1,000,000 (the published 1M-token model context window) and no
     # maxPromptTokensAtFullQuota, across base gates and window overrides.
     # Recomputed with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "a2c576564c659e33f5303a0e777899df29305a1e67cb5dd11e5b1a8de793e431"
+    # 2026-12-22 Pass 2: workers.json now has primary zai,glm-5.3-flash,
+    # explicit tier order [zai,glm-5.3-flash, minimax,DeepSeek-Flash,
+    # zai,glm-5.4, minimax,MiniMax-M3.1-Flash], stickySessions enabled with a
+    # 1h TTL, and Router.dynamicOrder enabled over all four worker tiers
+    # (including non-overlapping UTC cost windows and the 2026-12-24
+    # GLM-5.3-Flash base-cost override). The worker DeepSeek-Flash gate keeps
+    # its reserve floors but drops static promoteToFront and adds daysOfWeek;
+    # other consumers are unchanged. Recomputed with
+    # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "4416fe75f944d718b32c6439192c98907b25c1f7d2e71663037224c49573b35c"
 )
 
 
@@ -1055,6 +1316,11 @@ def read_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def policy_digest(policy: dict[str, Any]) -> str:
+    """Hash the policy body used by both the integrity pin and Router.policySha256."""
+    return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+
+
 def default_policy() -> dict[str, Any]:
     """Return the canonical machine fallback policy."""
     consumers: dict[str, dict[str, Any]] = {}
@@ -1067,6 +1333,16 @@ def default_policy() -> dict[str, Any]:
         tier_gates = MACHINE_CONSUMER_TIER_GATES.get(name)
         if tier_gates:
             settings["tier_gates"] = copy.deepcopy(tier_gates)
+        if name in MACHINE_CONSUMER_TIERS:
+            settings["tiers"] = list(MACHINE_CONSUMER_TIERS[name])
+        if name in MACHINE_CONSUMER_STICKY_SESSIONS:
+            settings["sticky_sessions"] = copy.deepcopy(
+                MACHINE_CONSUMER_STICKY_SESSIONS[name]
+            )
+        if name in MACHINE_CONSUMER_DYNAMIC_ORDER:
+            settings["dynamic_order"] = copy.deepcopy(
+                MACHINE_CONSUMER_DYNAMIC_ORDER[name]
+            )
         consumers[name] = settings
     return {
         "version": 1,
@@ -1135,6 +1411,55 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
             for route, gate in tier_gates.items()
         ):
             raise ValueError(f"Invalid tier gates for {name}")
+        explicit_tiers = settings.get("tiers")
+        if explicit_tiers is not None and (
+            not isinstance(explicit_tiers, list)
+            or any(
+                not isinstance(route, str) or route.count(",") != 1
+                for route in explicit_tiers
+            )
+            or len(set(explicit_tiers)) != len(explicit_tiers)
+        ):
+            raise ValueError(f"Invalid explicit tiers for {name}")
+        sticky_sessions = settings.get("sticky_sessions")
+        if sticky_sessions is not None and (
+            not isinstance(sticky_sessions, dict)
+            or set(sticky_sessions) - {"enabled", "ttlMs"}
+            or type(sticky_sessions.get("enabled")) is not bool
+            or type(sticky_sessions.get("ttlMs")) is not int
+            or sticky_sessions["ttlMs"] <= 0
+        ):
+            raise ValueError(f"Invalid sticky sessions for {name}")
+        dynamic_order = settings.get("dynamic_order")
+        if dynamic_order is not None:
+            if (
+                not isinstance(dynamic_order, dict)
+                or dynamic_order.get("enabled") is not True
+            ):
+                raise ValueError(f"Consumer {name} dynamic_order must be enabled")
+            order_tiers = dynamic_order.get("tiers")
+            if not isinstance(order_tiers, list) or not order_tiers:
+                raise ValueError(f"Consumer {name} dynamic_order requires tiers")
+            order_routes: list[str] = []
+            for entry in order_tiers:
+                if not isinstance(entry, dict):
+                    raise TypeError(f"Consumer {name} has invalid dynamic_order tier")
+                route = entry.get("route")
+                if not isinstance(route, str) or route.count(",") != 1:
+                    raise ValueError(
+                        f"Consumer {name} has invalid dynamic_order route: {route!r}"
+                    )
+                order_routes.append(route)
+                source_name = entry.get("quotaSource")
+                if source_name is not None and (
+                    not isinstance(source_name, str) or source_name not in quota_sources
+                ):
+                    raise ValueError(
+                        f"Consumer {name} dynamic_order tier {route} references"
+                        f" unknown quota source: {source_name}"
+                    )
+            if len(set(order_routes)) != len(order_routes):
+                raise ValueError(f"Consumer {name} has duplicate dynamic_order tiers")
     if root.resolve() == MACHINE_ROOT.resolve():
         if tuple(routes) != MACHINE_ROUTE_CHAIN:
             raise ValueError(
@@ -1183,6 +1508,36 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
                 raise ValueError(
                     f"Consumer {name} tier gates must remain {expected_tier_gates}"
                 )
+            expected_tiers = MACHINE_CONSUMER_TIERS.get(name)
+            if expected_tiers is None:
+                if "tiers" in consumers[name]:
+                    raise ValueError(
+                        f"Consumer {name} must not configure explicit tiers"
+                    )
+            elif consumers[name].get("tiers") != list(expected_tiers):
+                raise ValueError(
+                    f"Consumer {name} tiers must remain {list(expected_tiers)}"
+                )
+            expected_sticky = MACHINE_CONSUMER_STICKY_SESSIONS.get(name)
+            if expected_sticky is None:
+                if "sticky_sessions" in consumers[name]:
+                    raise ValueError(
+                        f"Consumer {name} must not configure sticky sessions"
+                    )
+            elif consumers[name].get("sticky_sessions") != expected_sticky:
+                raise ValueError(
+                    f"Consumer {name} sticky sessions must remain {expected_sticky}"
+                )
+            expected_order = MACHINE_CONSUMER_DYNAMIC_ORDER.get(name)
+            if expected_order is None:
+                if "dynamic_order" in consumers[name]:
+                    raise ValueError(
+                        f"Consumer {name} must not configure dynamic order"
+                    )
+            elif consumers[name].get("dynamic_order") != expected_order:
+                raise ValueError(
+                    f"Consumer {name} dynamic order must remain {expected_order}"
+                )
         shared = {
             provider["name"]: provider
             for provider in policy.get("providers", [])
@@ -1198,8 +1553,7 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
                 "Machine quota sources do not match the approved source policy:"
                 f" expected {sorted(MACHINE_QUOTA_SOURCES)}"
             )
-        policy_body = json.dumps(policy, sort_keys=True)
-        observed = hashlib.sha256(policy_body.encode()).hexdigest()
+        observed = policy_digest(policy)
         if observed != MACHINE_POLICY_INTEGRITY_SHA256:
             raise ValueError(
                 "Machine policy body does not match the approved integrity pin:"
@@ -1229,9 +1583,25 @@ def derive(
         *chain[:-1],
         chain[-1],
     ]
-    tiers = list(dict.fromkeys(candidates))
-    if chain[-1] not in tiers or (tiers[-1] != chain[-1] and primary != chain[-1]):
-        raise ValueError("Additional routes cannot move the final fallback")
+    default_tiers = list(dict.fromkeys(candidates))
+    explicit_tiers = settings.get("tiers")
+    if explicit_tiers is None:
+        tiers = default_tiers
+        if chain[-1] not in tiers or (tiers[-1] != chain[-1] and primary != chain[-1]):
+            raise ValueError("Additional routes cannot move the final fallback")
+    else:
+        # An explicit order may reorder the configured route set (workers.json
+        # puts the M3.1-Flash reserve fallback last), but it may not add or
+        # drop a route: that would silently widen or narrow the consumer's
+        # approved chain.
+        tiers = list(dict.fromkeys(explicit_tiers))
+        if len(tiers) != len(explicit_tiers):
+            raise ValueError(f"Consumer {consumer} has duplicate explicit tiers")
+        if set(tiers) != set(default_tiers):
+            raise ValueError(
+                f"Consumer {consumer} explicit tiers must reorder the configured"
+                " route set"
+            )
     result = copy.deepcopy(config)
     # A silent last-wins overwrite would hide a misconfigured duplicate entry,
     # so collisions in either list are rejected like duplicate routes are.
@@ -1386,10 +1756,10 @@ def derive(
     router["requestDeadlineMs"] = MACHINE_REQUEST_DEADLINE_MS
     result["API_TIMEOUT_MS"] = max(int(result.get("API_TIMEOUT_MS", 0)), 1_800_000)
     tier_gates = settings.get("tier_gates")
+    policy_quota_sources = policy.get("quota_sources", {})
+    referenced_sources: dict[str, Any] = {}
     if tier_gates:
         router["tierGates"] = copy.deepcopy(tier_gates)
-        policy_quota_sources = policy.get("quota_sources", {})
-        referenced_sources: dict[str, Any] = {}
         for route, gate in tier_gates.items():
             if not isinstance(gate, dict):
                 raise TypeError(
@@ -1410,13 +1780,44 @@ def derive(
             referenced_sources[source_name] = copy.deepcopy(
                 policy_quota_sources[source_name]
             )
-        if referenced_sources:
-            router["quotaSources"] = referenced_sources
-        else:
-            router.pop("quotaSources", None)
     else:
         router.pop("tierGates", None)
+    sticky_sessions = settings.get("sticky_sessions")
+    if sticky_sessions is not None:
+        router["stickySessions"] = copy.deepcopy(sticky_sessions)
+    dynamic_order = settings.get("dynamic_order")
+    if dynamic_order is not None:
+        order = copy.deepcopy(dynamic_order)
+        for entry in order.get("tiers", []):
+            if not isinstance(entry, dict):
+                raise TypeError(f"Consumer {consumer} has invalid dynamic_order tier")
+            route = entry.get("route")
+            if route not in active_routes:
+                raise ValueError(
+                    f"Consumer {consumer} dynamic_order route is unavailable: {route}"
+                )
+            source_name = entry.get("quotaSource")
+            if source_name is not None:
+                if (
+                    not isinstance(source_name, str)
+                    or source_name not in policy_quota_sources
+                ):
+                    raise ValueError(
+                        f"Consumer {consumer} dynamic_order tier {route} references"
+                        f" unknown quota source: {source_name}"
+                    )
+                referenced_sources[source_name] = copy.deepcopy(
+                    policy_quota_sources[source_name]
+                )
+        router["dynamicOrder"] = order
+    if referenced_sources:
+        router["quotaSources"] = referenced_sources
+    else:
         router.pop("quotaSources", None)
+    # The digest identifies the policy body that produced this consumer. It is
+    # emitted for every consumer so /health?details=1 and /v1/routing/state can
+    # attest which policy a listener actually loaded.
+    router["policySha256"] = policy_digest(policy)
     sweeps = router.get("retrySweeps")
     if not isinstance(sweeps, dict) or sweeps.get("enabled") is not True:
         raise ValueError(f"Consumer {consumer} must enable native retry sweeps")
@@ -1503,20 +1904,164 @@ def prepare(
     return policy, snapshots, stale
 
 
+def validator_binary() -> str | None:
+    """Resolve the ccr-rust binary used to validate generated configs.
+
+    ``CCR_RUST_BIN`` is authoritative when set: a stale or missing override
+    must surface as ``validator_unavailable`` instead of silently validating
+    with a different binary. Otherwise resolve ``ccr-rust`` from ``PATH``.
+    """
+    override = os.environ.get("CCR_RUST_BIN")
+    if override:
+        candidate = Path(override)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        return shutil.which(override)
+    return shutil.which("ccr-rust")
+
+
+def _validate_generated_config(
+    binary: str, consumer: str, config: dict[str, Any]
+) -> dict[str, Any]:
+    """Run ``ccr-rust validate`` on one generated consumer config."""
+    with tempfile.TemporaryDirectory(prefix="ccr-fallback-validate-") as directory:
+        path = Path(directory) / consumer
+        path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        env = os.environ.copy()
+        # Generated configs deliberately keep ${VAR} credential references.
+        # Validation is about the serde schema and route wiring, not credential
+        # presence, so allow those references to stay raw.
+        env["CCR_ALLOW_UNEXPANDED_CREDENTIALS"] = "true"
+        try:
+            completed = subprocess.run(
+                [binary, "--config", str(path), "validate"],
+                capture_output=True,
+                text=True,
+                timeout=VALIDATOR_TIMEOUT_SECONDS,
+                env=env,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ValueError(
+                f"ccr-rust validate could not run for {consumer}: {error}"
+            ) from error
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise ValueError(
+            f"ccr-rust validate rejected {consumer} "
+            f"(exit {completed.returncode}): {detail}"
+        )
+    return {"status": "valid", "returncode": 0}
+
+
+def validate_generated_configs(
+    binary: str | None,
+    snapshots: dict[str, tuple[dict[str, Any], dict[str, Any]]],
+) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    """Validate every generated consumer config, failing closed on rejection."""
+    statuses: dict[str, str] = {}
+    details: dict[str, dict[str, Any]] = {}
+    for name, (_, derived) in snapshots.items():
+        if binary is None:
+            statuses[name] = "validator_unavailable"
+            details[name] = {
+                "returncode": None,
+                "detail": "ccr-rust not found on PATH or CCR_RUST_BIN",
+            }
+            continue
+        detail = _validate_generated_config(binary, name, derived)
+        statuses[name] = detail["status"]
+        details[name] = detail
+    return statuses, details
+
+
+def _listener_health(port: int) -> dict[str, Any]:
+    """Fetch one listener's /health?details=1 payload with a short timeout."""
+    url = f"http://127.0.0.1:{port}/health?details=1"
+    try:
+        with urllib.request.urlopen(url, timeout=HEALTH_TIMEOUT_SECONDS) as response:
+            payload = response.read()
+        document = json.loads(payload.decode())
+    except (
+        OSError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+    ) as error:
+        return {
+            "status": "unreachable",
+            "port": port,
+            "policy_sha256": None,
+            "detail": f"{type(error).__name__}: {error}",
+        }
+    if not isinstance(document, dict):
+        return {
+            "status": "mismatch",
+            "port": port,
+            "policy_sha256": None,
+            "detail": "health payload is not a JSON object",
+        }
+    observed = document.get("policy_sha256")
+    if not isinstance(observed, str):
+        return {
+            "status": "mismatch",
+            "port": port,
+            "policy_sha256": None,
+            "detail": "health payload has no policy_sha256",
+        }
+    return {
+        "status": "reachable",
+        "port": port,
+        "policy_sha256": observed,
+        "detail": None,
+    }
+
+
+def live_health(
+    consumers: list[str], policy_sha256: str
+) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    """Attest each registered listener's live policy digest."""
+    statuses: dict[str, str] = {}
+    details: dict[str, dict[str, Any]] = {}
+    for name in consumers:
+        port = MACHINE_CONSUMER_PORTS.get(name)
+        if port is None:
+            statuses[name] = "not_checked"
+            details[name] = {
+                "port": None,
+                "policy_sha256": None,
+                "detail": "listener port is not registered",
+            }
+            continue
+        detail = _listener_health(port)
+        if detail["status"] == "unreachable":
+            statuses[name] = "unreachable"
+        elif detail["policy_sha256"] == policy_sha256:
+            statuses[name] = "match"
+        else:
+            statuses[name] = "mismatch"
+        details[name] = detail
+    return statuses, details
+
+
 def sync(root: Path = ROOT, check: bool = False) -> dict[str, Any]:
     policy, snapshots, stale = prepare(root)
+    digest = policy_digest(policy)
     changed = [
         name for name, (on_disk, derived) in snapshots.items() if on_disk != derived
     ]
+    validation, validation_detail = validate_generated_configs(
+        validator_binary(), snapshots
+    )
     if not check:
         if changed and should_recovery_snapshot(root):
             recovery_pre_snapshot("pre-sync")
         for name in changed:
             atomic_json(root / name, snapshots[name][1])
+    health, health_detail = live_health(list(snapshots), digest)
     return {
-        "policy_sha256": hashlib.sha256(
-            json.dumps(policy, sort_keys=True).encode()
-        ).hexdigest(),
+        "policy_sha256": digest,
         "changed": changed,
         "consumers": {
             name: derived["Router"]["tiers"] for name, (_, derived) in snapshots.items()
@@ -1525,6 +2070,10 @@ def sync(root: Path = ROOT, check: bool = False) -> dict[str, Any]:
         # the drift is reported in changed and nothing was applied.
         "restart_required": [] if check else changed,
         "stale_staging": stale,
+        "validation": validation,
+        "validation_detail": validation_detail,
+        "health": health,
+        "health_detail": health_detail,
         "runtime_activation": "not_checked",
     }
 
@@ -1940,6 +2489,10 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"{'Drifted' if args.command == 'check' else 'Updated'}: {len(result['changed'])}"
         )
+        for name, status in result["validation"].items():
+            print(f"Validate {name}: {status}")
+        for name, status in result["health"].items():
+            print(f"Health {name}: {status}")
         for stale in result["stale_staging"]:
             print(f"Stale staging file (delete manually): {stale}")
     return int(args.command == "check" and bool(result["changed"]))
