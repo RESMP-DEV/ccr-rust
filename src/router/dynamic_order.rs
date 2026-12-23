@@ -25,7 +25,7 @@ use serde::Serialize;
 use crate::config::{Config, DynamicOrderConfig, DynamicScorerWeights};
 use crate::quota::{QuotaSnapshot, QuotaTracker};
 
-use super::selection::fresh_snapshot;
+use super::selection::{fresh_snapshot, tapered_interval_floor};
 
 /// Floor applied to effective unit cost before inversion so a zero or
 /// near-zero cost cannot produce an unbounded score.
@@ -148,10 +148,16 @@ fn quota_gate_reason(
     let hour = u8::try_from(dt.hour()).unwrap_or(0);
     let eff = gate.effective_at_utc_datetime(dt.weekday(), hour);
     let snapshot = snapshot?;
-    if let (Some(floor), Some(remaining)) = (
+    if let (Some(base_floor), Some(remaining)) = (
         eff.min_interval_remaining_pct,
         snapshot.interval_remaining_pct,
     ) {
+        let floor = tapered_interval_floor(
+            base_floor,
+            eff.min_interval_remaining_pct_at_reset.unwrap_or(0.0),
+            snapshot.effective_interval_remains_ms(),
+            eff.interval_reset_taper_window_ms,
+        );
         if remaining < floor {
             return Some("interval_quota_reserve_floor");
         }
@@ -186,9 +192,19 @@ pub(super) fn score_tier(
     let (mut effective_cost, window_cost_multiplier) = effective_cost_at(tier_cfg, dt);
 
     let sticky = sticky_provider.is_some_and(|provider| tier.split(',').next() == Some(provider));
-    if sticky {
-        effective_cost *= (1.0 - finite_or(tier_cfg.cache_read_discount, 0.0).clamp(0.0, 0.95))
-            .max(MIN_EFFECTIVE_UNIT_COST);
+    let sticky_fraction = if sticky {
+        let full = finite_or(order.weights.sticky_full_tokens, 1.0);
+        if full > 0.0 {
+            (prompt_tokens as f64 / full).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    } else {
+        0.0
+    };
+    if sticky && sticky_fraction > 0.0 {
+        let discount = finite_or(tier_cfg.cache_read_discount, 0.0).clamp(0.0, 0.95);
+        effective_cost *= (1.0 - sticky_fraction * discount).max(MIN_EFFECTIVE_UNIT_COST);
     }
     let effective_cost = effective_cost.max(MIN_EFFECTIVE_UNIT_COST);
 
@@ -230,13 +246,7 @@ pub(super) fn score_tier(
     let cost_factor =
         1.0 / effective_cost.powf(finite_or(order.weights.cost_exponent, 1.0).max(0.0));
     let sticky_bonus = if sticky {
-        let full = finite_or(order.weights.sticky_full_tokens, 1.0);
-        let fraction = if full > 0.0 {
-            (prompt_tokens as f64 / full).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        finite_or(order.weights.sticky_bonus_max, 0.0).max(0.0) * fraction
+        finite_or(order.weights.sticky_bonus_max, 0.0).max(0.0) * sticky_fraction
     } else {
         0.0
     };
@@ -610,5 +620,77 @@ mod tests {
             None
         )
         .is_none());
+    }
+
+    #[test]
+    fn sticky_cache_discount_scales_with_prompt_tokens() {
+        let config = config_with_order(serde_json::json!({
+            "enabled": true,
+            "tiers": [
+                {"route": "zai,glm-5.4", "baseCost": 1.0, "cacheReadDiscount": 0.7609},
+                {"route": "minimax,MiniMax-M4", "baseCost": 1.0, "cacheReadDiscount": 0.80}
+            ]
+        }));
+        let tracker = QuotaTracker::new();
+        let fresh = apply_dynamic_order(
+            &config,
+            &tracker,
+            &candidates(),
+            0,
+            at("2026-12-22T12:00:00Z"),
+            0,
+            Some("zai"),
+        )
+        .unwrap();
+        let zai_fresh = fresh
+            .scored
+            .iter()
+            .find(|s| s.tier == "zai,glm-5.4")
+            .unwrap();
+        assert!((zai_fresh.effective_unit_cost - 1.0).abs() < 1e-9);
+        assert_eq!(zai_fresh.sticky_bonus, 0.0);
+
+        let warm = apply_dynamic_order(
+            &config,
+            &tracker,
+            &candidates(),
+            0,
+            at("2026-12-22T12:00:00Z"),
+            150_000,
+            Some("zai"),
+        )
+        .unwrap();
+        let zai_warm = warm
+            .scored
+            .iter()
+            .find(|s| s.tier == "zai,glm-5.4")
+            .unwrap();
+        assert!((zai_warm.effective_unit_cost - 0.2391).abs() < 1e-9);
+        assert!((zai_warm.sticky_bonus - 0.35).abs() < 1e-9);
+    }
+
+    #[test]
+    fn default_alias_unpins_slot_zero_while_explicit_direct_pin_stays_pinned() {
+        use crate::router::strict_model::ResolvedModel;
+        let config = config_with_order(enabled_order(1.0, 0.25));
+        let ordered = candidates();
+        let alias = ResolvedModel {
+            client_model: "ccr-primary".to_string(),
+            requested_model: "zai,glm-5.4".to_string(),
+            strict: None,
+        };
+        assert_eq!(
+            super::super::selection::dynamic_pinned_prefix_len(&config, &alias, &ordered, 1),
+            0
+        );
+        let direct = ResolvedModel {
+            client_model: "zai,glm-5.4".to_string(),
+            requested_model: "zai,glm-5.4".to_string(),
+            strict: None,
+        };
+        assert_eq!(
+            super::super::selection::dynamic_pinned_prefix_len(&config, &direct, &ordered, 1),
+            1
+        );
     }
 }

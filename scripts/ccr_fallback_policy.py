@@ -238,7 +238,7 @@ MACHINE_CONSUMER_DYNAMIC_ORDER: dict[str, dict[str, Any]] = {
                 "quotaSource": "zai",
                 "baseWeight": 1.4,
                 "baseCost": 0.25,
-                "cacheReadDiscount": 0.80,
+                "cacheReadDiscount": 0.7609,
                 "costWindows": [
                     {
                         "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"],
@@ -335,7 +335,7 @@ MACHINE_CONSUMER_DYNAMIC_ORDER: dict[str, dict[str, Any]] = {
                 "quotaSource": "zai",
                 "baseWeight": 1.0,
                 "baseCost": 1.0,
-                "cacheReadDiscount": 0.80,
+                "cacheReadDiscount": 0.7609,
                 "costWindows": [
                     {
                         "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"],
@@ -637,10 +637,11 @@ _ZAI_GLM54_MAIN_TIER_GATE: dict[str, Any] = {
         "bypassOnStrict": True,
     },
 }
+# On workers.json, dynamicOrder owns Z.AI urgency and promotion continuously,
+# so the worker GLM-5.4 gate omits static promoteToFront to avoid fighting the
+# dynamic scorer before it runs. reviewers.json keeps static urgency promotion.
 _ZAI_GLM54_WORKER_TIER_GATE: dict[str, Any] = {
     "quotaSource": "zai",
-    "promoteToFront": True,
-    "promoteMinUrgencyPctPerHour": 25.0,
     "reasoningPolicy": {
         "defaultEffort": "max",
         "maxEffort": "max",
@@ -648,6 +649,19 @@ _ZAI_GLM54_WORKER_TIER_GATE: dict[str, Any] = {
         # the default compactionMaxEffort=low cap would flip a medium/low
         # session to low on compaction and bust the cached prefix. Inherit
         # the session effort on compaction instead.
+        "compactionMaxEffort": "inherit",
+        "retryStepDown": 1,
+        "hedgeMaxEffort": "low",
+        "bypassOnStrict": True,
+    },
+}
+_ZAI_GLM54_REVIEWER_TIER_GATE: dict[str, Any] = {
+    "quotaSource": "zai",
+    "promoteToFront": True,
+    "promoteMinUrgencyPctPerHour": 25.0,
+    "reasoningPolicy": {
+        "defaultEffort": "max",
+        "maxEffort": "max",
         "compactionMaxEffort": "inherit",
         "retryStepDown": 1,
         "hedgeMaxEffort": "low",
@@ -865,7 +879,7 @@ MACHINE_CONSUMER_TIER_GATES.update(
         },
         "reviewers.json": {
             "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_OCR_TIER_GATE),
-            "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_WORKER_TIER_GATE),
+            "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_REVIEWER_TIER_GATE),
             "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_WORKER_TIER_GATE),
         },
     }
@@ -1273,12 +1287,13 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # explicit tier order [zai,glm-5.3-flash, minimax,DeepSeek-Flash,
     # zai,glm-5.4, minimax,MiniMax-M3.1-Flash], stickySessions enabled with a
     # 1h TTL, and Router.dynamicOrder enabled over all four worker tiers
-    # (including non-overlapping UTC cost windows and the 2026-12-24
-    # GLM-5.3-Flash base-cost override). The worker DeepSeek-Flash gate keeps
-    # its reserve floors but drops static promoteToFront and adds daysOfWeek;
-    # other consumers are unchanged. Recomputed with
+    # (including non-overlapping UTC cost windows, Z.AI 0.7609 measured cache
+    # savings, and the 2026-12-24 GLM-5.3-Flash base-cost override). Both the
+    # worker DeepSeek-Flash and worker GLM-5.4 gates drop static promoteToFront
+    # so dynamicOrder owns promotion cleanly across all worker tiers; reviewers
+    # and main/auth keep their static promotion gates. Recomputed with
     # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "4416fe75f944d718b32c6439192c98907b25c1f7d2e71663037224c49573b35c"
+    "b3e011a93819db4c7166343ad5350a5cb12eabbf46a5745808feec4dd31f4468"
 )
 
 

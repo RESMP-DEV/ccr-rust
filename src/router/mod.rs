@@ -433,13 +433,14 @@ async fn handle_messages_scoped(
     let workload = selection::RequestWorkload::from_request(&request, admission_token_estimate);
     let compaction = compaction::detect_compaction(&headers, &request, &passthrough);
 
-    let (mut ordered, mut pinned_prefix_len) = selection::candidate_order(
+    let (mut ordered, mut pinned_prefix_len) = selection::candidate_order_with_telemetry(
         config,
         &state.ewma_tracker,
         &state.quota_tracker,
         &tiers,
         &resolved_model,
         workload,
+        Some(&state.routing_telemetry),
     );
 
     // Check for web search
@@ -486,19 +487,28 @@ async fn handle_messages_scoped(
     } else {
         selection::sticky_conversation_key(&request)
     };
+    let dynamic_enabled = config
+        .router()
+        .dynamic_order
+        .as_ref()
+        .is_some_and(|order| order.enabled);
     let sticky_provider = sticky_key
         .as_deref()
         .and_then(|key| state.sticky_sessions.preferred_provider(key));
-    if let Some(key) = sticky_key.as_deref() {
-        state
-            .sticky_sessions
-            .stable_partition(key, &mut ordered, pinned_prefix_len);
+    if !dynamic_enabled {
+        if let Some(key) = sticky_key.as_deref() {
+            state
+                .sticky_sessions
+                .stable_partition(key, &mut ordered, pinned_prefix_len);
+        }
     }
+    let dynamic_pinned =
+        selection::dynamic_pinned_prefix_len(config, &resolved_model, &ordered, pinned_prefix_len);
     let dynamic_order_outcome = dynamic_order::apply_dynamic_order(
         config,
         &state.quota_tracker,
         &ordered,
-        pinned_prefix_len,
+        dynamic_pinned,
         chrono::Utc::now(),
         workload.prompt_tokens,
         sticky_provider.as_deref(),

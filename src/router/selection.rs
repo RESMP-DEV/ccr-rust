@@ -169,7 +169,7 @@ fn effective_gate(
     }
 }
 
-fn tapered_interval_floor(
+pub(super) fn tapered_interval_floor(
     base_floor: f64,
     reset_floor: f64,
     remains_ms: Option<u64>,
@@ -410,6 +410,7 @@ fn evaluate_tier_gate_snapshot(
 }
 
 /// Build the ordered candidate list and the pinned-prefix length.
+#[cfg(test)]
 pub(super) fn candidate_order(
     config: &Config,
     ewma_tracker: &EwmaTracker,
@@ -427,6 +428,28 @@ pub(super) fn candidate_order(
         workload,
         None,
     )
+}
+
+/// Friendly aliases (no `,` in `client_model`, e.g. `ccr-primary`) that
+/// resolve to `Router.default` may be dynamically reordered across slot 0,
+/// while explicit `provider,model` pins and `X-CCR-Strict` remain pinned.
+pub(super) fn dynamic_pinned_prefix_len(
+    config: &Config,
+    resolved_model: &ResolvedModel,
+    ordered: &[(String, String)],
+    pinned_prefix_len: usize,
+) -> usize {
+    if resolved_model.strict.is_none()
+        && !resolved_model.client_model.contains(',')
+        && pinned_prefix_len == 1
+        && ordered
+            .first()
+            .is_some_and(|(tier, _)| tier == &config.router().default)
+    {
+        0
+    } else {
+        pinned_prefix_len
+    }
 }
 
 /// [`candidate_order`] with an optional telemetry sink for gated-out tiers.

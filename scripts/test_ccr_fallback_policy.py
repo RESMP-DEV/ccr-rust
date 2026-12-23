@@ -1053,6 +1053,9 @@ class PolicyTests(unittest.TestCase):
         expected_glm54_worker = copy.deepcopy(
             policy.MACHINE_CONSUMER_TIER_GATES["workers.json"]["zai,glm-5.4"]
         )
+        expected_glm54_reviewer = copy.deepcopy(
+            policy.MACHINE_CONSUMER_TIER_GATES["reviewers.json"]["zai,glm-5.4"]
+        )
         expected_glm53_flash_main = copy.deepcopy(
             policy.MACHINE_CONSUMER_TIER_GATES["config.json"]["zai,glm-5.3-flash"]
         )
@@ -1070,13 +1073,16 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(gates["zai,glm-5.3-flash"], expected_glm53_flash_main)
                 self.assertNotIn("gemini-api,gemini-4-hydrogen", gates)
 
-        for consumer in ("workers.json", "reviewers.json"):
+        for consumer, expected_glm54 in (
+            ("workers.json", expected_glm54_worker),
+            ("reviewers.json", expected_glm54_reviewer),
+        ):
             with self.subTest(consumer=consumer):
                 derived = policy.derive(
                     copy.deepcopy(base_config), machine_policy, consumer
                 )
                 gates = derived["Router"]["tierGates"]
-                self.assertEqual(gates["zai,glm-5.4"], expected_glm54_worker)
+                self.assertEqual(gates["zai,glm-5.4"], expected_glm54)
                 self.assertEqual(
                     gates["zai,glm-5.3-flash"], expected_glm53_flash_worker
                 )
@@ -1860,7 +1866,8 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(by_route["zai,glm-5.3-flash"]["quotaSource"], "zai")
         self.assertEqual(by_route["zai,glm-5.3-flash"]["baseWeight"], 1.4)
         self.assertEqual(by_route["zai,glm-5.3-flash"]["baseCost"], 0.25)
-        self.assertEqual(by_route["zai,glm-5.3-flash"]["cacheReadDiscount"], 0.80)
+        self.assertEqual(by_route["zai,glm-5.3-flash"]["cacheReadDiscount"], 0.7609)
+        self.assertEqual(by_route["zai,glm-5.4"]["cacheReadDiscount"], 0.7609)
         self.assertEqual(by_route["minimax,DeepSeek-Flash"]["quotaSource"], "minimax")
         self.assertEqual(by_route["minimax,DeepSeek-Flash"]["baseWeight"], 1.2)
         self.assertEqual(by_route["minimax,DeepSeek-Flash"]["baseCost"], 1.0)

@@ -189,9 +189,9 @@ tier:
 
 | route | quotaSource | baseWeight | baseCost | cacheReadDiscount | cost windows |
 | --- | --- | --- | --- | --- | --- |
-| `zai,glm-5.3-flash` | `zai` | 1.4 | 0.25 | 0.80 | Mon-Fri 06:00-10:00Z peak 1.0; weekday/weekend off-peak 0.5; all-day `baseCostOverride: 0.50` from `2026-12-24T00:00:00Z` |
+| `zai,glm-5.3-flash` | `zai` | 1.4 | 0.25 | 0.7609 | Mon-Fri 06:00-10:00Z peak 1.0; weekday/weekend off-peak 0.5; all-day `baseCostOverride: 0.50` from `2026-12-24T00:00:00Z` |
 | `minimax,DeepSeek-Flash` | `minimax` | 1.2 | 1.0 | 0.80 | Mon-Fri 01:00-04:00Z and 06:00-10:00Z peak 1.0; other weekday hours and the continuous Fri 10:00Z → Mon 01:00Z weekend 0.5 |
-| `zai,glm-5.4` | `zai` | 1.0 | 1.0 | 0.80 | Mon-Fri 06:00-10:00Z peak 1.0; weekday/weekend off-peak 0.5 |
+| `zai,glm-5.4` | `zai` | 1.0 | 1.0 | 0.7609 | Mon-Fri 06:00-10:00Z peak 1.0; weekday/weekend off-peak 0.5 |
 | `minimax,MiniMax-M3.1-Flash` | `minimax` | 0.6 | 1.0 | 0.80 | none; reserve fallback at cost 1.0 |
 
 `weights` uses the documented scorer defaults: `costExponent` 1.0,
@@ -221,12 +221,12 @@ Friday 10:00Z → Monday 01:00Z span at 0.5 without a double discount.
 a conversation stays on its last successful provider family for one hour while
 that tier remains eligible. Other consumers are untouched.
 
-The worker `minimax,DeepSeek-Flash` tier gate keeps the reserve floors
+The worker `minimax,DeepSeek-Flash` and `zai,glm-5.4` tier gates drop static
+`promoteToFront` promotion so `Router.dynamicOrder` owns dynamic promotion
+cleanly across all worker tiers; `DeepSeek-Flash` keeps its reserve floors
 (`minIntervalRemainingPct` 20.0 peak / 10.0 off-peak,
 `minWeeklyRemainingPct` 15.0 peak / 10.0 off-peak, the 1M-token
-`maxPromptTokens` guard, and the reset taper) but drops the static
-`promoteToFront` promotion and its 15% / 15% off-peak thresholds. Dynamic
-scoring therefore owns promotion across the worker tiers. Its window overrides
+`maxPromptTokens` guard, and the reset taper). Its window overrides
 carry `daysOfWeek`: `["mon","tue","wed","thu","fri"]` for the 04:00-06:00Z
 weekday off-peak, `["mon","tue","wed","thu"]` for the weekday overnight
 window, and `["sat","sun"]` for the weekend, plus the Friday 10:00-24:00Z and

@@ -206,7 +206,7 @@ SOURCE_ROOT = ROOT / "src"
 # bounded routing-decision ring buffer and /v1/routing/state handler
 # (router/routing_telemetry.rs), and their unit tests. Measured total 71415;
 # no hotspot ceilings changed.
-TOTAL_CEILING = 71_422
+TOTAL_CEILING = 71_533
 FILE_CEILING = 2_500
 # Files already above 1,200 lines get individual ceilings at their measured
 # baseline. They may shrink or be split, but cannot grow while the ratchet is
