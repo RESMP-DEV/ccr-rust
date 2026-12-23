@@ -7,6 +7,9 @@ pub use env_refs::{unexpanded_env_refs, UnexpandedEnvRef};
 mod types;
 pub use types::*;
 
+pub mod dynamic_order;
+pub use dynamic_order::*;
+
 mod plugins;
 
 /// Serializes the config tests that mutate process environment variables.
@@ -31,7 +34,7 @@ use validate::*;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::sync::Arc;
 
@@ -139,8 +142,7 @@ pub struct ConfigFile {
     #[serde(rename = "Router")]
     pub router: RouterConfig,
 
-    #[serde(default = "default_port")]
-    #[serde(rename = "PORT")]
+    #[serde(default = "default_port", rename = "PORT")]
     pub port: u16,
 
     #[serde(default = "default_host")]
@@ -222,9 +224,11 @@ pub struct ConfigFile {
     /// Client-facing API key. When set, standard `Authorization: Bearer` and
     /// Anthropic-style `x-api-key` requests must present this key before any
     /// API or metrics route is served.
-    #[serde(default)]
-    #[serde(rename = "CLIENT_API_KEY")]
+    #[serde(default, rename = "CLIENT_API_KEY")]
     pub client_api_key: Option<String>,
+
+    #[serde(flatten, default, skip_serializing)]
+    pub unknown_fields: BTreeMap<String, serde_json::Value>,
 }
 
 /// Runtime configuration shared across all handlers via Axum state.

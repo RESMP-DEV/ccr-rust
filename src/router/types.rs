@@ -17,6 +17,8 @@ use crate::retry_budget::RetryBudget;
 use crate::routing::EwmaTracker;
 use crate::stickiness::StickySessionTracker;
 
+use super::routing_telemetry::RoutingTelemetry;
+
 // ============================================================================
 // Error Types
 // ============================================================================
@@ -85,6 +87,9 @@ pub struct AppState {
     pub sticky_sessions: Arc<StickySessionTracker>,
     pub thought_signatures: Arc<ThoughtSignatureCache>,
     pub quota_tracker: Arc<QuotaTracker>,
+    /// Bounded routing-decision ring buffer and cumulative per-tier counters
+    /// served by `/v1/routing/state`.
+    pub routing_telemetry: Arc<RoutingTelemetry>,
     #[allow(dead_code)]
     pub shutdown_timeout: u64,
     /// Debug capture manager for recording raw API interactions.
@@ -118,6 +123,7 @@ impl AppState {
             sticky_sessions: Arc::new(StickySessionTracker::new(sticky_ttl)),
             thought_signatures: Arc::new(ThoughtSignatureCache::new()),
             quota_tracker: Arc::new(QuotaTracker::new()),
+            routing_telemetry: Arc::new(RoutingTelemetry::new()),
             shutdown_timeout: 30,
             debug_capture: None,
         })
@@ -165,6 +171,11 @@ impl AppState {
 
     pub fn with_quota_tracker(mut self, quota_tracker: Arc<QuotaTracker>) -> Self {
         self.quota_tracker = quota_tracker;
+        self
+    }
+
+    pub fn with_routing_telemetry(mut self, routing_telemetry: Arc<RoutingTelemetry>) -> Self {
+        self.routing_telemetry = routing_telemetry;
         self
     }
 

@@ -13,6 +13,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Pass 1A dynamic routing groundwork: added the `Router.dynamicOrder` config
+  schema (`src/config/dynamic_order.rs`) with camelCase serde fields and
+  strict dotted-path unknown-key rejection, weekday-aware tier-gate window
+  overrides (`daysOfWeek`), bounded quota burn-rate telemetry, the Z.AI
+  `file_snapshot` quota source, and the MiniMax M3 reasoning fix, with tests.
+- Pass 1B dynamic tier ordering: added the deterministic utilization- and
+  peak/off-peak-aware scorer (`src/router/dynamic_order.rs`) behind
+  `Router.dynamicOrder` (default `enabled: false`). Each `tiers[]` entry keys
+  on `provider,model` and can set `quotaSource`, `baseWeight`, `baseCost`,
+  `cacheReadDiscount`, `targetUrgencyPctPerHour`, and UTC `costWindows`
+  (`daysOfWeek`, `startHourUtc`, `endHourUtc`, `allDay`, effective
+  from/until, `multiplier`, `baseCostOverride`). When enabled, the unpinned
+  tail of each request's candidate list is reordered by a deterministic
+  composite of base weight, effective unit cost, fresh quota headroom,
+  burn-down urgency, rolling burn-rate damping, and a bounded KV-cache
+  stickiness bonus; direct and strict pins stay in front, and missing or
+  stale quota telemetry is neutral rather than failing closed. Added
+  `GET /v1/routing/state`, covered by the same `AUTH_PORT` middleware as
+  `/v1/usage`, exposing quota-source freshness, per-tier score breakdowns,
+  cumulative routing counters, and a bounded 200-decision ring buffer.
+- Pass 2 shared fallback policy adoption: `scripts/ccr_fallback_policy.py`
+  now derives `workers.json` with primary `zai,glm-5.3-flash`, the explicit
+  tier order `zai,glm-5.3-flash` → `minimax,DeepSeek-Flash` → `zai,glm-5.4` →
+  `minimax,MiniMax-M3.1-Flash`, `stickySessions` (`enabled`, `ttlMs`
+  3600000), and an enabled `Router.dynamicOrder` covering all four worker
+  tiers. The worker DeepSeek-Flash gate keeps its reserve floors but drops
+  the static 15%/15% off-peak `promoteToFront` promotion and adds
+  `daysOfWeek` windows so dynamic scoring owns worker ordering. Every derived
+  consumer now carries `Router.policySha256`; `check`/`sync` validate
+  generated configs with `ccr-rust --config <path> validate` (fail closed on
+  a nonzero exit, `validator_unavailable` when no binary is found) and attest
+  each registered listener's live `/health?details=1` `policy_sha256` with a
+  short timeout. Updated `docs/shared-fallback-policy.md` and repinned
+  `MACHINE_POLICY_INTEGRITY_SHA256`.
 - Added `scripts/ccr_json_contract_audit.py` and the `ccr-json-contract-audit`
   wrapper (`install -m 755 scripts/ccr-json-contract-audit
   ~/.local/bin/ccr-json-contract-audit`). `probe` sends a contradictory
@@ -39,6 +73,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over the paragraph, keeps the layout of the text it does not remove,
   protects the managed rules block that names the anti-pattern, and reports
   the residue it cannot remove, so `--check` stays honest.
+- MiniMax tier gates no longer shrink prompt eligibility with remaining quota.
+  Every `minimax,*` gate (`DeepSeek-Flash`, `MiniMax-M4`,
+  `MiniMax-M3.1-Flash` on all consumers) now uses the published 1,000,000-token
+  model context window as its `maxPromptTokens` guard and drops
+  `maxPromptTokensAtFullQuota` from base gates and window overrides. Once the
+  quota reserve floors pass, requests with large Codex prompts (observed
+  190K-324K tokens) are served on MiniMax instead of being gated out and
+  surfacing a synthetic 429 when Z.AI is out of quota. `MACHINE_POLICY_INTEGRITY_SHA256`
+  is repinned.
 - The shared policy now publishes `cacheReadDiscount: 0.2391` for the `zai`
   provider, derived from Z.AI's GLM-5.4 Coding Plan credit multipliers
   (cached input 1.1 / input 4.6). The previous protocol default 0.10

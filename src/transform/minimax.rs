@@ -84,16 +84,56 @@ fn normalize_adaptive_thinking(obj: &mut serde_json::Map<String, Value>, model: 
             trace!("Injected thinking={{type=adaptive}} for model {}", model);
         }
         Some(thinking) => {
-            let should_normalize = thinking
-                .get("type")
-                .and_then(Value::as_str)
-                .is_none_or(|kind| kind == "enabled");
+            let should_normalize =
+                thinking
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|kind| {
+                        kind == "enabled"
+                            || (is_m3_model(model) && kind.eq_ignore_ascii_case("disabled"))
+                    });
             if should_normalize {
                 if let Some(thinking_obj) = thinking.as_object_mut() {
                     thinking_obj.remove("budget_tokens");
                     thinking_obj.remove("display");
                     thinking_obj.insert("type".to_string(), Value::String("adaptive".to_string()));
                 }
+            }
+        }
+    }
+}
+
+/// Remove effort spellings MiniMax M3 rejects with error 2013. A client may
+/// still send `none`; preserve the request by clamping it to `low`.
+fn strip_m3_none_effort(obj: &mut serde_json::Map<String, Value>) {
+    if obj
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(|effort| effort.eq_ignore_ascii_case("none"))
+    {
+        obj.insert(
+            "reasoning_effort".to_string(),
+            Value::String("low".to_string()),
+        );
+    }
+    if let Some(reasoning) = obj.get_mut("reasoning").and_then(Value::as_object_mut) {
+        if reasoning
+            .get("effort")
+            .and_then(Value::as_str)
+            .is_some_and(|effort| effort.eq_ignore_ascii_case("none"))
+        {
+            reasoning.insert("effort".to_string(), Value::String("low".to_string()));
+        }
+    }
+    if let Some(output_config) = obj.get_mut("output_config").and_then(Value::as_object_mut) {
+        if output_config
+            .get("effort")
+            .and_then(Value::as_str)
+            .is_some_and(|effort| effort.eq_ignore_ascii_case("none"))
+        {
+            output_config.remove("effort");
+            if output_config.is_empty() {
+                obj.remove("output_config");
             }
         }
     }
@@ -478,10 +518,10 @@ impl Transformer for MinimaxTransformer {
         if is_m3_model(&model) {
             // M3 uses native Anthropic-style thinking. M3.1 always thinks and
             // accepts adaptive mode; normalize the common Anthropic `enabled`
-            // spelling while leaving an explicit impossible `disabled` request
-            // for provider validation.
+            // spelling and clamp rejected `disabled` / effort `none` requests.
             // Every M3-family name above is canonicalized to M3.1 Flash.
             normalize_adaptive_thinking(obj, &model);
+            strip_m3_none_effort(obj);
         } else if is_m4_model(&model) {
             // M4 uses the same native Anthropic-style adaptive thinking as M3,
             // without reasoning_split and without rewriting the model name.

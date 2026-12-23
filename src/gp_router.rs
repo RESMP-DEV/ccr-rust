@@ -75,7 +75,7 @@ impl RequestFeatureContext {
             tool_count: input.tool_count,
             active_streams,
             max_streams,
-            hour_of_day: chrono::Local::now().hour(),
+            hour_of_day: chrono::Utc::now().hour(),
         }
     }
 }

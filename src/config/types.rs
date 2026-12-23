@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use super::PresetConfig;
@@ -762,6 +762,17 @@ pub struct RouterConfig {
     /// Per-tier context and quota-reserve gates applied during candidate selection.
     #[serde(default, rename = "tierGates")]
     pub tier_gates: HashMap<String, TierGateConfig>,
+
+    /// Optional optimized tier-ordering policy.
+    #[serde(default, rename = "dynamicOrder")]
+    pub dynamic_order: Option<super::DynamicOrderConfig>,
+
+    /// SHA-256 of the signed policy document that produced this config, when present.
+    #[serde(default, rename = "policySha256")]
+    pub policy_sha256: Option<String>,
+
+    #[serde(flatten, default, skip_serializing)]
+    pub unknown_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for RouterConfig {
@@ -790,6 +801,9 @@ impl Default for RouterConfig {
             gp_routing: GpRoutingRuntimeConfig::default(),
             quota_sources: HashMap::new(),
             tier_gates: HashMap::new(),
+            dynamic_order: None,
+            policy_sha256: None,
+            unknown_fields: BTreeMap::new(),
         }
     }
 }
@@ -803,7 +817,7 @@ pub enum QuotaSourceKind {
 }
 
 /// Configuration for a single external quota headroom source.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QuotaSourceConfig {
     pub kind: QuotaSourceKind,
 
@@ -836,6 +850,9 @@ pub struct QuotaSourceConfig {
 
     #[serde(default, rename = "snapshotFile", alias = "snapshot_file")]
     pub snapshot_file: Option<String>,
+
+    #[serde(flatten, default, skip_serializing)]
+    pub unknown_fields: BTreeMap<String, serde_json::Value>,
 }
 
 /// Normalized reasoning effort level for per-attempt modulation.
@@ -965,6 +982,9 @@ pub struct ReasoningPolicyConfig {
     pub max_thinking_budget_tokens: Option<u64>,
     #[serde(default = "default_true")]
     pub bypass_on_strict: bool,
+
+    #[serde(flatten, default, skip_serializing)]
+    pub unknown_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for ReasoningPolicyConfig {
@@ -984,6 +1004,7 @@ impl Default for ReasoningPolicyConfig {
             high_concurrency_max_effort: None,
             max_thinking_budget_tokens: None,
             bypass_on_strict: default_true(),
+            unknown_fields: BTreeMap::new(),
         }
     }
 }
@@ -1109,6 +1130,9 @@ pub struct ReasoningPolicyOverride {
     pub max_thinking_budget_tokens: Option<u64>,
     #[serde(default)]
     pub bypass_on_strict: Option<bool>,
+
+    #[serde(flatten, default, skip_serializing)]
+    pub unknown_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl ReasoningPolicyOverride {
@@ -1260,6 +1284,14 @@ pub struct TierGateWindowOverride {
 
     #[serde(default, rename = "reasoningPolicy", alias = "reasoning_policy")]
     pub reasoning_policy: Option<ReasoningPolicyOverride>,
+
+    /// Optional UTC weekdays this window applies to. Canonical 3-letter
+    /// names (`mon`..`sun`), case-insensitive.
+    #[serde(default, rename = "daysOfWeek", alias = "days_of_week")]
+    pub days_of_week: Option<Vec<String>>,
+
+    #[serde(flatten, default, skip_serializing)]
+    pub unknown_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl TierGateWindowOverride {
@@ -1272,6 +1304,60 @@ impl TierGateWindowOverride {
         } else {
             utc_hour >= self.start_hour_utc || utc_hour < self.end_hour_utc
         }
+    }
+
+    /// Match a UTC weekday and hour against this window.
+    ///
+    /// `daysOfWeek` constrains the weekday on which the window starts. For a
+    /// wrap-around window, hours after midnight belong to the window that
+    /// started on the previous weekday (for example Friday 10:00Z through
+    /// Monday 01:00Z with `daysOfWeek: ["fri","sat","sun"]`). An absent or
+    /// empty weekday list applies on every day.
+    pub fn matches_utc_datetime(&self, weekday: chrono::Weekday, hour: u8) -> bool {
+        if !self.matches_utc_hour(hour) {
+            return false;
+        }
+        let Some(days) = self.days_of_week.as_ref().filter(|d| !d.is_empty()) else {
+            return true;
+        };
+        let allowed = |day: chrono::Weekday| {
+            days.iter()
+                .any(|name| parse_utc_weekday(name).is_some_and(|parsed| parsed == day))
+        };
+        let target_day = if self.start_hour_utc < self.end_hour_utc || hour >= self.start_hour_utc {
+            weekday
+        } else {
+            previous_weekday(weekday)
+        };
+        allowed(target_day)
+    }
+}
+
+/// Parse a canonical three-letter UTC weekday name (`mon`..`sun`),
+/// case-insensitively.
+pub fn parse_utc_weekday(raw: &str) -> Option<chrono::Weekday> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mon" => Some(chrono::Weekday::Mon),
+        "tue" => Some(chrono::Weekday::Tue),
+        "wed" => Some(chrono::Weekday::Wed),
+        "thu" => Some(chrono::Weekday::Thu),
+        "fri" => Some(chrono::Weekday::Fri),
+        "sat" => Some(chrono::Weekday::Sat),
+        "sun" => Some(chrono::Weekday::Sun),
+        _ => None,
+    }
+}
+
+fn previous_weekday(weekday: chrono::Weekday) -> chrono::Weekday {
+    use chrono::Weekday;
+    match weekday {
+        Weekday::Mon => Weekday::Sun,
+        Weekday::Tue => Weekday::Mon,
+        Weekday::Wed => Weekday::Tue,
+        Weekday::Thu => Weekday::Wed,
+        Weekday::Fri => Weekday::Thu,
+        Weekday::Sat => Weekday::Fri,
+        Weekday::Sun => Weekday::Sat,
     }
 }
 
@@ -1405,6 +1491,9 @@ pub struct TierGateConfig {
 
     #[serde(default, rename = "reasoningPolicy", alias = "reasoning_policy")]
     pub reasoning_policy: Option<ReasoningPolicyConfig>,
+
+    #[serde(flatten, default, skip_serializing)]
+    pub unknown_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl TierGateConfig {
@@ -1413,6 +1502,27 @@ impl TierGateConfig {
             .window_overrides
             .iter()
             .find(|ov| ov.matches_utc_hour(utc_hour));
+        self.effective_with_override(ov)
+    }
+
+    /// Resolve gate parameters for a concrete UTC weekday and hour, honoring
+    /// `daysOfWeek` restrictions on window overrides.
+    pub fn effective_at_utc_datetime(
+        &self,
+        weekday: chrono::Weekday,
+        utc_hour: u8,
+    ) -> EffectiveTierGate<'_> {
+        let ov = self
+            .window_overrides
+            .iter()
+            .find(|ov| ov.matches_utc_datetime(weekday, utc_hour));
+        self.effective_with_override(ov)
+    }
+
+    fn effective_with_override(
+        &self,
+        ov: Option<&TierGateWindowOverride>,
+    ) -> EffectiveTierGate<'_> {
         let mut eff = EffectiveTierGate {
             max_prompt_tokens: ov
                 .and_then(|o| o.max_prompt_tokens)
@@ -1498,6 +1608,7 @@ impl Default for TierGateConfig {
             exclude_images: false,
             window_overrides: Vec::new(),
             reasoning_policy: None,
+            unknown_fields: BTreeMap::new(),
         }
     }
 }
@@ -1564,7 +1675,7 @@ pub struct TierRetryConfig {
 /// harness never observes the failure; it only sees elevated latency. This
 /// trades strict fail-fast semantics for maximum message survival, which is
 /// the right trade for long-lived agent sessions.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrySweepConfig {
     /// Enable held-request re-cascading. Default: false (legacy fail-fast).
     #[serde(default)]
@@ -1591,6 +1702,9 @@ pub struct RetrySweepConfig {
     #[serde(default = "default_max_hold_ms")]
     #[serde(rename = "maxHoldMs")]
     pub max_hold_ms: u64,
+
+    #[serde(flatten, default, skip_serializing)]
+    pub unknown_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for RetrySweepConfig {
@@ -1600,6 +1714,7 @@ impl Default for RetrySweepConfig {
             max_sweeps: 0,
             sweep_cooldown_ms: default_sweep_cooldown_ms(),
             max_hold_ms: default_max_hold_ms(),
+            unknown_fields: BTreeMap::new(),
         }
     }
 }
@@ -1622,7 +1737,7 @@ pub struct RetryBudgetConfig {
 }
 
 /// Conversation-provider stickiness configuration.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StickySessionsConfig {
     /// Keep fallback conversations on their last successful provider family
     /// while eligible. Disabled by default pending live verification.
@@ -1633,6 +1748,9 @@ pub struct StickySessionsConfig {
     #[serde(default = "default_sticky_ttl_ms")]
     #[serde(rename = "ttlMs")]
     pub ttl_ms: u64,
+
+    #[serde(flatten, default, skip_serializing)]
+    pub unknown_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for StickySessionsConfig {
@@ -1640,6 +1758,7 @@ impl Default for StickySessionsConfig {
         Self {
             enabled: false,
             ttl_ms: default_sticky_ttl_ms(),
+            unknown_fields: BTreeMap::new(),
         }
     }
 }

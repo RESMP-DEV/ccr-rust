@@ -25,6 +25,103 @@ fn base_workload() -> RequestWorkload {
     }
 }
 
+fn minimax_m3_provider(protocol: ProviderProtocol) -> Provider {
+    serde_json::from_value(json!({
+        "name": "minimax-anthropic",
+        "api_base_url": "https://api.minimax.io/anthropic",
+        "api_key": "test-key",
+        "protocol": protocol,
+        "models": ["MiniMax-M3.1-Flash"]
+    }))
+    .expect("valid MiniMax provider")
+}
+
+#[test]
+fn minimax_m3_policy_resolved_none_keeps_adaptive_and_clamps_to_low() {
+    let provider = minimax_m3_provider(ProviderProtocol::Anthropic);
+    let policy = ReasoningPolicyConfig {
+        tool_continuation_max_effort: Some(ReasoningEffort::None),
+        ..Default::default()
+    };
+    let ctx = ReasoningContext {
+        policy: &policy,
+        workload: RequestWorkload {
+            is_tool_result_continuation: true,
+            ..base_workload()
+        },
+        interval_remaining_pct: None,
+        attempt_index: 0,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+        compaction: CompactionKind::None,
+    };
+    let mut body = json!({
+        "model": "MiniMax-M3.1-Flash",
+        "thinking": {"type": "enabled", "budget_tokens": 2048},
+        "messages": []
+    });
+
+    assert!(apply_reasoning_policy(
+        &provider,
+        "minimax-anthropic,MiniMax-M3.1-Flash",
+        &mut body,
+        ClientEffort::Known(ReasoningEffort::High),
+        &ctx
+    ));
+    assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(body["output_config"]["effort"], "low");
+    assert_ne!(body["output_config"]["effort"], "none");
+}
+
+#[test]
+fn minimax_m3_client_supplied_none_and_disabled_are_normalized() {
+    let provider = minimax_m3_provider(ProviderProtocol::Openai);
+    let policy = ReasoningPolicyConfig::default();
+    let ctx = ReasoningContext {
+        policy: &policy,
+        workload: base_workload(),
+        interval_remaining_pct: None,
+        attempt_index: 0,
+        is_hedge: false,
+        active_requests: 0,
+        is_strict: false,
+        compaction: CompactionKind::None,
+    };
+    let mut body = json!({
+        "model": "MiniMax-M3.1-Flash",
+        "reasoning_effort": "none",
+        "thinking": {"type": "disabled"},
+        "messages": []
+    });
+
+    apply_reasoning_policy(
+        &provider,
+        "minimax-anthropic,MiniMax-M3.1-Flash",
+        &mut body,
+        ClientEffort::Known(ReasoningEffort::None),
+        &ctx,
+    );
+    assert_eq!(body["reasoning_effort"], "low");
+    assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+
+    let mut anthropic_body = json!({
+        "model": "MiniMax-M3.1-Flash",
+        "thinking": {"type": "disabled"},
+        "output_config": {"effort": "none"},
+        "messages": []
+    });
+    apply_reasoning_policy(
+        &provider,
+        "minimax-anthropic,MiniMax-M3.1-Flash",
+        &mut anthropic_body,
+        ClientEffort::Known(ReasoningEffort::None),
+        &ctx,
+    );
+    assert_eq!(anthropic_body["thinking"], json!({"type": "adaptive"}));
+    assert_ne!(anthropic_body["output_config"]["effort"], "none");
+}
+
 #[test]
 fn reasoning_effort_parse_ordering_step_down_and_gemini_mapping() {
     assert_eq!(ReasoningEffort::parse("none"), Some(ReasoningEffort::None));
@@ -212,7 +309,7 @@ fn resolve_target_effort_respects_bypass_on_strict() {
 
     let policy_no_bypass = ReasoningPolicyConfig {
         bypass_on_strict: false,
-        ..policy
+        ..policy.clone()
     };
     let ctx_strict_apply = ReasoningContext {
         policy: &policy_no_bypass,

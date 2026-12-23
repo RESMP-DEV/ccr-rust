@@ -9,8 +9,9 @@
 //! filters ineligible candidates (prompt size or quota reserve floors) while
 //! always failing open on missing/stale quota snapshots or all-gated-out sets.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use chrono::{Datelike, Timelike};
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
@@ -18,6 +19,7 @@ use crate::config::{Config, EffectiveTierGate, TierGateConfig};
 use crate::quota::{QuotaSnapshot, QuotaTracker};
 use crate::routing::EwmaTracker;
 
+use super::routing_telemetry::RoutingTelemetry;
 use super::strict_model::ResolvedModel;
 use super::AnthropicRequest;
 
@@ -156,11 +158,18 @@ pub(super) fn sticky_conversation_key(request: &AnthropicRequest) -> Option<Stri
     )
 }
 
-fn effective_gate(gate: &TierGateConfig, utc_hour: u8) -> EffectiveTierGate<'_> {
-    gate.effective_at_utc_hour(utc_hour)
+fn effective_gate(
+    gate: &TierGateConfig,
+    utc_hour: u8,
+    weekday: Option<chrono::Weekday>,
+) -> EffectiveTierGate<'_> {
+    match weekday {
+        Some(weekday) => gate.effective_at_utc_datetime(weekday, utc_hour),
+        None => gate.effective_at_utc_hour(utc_hour),
+    }
 }
 
-fn tapered_interval_floor(
+pub(super) fn tapered_interval_floor(
     base_floor: f64,
     reset_floor: f64,
     remains_ms: Option<u64>,
@@ -400,14 +409,8 @@ fn evaluate_tier_gate_snapshot(
     (allowed, promote)
 }
 
-pub(super) fn current_utc_hour() -> u8 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    ((secs / 3600) % 24) as u8
-}
-
 /// Build the ordered candidate list and the pinned-prefix length.
+#[cfg(test)]
 pub(super) fn candidate_order(
     config: &Config,
     ewma_tracker: &EwmaTracker,
@@ -416,17 +419,64 @@ pub(super) fn candidate_order(
     resolved_model: &ResolvedModel,
     workload: RequestWorkload,
 ) -> (Vec<(String, String)>, usize) {
-    candidate_order_at_utc_hour(
+    candidate_order_with_telemetry(
         config,
         ewma_tracker,
         quota_tracker,
         tiers,
         resolved_model,
         workload,
-        current_utc_hour(),
+        None,
     )
 }
 
+/// Friendly aliases (no `,` in `client_model`, e.g. `ccr-primary`) that
+/// resolve to `Router.default` may be dynamically reordered across slot 0,
+/// while explicit `provider,model` pins and `X-CCR-Strict` remain pinned.
+pub(super) fn dynamic_pinned_prefix_len(
+    config: &Config,
+    resolved_model: &ResolvedModel,
+    ordered: &[(String, String)],
+    pinned_prefix_len: usize,
+) -> usize {
+    if resolved_model.strict.is_none()
+        && !resolved_model.client_model.contains(',')
+        && pinned_prefix_len == 1
+        && ordered
+            .first()
+            .is_some_and(|(tier, _)| tier == &config.router().default)
+    {
+        0
+    } else {
+        pinned_prefix_len
+    }
+}
+
+/// [`candidate_order`] with an optional telemetry sink for gated-out tiers.
+pub(super) fn candidate_order_with_telemetry(
+    config: &Config,
+    ewma_tracker: &EwmaTracker,
+    quota_tracker: &QuotaTracker,
+    tiers: &[String],
+    resolved_model: &ResolvedModel,
+    workload: RequestWorkload,
+    telemetry: Option<&RoutingTelemetry>,
+) -> (Vec<(String, String)>, usize) {
+    let now = chrono::Utc::now();
+    candidate_order_at_utc_datetime(
+        config,
+        ewma_tracker,
+        quota_tracker,
+        tiers,
+        resolved_model,
+        workload,
+        Some(now.weekday()),
+        u8::try_from(now.hour()).unwrap_or(0),
+        telemetry,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn candidate_order_at_utc_hour(
     config: &Config,
     ewma_tracker: &EwmaTracker,
@@ -435,6 +485,31 @@ pub(super) fn candidate_order_at_utc_hour(
     resolved_model: &ResolvedModel,
     workload: RequestWorkload,
     utc_hour: u8,
+) -> (Vec<(String, String)>, usize) {
+    candidate_order_at_utc_datetime(
+        config,
+        ewma_tracker,
+        quota_tracker,
+        tiers,
+        resolved_model,
+        workload,
+        None,
+        utc_hour,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn candidate_order_at_utc_datetime(
+    config: &Config,
+    ewma_tracker: &EwmaTracker,
+    quota_tracker: &QuotaTracker,
+    tiers: &[String],
+    resolved_model: &ResolvedModel,
+    workload: RequestWorkload,
+    weekday: Option<chrono::Weekday>,
+    utc_hour: u8,
+    telemetry: Option<&RoutingTelemetry>,
 ) -> (Vec<(String, String)>, usize) {
     let strict_model = resolved_model.strict.is_some();
 
@@ -515,7 +590,7 @@ pub(super) fn candidate_order_at_utc_hour(
         let (keep, promote) = match tier_gates.get(&tier) {
             None => (true, false),
             Some(gate) => {
-                let eff = effective_gate(gate, utc_hour);
+                let eff = effective_gate(gate, utc_hour, weekday);
                 let snapshot = fresh_snapshot(config, quota_tracker, eff.quota_source);
                 let bypassed = (strict_model && eff.bypass_on_strict)
                     || (!strict_model && idx < pinned_prefix_len && eff.bypass_on_direct);
@@ -527,6 +602,8 @@ pub(super) fn candidate_order_at_utc_hour(
                 surviving_pinned_prefix_len += 1;
             }
             surviving.push((tier, tier_name, promote));
+        } else if let Some(telemetry) = telemetry {
+            telemetry.record_gated_out(&tier);
         }
     }
 
@@ -635,6 +712,30 @@ mod tests {
             message_count: 1,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn candidate_order_reports_gated_out_tiers_to_telemetry() {
+        let config = load_test_config(base_router(json!({
+            "minimax,MiniMax-M4": {"maxPromptTokens": 1}
+        })));
+        let tiers = config.backend_tiers();
+        let ewma = EwmaTracker::new();
+        let quota = QuotaTracker::new();
+        let telemetry = super::RoutingTelemetry::new();
+
+        let (order, _) = candidate_order_with_telemetry(
+            &config,
+            &ewma,
+            &quota,
+            &tiers,
+            &unpinned_model(),
+            workload_tokens(10),
+            Some(&telemetry),
+        );
+        assert!(!order.iter().any(|(tier, _)| tier == "minimax,MiniMax-M4"));
+        let counters = telemetry.counters_snapshot();
+        assert_eq!(counters["minimax,MiniMax-M4"].gated_out, 1);
     }
 
     fn make_request(
@@ -2180,7 +2281,7 @@ mod tests {
             .tier_gates
             .get("minimax,MiniMax-M4")
             .expect("configured gate");
-        let eff = effective_gate(gate, 12);
+        let eff = effective_gate(gate, 12, None);
 
         // Snapshot (35%, 80%): above fallback floors (20%, 30%) but below promote floor (60%).
         let fallback_snap = QuotaSnapshot::new(Some(35.0), Some(80.0));

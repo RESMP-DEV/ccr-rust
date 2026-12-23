@@ -905,9 +905,11 @@ mod tests {
 
     #[test]
     fn test_should_capture_all_when_empty() {
+        let output_dir = tempdir().unwrap();
         let config = DebugCaptureConfig {
             enabled: true,
             providers: vec![], // Empty means capture all
+            output_dir: output_dir.path().to_string_lossy().to_string(),
             ..Default::default()
         };
 

@@ -638,6 +638,10 @@ fn build_router(
         .route("/v1/usage", get(metrics::usage_handler))
         .route("/v1/token-drift", get(metrics::token_drift_handler))
         .route("/v1/token-audit", get(metrics::token_audit_handler))
+        .route(
+            "/v1/routing/state",
+            get(router::routing_telemetry::routing_state_handler),
+        )
         .route("/v1/throughput", get(metrics::throughput_handler))
         .route(
             "/v1/frontend-metrics",

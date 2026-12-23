@@ -324,7 +324,7 @@ class WorkerDelegationDocumentationTests(unittest.TestCase):
 
     def test_shared_fallback_guide_splits_mixed_tasks_for_the_ccr_chain(self) -> None:
         guide = self.read("docs/shared-fallback-policy.md")
-        self.assertIn("Mixed tasks keep the governed MiniMax-first chain usable", guide)
+        self.assertIn("Mixed tasks keep the governed worker chain usable", guide)
         self.assertIn("live web or account access", guide)
         self.assertIn("separately authorized network worker", guide)
         self.assertIn("offline read-only worker", guide)

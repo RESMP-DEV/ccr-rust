@@ -10,9 +10,10 @@
 use axum::{http::HeaderValue, response::Response};
 use serde::{Deserialize, Serialize};
 
-use super::selection::{current_utc_hour, effective_max_prompt_tokens, fresh_snapshot};
+use super::selection::{effective_max_prompt_tokens, fresh_snapshot};
 use crate::config::Config;
 use crate::quota::QuotaTracker;
+use chrono::{Datelike, Timelike};
 
 pub(super) const X_CCR_CACHE_ECONOMICS_HEADER: &str = "x-ccr-cache-economics";
 
@@ -45,7 +46,11 @@ pub(super) fn build_cache_economics_header(
     let (effective_max_prompt_tokens, interval_remaining_pct, weekly_remaining_pct) =
         match config.router().tier_gates.get(tier) {
             Some(gate) => {
-                let eff = gate.effective_at_utc_hour(current_utc_hour());
+                let now = chrono::Utc::now();
+                let eff = gate.effective_at_utc_datetime(
+                    now.weekday(),
+                    u8::try_from(now.hour()).unwrap_or(0),
+                );
                 let snap = fresh_snapshot(config, quota_tracker, eff.quota_source);
                 let max_tokens = effective_max_prompt_tokens(&eff, snap.as_ref());
                 let interval_pct = snap.as_ref().and_then(|s| s.interval_remaining_pct);

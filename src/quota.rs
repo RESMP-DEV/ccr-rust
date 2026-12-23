@@ -16,6 +16,34 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::{Config, QuotaSourceConfig, QuotaSourceKind};
 
+/// Rolling telemetry window retained per quota source.
+const TELEMETRY_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Hard cap on retained samples per source.
+const TELEMETRY_MAX_SAMPLES: usize = 60;
+
+/// Derived rolling telemetry for one quota source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaSourceTelemetry {
+    pub source: String,
+    /// Positive value means remaining percentage is dropping per hour.
+    pub burn_rate_pct_per_hour: f64,
+    /// Positive urgency signal derived from the burn rate.
+    pub urgency_pct_per_hour: f64,
+    pub sample_count: usize,
+    pub interval_remaining_pct: Option<f64>,
+    pub weekly_remaining_pct: Option<f64>,
+    pub interval_remains_ms: Option<u64>,
+    pub weekly_remains_ms: Option<u64>,
+    pub captured_at: Option<Instant>,
+    pub window_duration: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QuotaSample {
+    at: Instant,
+    interval_remaining_pct: f64,
+}
+
 /// Point-in-time headroom percentages and rollover countdowns captured from a
 /// quota source.
 #[derive(Debug, Clone)]
@@ -55,6 +83,7 @@ impl QuotaSnapshot {
 #[derive(Debug, Default)]
 pub struct QuotaTracker {
     snapshots: RwLock<HashMap<String, QuotaSnapshot>>,
+    samples: RwLock<HashMap<String, Vec<QuotaSample>>>,
 }
 
 impl QuotaTracker {
@@ -63,7 +92,104 @@ impl QuotaTracker {
     }
 
     pub fn update(&self, source: &str, snapshot: QuotaSnapshot) {
+        self.record_telemetry_sample(
+            source,
+            snapshot.interval_remaining_pct,
+            snapshot.captured_at,
+        );
         self.snapshots.write().insert(source.to_string(), snapshot);
+    }
+
+    fn record_telemetry_sample(&self, source: &str, pct: Option<f64>, at: Instant) {
+        let Some(pct) = pct.filter(|value| value.is_finite()) else {
+            return;
+        };
+        let mut samples = self.samples.write();
+        let entry = samples.entry(source.to_string()).or_default();
+        // A rollover replenishes the remaining percentage. Discard the pre-
+        // rollover baseline so the slope can never turn negative or blend two
+        // unrelated quota intervals.
+        if entry
+            .last()
+            .is_some_and(|last| pct > last.interval_remaining_pct + f64::EPSILON)
+        {
+            entry.clear();
+        }
+        entry.push(QuotaSample {
+            at,
+            interval_remaining_pct: pct.clamp(0.0, 100.0),
+        });
+        prune_samples(entry, at);
+    }
+
+    /// Rolling telemetry for `source`, or `None` when no usable samples exist.
+    pub fn telemetry(&self, source: &str) -> Option<QuotaSourceTelemetry> {
+        self.telemetry_at(source, Instant::now())
+    }
+
+    /// Alias for [`QuotaTracker::telemetry`] for callers that prefer the
+    /// source-oriented name.
+    pub fn source_telemetry(&self, source: &str) -> Option<QuotaSourceTelemetry> {
+        self.telemetry(source)
+    }
+
+    /// Current positive burn rate for `source`, when enough samples exist.
+    pub fn burn_rate_pct_per_hour(&self, source: &str) -> Option<f64> {
+        self.telemetry(source)
+            .map(|telemetry| telemetry.burn_rate_pct_per_hour)
+    }
+
+    /// Current positive urgency rate for `source`, when enough samples exist.
+    pub fn urgency_pct_per_hour(&self, source: &str) -> Option<f64> {
+        self.telemetry(source)
+            .map(|telemetry| telemetry.urgency_pct_per_hour)
+    }
+
+    /// Number of samples currently retained for `source`.
+    pub fn sample_count(&self, source: &str) -> usize {
+        self.telemetry(source)
+            .map(|telemetry| telemetry.sample_count)
+            .unwrap_or(0)
+    }
+
+    fn telemetry_at(&self, source: &str, now: Instant) -> Option<QuotaSourceTelemetry> {
+        let samples = self.samples.read();
+        let entry = samples.get(source)?;
+        let cutoff = now.checked_sub(TELEMETRY_WINDOW)?;
+        let retained: Vec<QuotaSample> = entry
+            .iter()
+            .copied()
+            .filter(|sample| sample.at >= cutoff && sample.at <= now)
+            .collect();
+        if retained.is_empty() {
+            return None;
+        }
+        let (first, last) = (retained[0], retained[retained.len() - 1]);
+        let elapsed_hours = last
+            .at
+            .checked_duration_since(first.at)
+            .map(|duration| duration.as_secs_f64() / 3600.0)
+            .unwrap_or(0.0);
+        let burn_rate = if elapsed_hours > 0.0 {
+            ((first.interval_remaining_pct - last.interval_remaining_pct) / elapsed_hours).max(0.0)
+        } else {
+            0.0
+        };
+        let snapshot = self.snapshots.read().get(source).cloned();
+        Some(QuotaSourceTelemetry {
+            source: source.to_string(),
+            burn_rate_pct_per_hour: burn_rate,
+            urgency_pct_per_hour: burn_rate,
+            sample_count: retained.len(),
+            interval_remaining_pct: snapshot
+                .as_ref()
+                .and_then(|snap| snap.interval_remaining_pct),
+            weekly_remaining_pct: snapshot.as_ref().and_then(|snap| snap.weekly_remaining_pct),
+            interval_remains_ms: snapshot.as_ref().and_then(|snap| snap.interval_remains_ms),
+            weekly_remains_ms: snapshot.as_ref().and_then(|snap| snap.weekly_remains_ms),
+            captured_at: snapshot.as_ref().map(|snap| snap.captured_at),
+            window_duration: TELEMETRY_WINDOW,
+        })
     }
 
     /// Return the snapshot for `source` only if present and fresher than
@@ -80,6 +206,9 @@ impl QuotaTracker {
     /// Prune any cached snapshots whose source name is not in `active`.
     pub fn retain_sources(&self, active: &HashSet<&str>) {
         self.snapshots
+            .write()
+            .retain(|source, _| active.contains(source.as_str()));
+        self.samples
             .write()
             .retain(|source, _| active.contains(source.as_str()));
     }
@@ -186,6 +315,16 @@ impl QuotaTracker {
             weekly_remains_ms,
             captured_at: Instant::now(),
         })
+    }
+}
+
+fn prune_samples(samples: &mut Vec<QuotaSample>, now: Instant) {
+    match now.checked_sub(TELEMETRY_WINDOW) {
+        Some(cutoff) => samples.retain(|sample| sample.at >= cutoff && sample.at <= now),
+        None => samples.clear(),
+    }
+    if samples.len() > TELEMETRY_MAX_SAMPLES {
+        samples.drain(0..samples.len() - TELEMETRY_MAX_SAMPLES);
     }
 }
 
@@ -701,6 +840,52 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_burn_rate_uses_rolling_window_and_resets_on_rollover() {
+        let tracker = QuotaTracker::new();
+        let now = Instant::now();
+
+        // Expired samples are outside the 15-minute window.
+        tracker.record_telemetry_sample("plan", Some(90.0), now - Duration::from_secs(3600));
+        // Two in-window samples drop 10 percentage points in 10 minutes.
+        tracker.record_telemetry_sample("plan", Some(60.0), now - Duration::from_secs(600));
+        tracker.record_telemetry_sample("plan", Some(50.0), now);
+
+        let telemetry = tracker
+            .telemetry_at("plan", now)
+            .expect("in-window telemetry");
+        assert_eq!(telemetry.source, "plan");
+        assert_eq!(telemetry.sample_count, 2);
+        assert_eq!(telemetry.window_duration, Duration::from_secs(900));
+        assert!((telemetry.burn_rate_pct_per_hour - 60.0).abs() < 1e-9);
+        assert!((telemetry.urgency_pct_per_hour - 60.0).abs() < 1e-9);
+
+        // A rollover replenishes remaining percentage; the pre-rollover
+        // baseline must be discarded rather than producing a negative slope.
+        tracker.record_telemetry_sample("plan", Some(95.0), now + Duration::from_secs(1));
+        let reset = tracker
+            .telemetry_at("plan", now + Duration::from_secs(1))
+            .expect("post-rollover telemetry");
+        assert_eq!(reset.sample_count, 1);
+        assert_eq!(reset.burn_rate_pct_per_hour, 0.0);
+        assert_eq!(reset.urgency_pct_per_hour, 0.0);
+    }
+
+    #[test]
+    fn telemetry_retains_at_most_sixty_samples_per_source() {
+        let tracker = QuotaTracker::new();
+        let now = Instant::now();
+        for index in 0..70 {
+            tracker.record_telemetry_sample(
+                "plan",
+                Some(100.0 - index as f64),
+                now - Duration::from_secs(600 - index),
+            );
+        }
+        let telemetry = tracker.telemetry_at("plan", now).unwrap();
+        assert_eq!(telemetry.sample_count, 60);
+    }
+
+    #[test]
     fn tracker_stale_snapshot_returns_none_fail_open() {
         let tracker = QuotaTracker::new();
         assert!(tracker
@@ -760,6 +945,7 @@ mod tests {
             stale_after_ms: 60000,
             request_timeout_ms: 1000,
             snapshot_file: Some(file_path.to_str().unwrap().to_string()),
+            unknown_fields: Default::default(),
         };
         let client = reqwest::Client::new();
         let snap = poll_once(&client, "local_file", &src)
@@ -780,6 +966,7 @@ mod tests {
             stale_after_ms: 60000,
             request_timeout_ms: 1000,
             snapshot_file: Some(dir.path().to_str().unwrap().to_string()),
+            unknown_fields: Default::default(),
         };
         let client = reqwest::Client::new();
         assert!(poll_once(&client, "dir_source", &src).await.is_none());
@@ -836,6 +1023,7 @@ mod tests {
             stale_after_ms: 60000,
             request_timeout_ms: 1000,
             snapshot_file: Some(file_path.to_str().unwrap().to_string()),
+            unknown_fields: Default::default(),
         };
         let client = reqwest::Client::new();
         let snap = poll_once(&client, "aged_file", &src)

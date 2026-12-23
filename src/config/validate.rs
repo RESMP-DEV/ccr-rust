@@ -8,12 +8,14 @@
 use std::collections::HashSet;
 
 use anyhow::{anyhow, Result};
+use chrono::Weekday;
 
+use super::dynamic_order::{DynamicCostWindow, DynamicOrderConfig};
 use super::model_map;
 use super::plugins::{PluginOnError, PluginStages, PluginsConfig};
 use super::types::{
-    EffectiveTierGate, ModelAliasTarget, Provider, ProviderProtocol, QuotaSourceKind,
-    ReasoningPolicyConfig, RouterConfig, TierRetryConfig,
+    parse_utc_weekday, EffectiveTierGate, ModelAliasTarget, Provider, ProviderProtocol,
+    QuotaSourceKind, ReasoningPolicyConfig, RouterConfig, TierRetryConfig,
 };
 use super::ConfigFile;
 use crate::transformer::TransformerRegistry;
@@ -23,6 +25,7 @@ pub(super) const REASONING_EFFORT_VALUES: &[&str] =
 
 /// Run all semantic and cross-section validations on a parsed `ConfigFile`.
 pub(super) fn validate_parsed_config(file: &ConfigFile) -> Result<()> {
+    validate_unknown_keys(file)?;
     validate_client_listener(file)?;
     validate_provider_contracts(&file.providers)?;
     validate_model_aliases(&file.router, &file.providers)?;
@@ -34,6 +37,264 @@ pub(super) fn validate_parsed_config(file: &ConfigFile) -> Result<()> {
     validate_direct_routing_conflicts(&file.router)?;
     file.plugins.validate()?;
     validate_transformer_entries(file)
+}
+
+fn reject_unknown_fields(
+    path: &str,
+    fields: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    // `Frontend` is a legacy example-config section with no runtime consumer.
+    if let Some((key, _value)) = fields.iter().find(|(key, _value)| {
+        !is_documentation_key(key) && !(path == "ConfigFile" && key.as_str() == "Frontend")
+    }) {
+        anyhow::bail!("unknown configuration key `{path}.{key}`");
+    }
+    Ok(())
+}
+
+/// Shipped example configs use `_comment`, `_doc`, and `_readme` keys as
+/// inline documentation. They are not runtime settings, so strict validation
+/// ignores them while still rejecting every other unrecognized key.
+fn is_documentation_key(key: &str) -> bool {
+    key.starts_with("_comment") || key.starts_with("_doc") || key.starts_with("_readme")
+}
+
+/// Fail closed on unrecognized keys at every strictly-validated config layer.
+///
+/// Serde captures leftovers in `unknown_fields`; this reports the full
+/// operator-facing dotted path so a typo cannot be silently ignored by
+/// startup, `ccr-rust validate`, or `/admin/reload`.
+pub(super) fn validate_unknown_keys(file: &ConfigFile) -> Result<()> {
+    reject_unknown_fields("ConfigFile", &file.unknown_fields)?;
+    let router = &file.router;
+    reject_unknown_fields("Router", &router.unknown_fields)?;
+
+    for (source_name, source) in &router.quota_sources {
+        reject_unknown_fields(
+            &format!("Router.quotaSources.{source_name}"),
+            &source.unknown_fields,
+        )?;
+    }
+
+    reject_unknown_fields(
+        "Router.stickySessions",
+        &router.sticky_sessions.unknown_fields,
+    )?;
+    reject_unknown_fields("Router.retrySweeps", &router.retry_sweeps.unknown_fields)?;
+
+    for (tier_key, gate) in &router.tier_gates {
+        let tier_path = format!("Router.tierGates.{tier_key}");
+        reject_unknown_fields(&tier_path, &gate.unknown_fields)?;
+        if let Some(policy) = gate.reasoning_policy.as_ref() {
+            reject_unknown_fields(
+                &format!("{tier_path}.reasoningPolicy"),
+                &policy.unknown_fields,
+            )?;
+        }
+        for (idx, window) in gate.window_overrides.iter().enumerate() {
+            let window_path = format!("{tier_path}.windowOverrides[{idx}]");
+            reject_unknown_fields(&window_path, &window.unknown_fields)?;
+            if let Some(policy) = window.reasoning_policy.as_ref() {
+                reject_unknown_fields(
+                    &format!("{window_path}.reasoningPolicy"),
+                    &policy.unknown_fields,
+                )?;
+            }
+        }
+    }
+
+    if let Some(order) = router.dynamic_order.as_ref() {
+        let order_path = "Router.dynamicOrder";
+        reject_unknown_fields(order_path, &order.unknown_fields)?;
+        reject_unknown_fields(
+            &format!("{order_path}.weights"),
+            &order.weights.unknown_fields,
+        )?;
+        for (idx, tier) in order.tiers.iter().enumerate() {
+            let tier_path = format!("{order_path}.tiers[{idx}]");
+            reject_unknown_fields(&tier_path, &tier.unknown_fields)?;
+            for (window_idx, window) in tier.cost_windows.iter().enumerate() {
+                reject_unknown_fields(
+                    &format!("{tier_path}.costWindows[{window_idx}]"),
+                    &window.unknown_fields,
+                )?;
+            }
+        }
+        validate_dynamic_order(order, router)?;
+    }
+
+    Ok(())
+}
+
+/// Reject zero, negative, non-finite, or otherwise unusable dynamic-order
+/// numbers with the full operator-facing dotted path.
+fn require_finite_positive(path: &str, value: f64) -> Result<()> {
+    anyhow::ensure!(
+        value.is_finite() && value > 0.0,
+        "{path} must be a finite number > 0 (got {value})"
+    );
+    Ok(())
+}
+
+fn require_finite_non_negative(path: &str, value: f64) -> Result<()> {
+    anyhow::ensure!(
+        value.is_finite() && value >= 0.0,
+        "{path} must be a finite number >= 0 (got {value})"
+    );
+    Ok(())
+}
+
+/// `provider,model` route format: exactly one comma, both halves non-empty.
+fn validate_dynamic_route_format(path: &str, route: &str) -> Result<()> {
+    let mut parts = route.split(',');
+    let provider = parts.next().unwrap_or_default().trim();
+    let model = parts.next().unwrap_or_default().trim();
+    let extra = parts.next();
+    anyhow::ensure!(
+        !provider.is_empty() && !model.is_empty() && extra.is_none(),
+        "{path}.route must be `provider,model` with non-empty halves (got {route:?})"
+    );
+    Ok(())
+}
+
+fn validate_dynamic_cost_window(path: &str, window: &DynamicCostWindow) -> Result<()> {
+    if window.start_hour_utc > 23 {
+        anyhow::bail!(
+            "{path}.startHourUtc must be in 0..=23 (got {})",
+            window.start_hour_utc
+        );
+    }
+    if window.end_hour_utc > 24 {
+        anyhow::bail!(
+            "{path}.endHourUtc must be in 0..=24 (got {})",
+            window.end_hour_utc
+        );
+    }
+    if window.end_hour_utc == 24 && window.start_hour_utc != 0 {
+        anyhow::bail!(
+            "{path}.endHourUtc 24 (full day) requires startHourUtc 0; use allDay for unambiguous all-day windows"
+        );
+    }
+    if !window.all_day && window.start_hour_utc == window.end_hour_utc {
+        anyhow::bail!(
+            "{path} has startHourUtc == endHourUtc and matches nothing; set allDay: true for an all-day window"
+        );
+    }
+    if let Some(days) = window.days_of_week.as_ref().filter(|days| !days.is_empty()) {
+        for day in days {
+            if super::types::parse_utc_weekday(day).is_none() {
+                anyhow::bail!(
+                    "{path}.daysOfWeek entries must be case-insensitive `mon`..`sun` (got {day:?})"
+                );
+            }
+        }
+    }
+    let from = parse_rfc3339_field(
+        path,
+        "effectiveFromUtc",
+        window.effective_from_utc.as_deref(),
+    )?;
+    let until = parse_rfc3339_field(
+        path,
+        "effectiveUntilUtc",
+        window.effective_until_utc.as_deref(),
+    )?;
+    if let (Some(from), Some(until)) = (from, until) {
+        anyhow::ensure!(
+            from < until,
+            "{path}.effectiveFromUtc must be < effectiveUntilUtc"
+        );
+    }
+    if let Some(multiplier) = window.multiplier {
+        require_finite_positive(&format!("{path}.multiplier"), multiplier)?;
+    }
+    if let Some(base_cost) = window.base_cost_override {
+        require_finite_positive(&format!("{path}.baseCostOverride"), base_cost)?;
+    }
+    Ok(())
+}
+
+fn parse_rfc3339_field(
+    path: &str,
+    field: &str,
+    raw: Option<&str>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    raw.map(|raw| {
+        chrono::DateTime::parse_from_rfc3339(raw)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .map_err(|_| anyhow!("{path}.{field} must be an RFC-3339 timestamp (got {raw:?})"))
+    })
+    .transpose()
+}
+
+fn validate_dynamic_order(order: &DynamicOrderConfig, router: &RouterConfig) -> Result<()> {
+    let weights_path = "Router.dynamicOrder.weights";
+    let weights = &order.weights;
+    require_finite_non_negative(
+        &format!("{weights_path}.costExponent"),
+        weights.cost_exponent,
+    )?;
+    require_finite_non_negative(
+        &format!("{weights_path}.headroomWeight"),
+        weights.headroom_weight,
+    )?;
+    require_finite_non_negative(
+        &format!("{weights_path}.weeklyScarcityPower"),
+        weights.weekly_scarcity_power,
+    )?;
+    require_finite_non_negative(
+        &format!("{weights_path}.urgencyBoostWeight"),
+        weights.urgency_boost_weight,
+    )?;
+    require_finite_non_negative(
+        &format!("{weights_path}.targetUrgencyPctPerHour"),
+        weights.target_urgency_pct_per_hour,
+    )?;
+    require_finite_non_negative(
+        &format!("{weights_path}.burnRatePenaltyWeight"),
+        weights.burn_rate_penalty_weight,
+    )?;
+    require_finite_positive(
+        &format!("{weights_path}.maxBurnRatePctPerHour"),
+        weights.max_burn_rate_pct_per_hour,
+    )?;
+    require_finite_non_negative(
+        &format!("{weights_path}.stickyBonusMax"),
+        weights.sticky_bonus_max,
+    )?;
+    require_finite_positive(
+        &format!("{weights_path}.stickyFullTokens"),
+        weights.sticky_full_tokens,
+    )?;
+
+    for (idx, tier) in order.tiers.iter().enumerate() {
+        let tier_path = format!("Router.dynamicOrder.tiers[{idx}]");
+        validate_dynamic_route_format(&tier_path, &tier.route)?;
+        if let Some(source) = tier.quota_source.as_deref() {
+            anyhow::ensure!(
+                router.quota_sources.contains_key(source),
+                "{tier_path}.quotaSource must reference a Router.quotaSources key (got {source:?})"
+            );
+        }
+        require_finite_positive(&format!("{tier_path}.baseWeight"), tier.base_weight)?;
+        require_finite_positive(&format!("{tier_path}.baseCost"), tier.base_cost)?;
+        anyhow::ensure!(
+            tier.cache_read_discount.is_finite()
+                && (0.0..=0.95).contains(&tier.cache_read_discount),
+            "{tier_path}.cacheReadDiscount must be a finite number in 0.0..=0.95 (got {})",
+            tier.cache_read_discount
+        );
+        if let Some(target) = tier.target_urgency_pct_per_hour {
+            require_finite_non_negative(&format!("{tier_path}.targetUrgencyPctPerHour"), target)?;
+        }
+        for (window_idx, window) in tier.cost_windows.iter().enumerate() {
+            validate_dynamic_cost_window(
+                &format!("{tier_path}.costWindows[{window_idx}]"),
+                window,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Reject configs that name a transformer no registry (built-in or plugin)
@@ -414,6 +675,14 @@ fn validate_quota_and_tier_gates_with_override(
                 "Router.tierGates '{tier_key}' {scope} startHourUtc and endHourUtc must differ (got {})",
                 ov.start_hour_utc
             );
+            if let Some(days) = ov.days_of_week.as_ref() {
+                for day in days {
+                    anyhow::ensure!(
+                        parse_utc_weekday(day).is_some(),
+                        "Router.tierGates '{tier_key}' {scope} daysOfWeek entry {day:?} must be a canonical UTC weekday (mon..sun)"
+                    );
+                }
+            }
             if let Some(max_tokens) = ov.max_prompt_tokens {
                 anyhow::ensure!(
                     max_tokens > 0,
@@ -490,25 +759,38 @@ fn validate_quota_and_tier_gates_with_override(
             }
         }
 
-        for hour in 0_u8..24 {
-            let matching: Vec<usize> = gate
-                .window_overrides
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, ov)| ov.matches_utc_hour(hour).then_some(idx))
-                .collect();
-            anyhow::ensure!(
-                matching.len() <= 1,
-                "Router.tierGates '{tier_key}' windowOverrides {:?} overlap at UTC hour {hour}",
-                matching
-            );
-            if !matching.is_empty() {
-                let eff = gate.effective_at_utc_hour(hour);
-                validate_effective_tier_gate(
-                    tier_key,
-                    &format!("windowOverrides[{}] at UTC hour {hour}", matching[0]),
-                    &eff,
-                )?;
+        for weekday in [
+            Weekday::Mon,
+            Weekday::Tue,
+            Weekday::Wed,
+            Weekday::Thu,
+            Weekday::Fri,
+            Weekday::Sat,
+            Weekday::Sun,
+        ] {
+            for hour in 0_u8..24 {
+                let matching: Vec<usize> = gate
+                    .window_overrides
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, ov)| ov.matches_utc_datetime(weekday, hour).then_some(idx))
+                    .collect();
+                anyhow::ensure!(
+                    matching.len() <= 1,
+                    "Router.tierGates '{tier_key}' windowOverrides {:?} overlap at UTC hour {hour} ({weekday:?})",
+                    matching
+                );
+                if !matching.is_empty() {
+                    let eff = gate.effective_at_utc_datetime(weekday, hour);
+                    validate_effective_tier_gate(
+                        tier_key,
+                        &format!(
+                            "windowOverrides[{}] at {weekday:?} UTC hour {hour}",
+                            matching[0]
+                        ),
+                        &eff,
+                    )?;
+                }
             }
         }
     }
