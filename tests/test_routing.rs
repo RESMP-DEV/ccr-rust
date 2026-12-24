@@ -6,7 +6,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::routing::{get, post};
 use axum::Router;
-use serde_json::json;
+use serde_json::{json, Value};
 use tower::ServiceExt;
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -525,29 +525,24 @@ fn model_alias_targets_may_not_chain_through_another_alias() {
 
 /// Helper: build a Config pointing at the given mock server URL.
 fn make_test_config(mock_url: &str, tier_retries: HashMap<String, TierRetryConfig>) -> String {
-    let config = json!({
-        "Providers": [
-            {
-                "name": "mock",
-                "api_base_url": mock_url,
-                "api_key": "test-key",
-                "models": ["test-model"]
-            }
-        ],
-        "Router": {
-            "default": "mock,test-model",
-            "tierRetries": tier_retries.into_iter().map(|(k, v)| {
-                (k, json!({
-                    "max_retries": v.max_retries,
-                    "base_backoff_ms": v.base_backoff_ms,
-                    "backoff_multiplier": v.backoff_multiplier,
-                    "max_backoff_ms": v.max_backoff_ms,
-                }))
-            }).collect::<serde_json::Map<String, serde_json::Value>>()
-        },
-        "API_TIMEOUT_MS": 5000
-    });
-
+    let mut config: Value =
+        serde_json::from_str(&support::make_test_config("openai", mock_url)).unwrap();
+    config["Router"]["tierRetries"] = serde_json::Value::Object(
+        tier_retries
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    json!({
+                        "max_retries": v.max_retries,
+                        "base_backoff_ms": v.base_backoff_ms,
+                        "backoff_multiplier": v.backoff_multiplier,
+                        "max_backoff_ms": v.max_backoff_ms,
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
+    );
     serde_json::to_string_pretty(&config).unwrap()
 }
 

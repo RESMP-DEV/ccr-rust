@@ -9,7 +9,7 @@ use axum::Router;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use support::{messages_request, skip_if_localhost_bind_unavailable, spawn_upstream};
+use support::{messages_request, skip_if_localhost_bind_unavailable, spawn_upstream, write_config};
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -48,14 +48,6 @@ async fn spawn_upstream_counted(
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let url = spawn_upstream(app_builder(hits.clone())).await;
     (url, hits)
-}
-
-fn write_config(value: serde_json::Value) -> (tempfile::TempDir, ccr_rust::config::Config) {
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
-    let cfg = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    (dir, cfg)
 }
 
 async fn anthropic_ping_message_start_then_error_response() -> axum::response::Response {

@@ -21,42 +21,21 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use ccr_rust::router::ThoughtSignatureCache;
-use support::skip_if_localhost_bind_unavailable;
+use support::{build_responses_app, skip_if_localhost_bind_unavailable};
 mod support;
 
 const GEMINI_PATH: &str = "/generativelanguage.googleapis.com/v1beta/openai";
 const GEMINI_CHAT_PATH: &str = "/generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 const BYPASS_SIG: &str = "skip_thought_signature_validator";
 
-fn build_app(config: ccr_rust::config::Config) -> Router {
-    let state = ccr_rust::router::AppState::from_config(config).unwrap();
-
-    Router::new()
-        .route("/v1/messages", post(ccr_rust::router::handle_messages))
-        .route(
-            "/v1/chat/completions",
-            post(ccr_rust::router::handle_chat_completions),
-        )
-        .route("/v1/responses", post(ccr_rust::router::handle_responses))
-        .with_state(state)
-}
-
 fn load_config(providers: Value, default_route: &str) -> ccr_rust::config::Config {
-    let config_json = json!({
+    support::load_config(&json!({
         "Providers": providers,
         "Router": {
             "default": default_route
         },
         "API_TIMEOUT_MS": 5000
-    });
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(
-        &config_path,
-        serde_json::to_string_pretty(&config_json).unwrap(),
-    )
-    .unwrap();
-    ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap()
+    }))
 }
 
 fn extract_tool_call_signature(request_body: &Value, call_id: &str) -> Option<String> {
@@ -182,7 +161,7 @@ async fn non_streaming_gemini_thought_signature_round_trip() {
         }]),
         "gemini,gemini-4-hydrogen",
     );
-    let app = build_app(config);
+    let app = build_responses_app(config);
 
     let turn1_req = json!({
         "model": "gemini,gemini-4-hydrogen",
@@ -402,7 +381,7 @@ async fn streaming_gemini_thought_signature_round_trip() {
         }]),
         "gemini,gemini-4-hydrogen",
     );
-    let app = build_app(config);
+    let app = build_responses_app(config);
 
     let turn1_req = json!({
         "model": "gemini,gemini-4-hydrogen",
@@ -541,7 +520,7 @@ async fn cross_provider_fallback_uses_bypass_for_unknown_call_id() {
         ]),
         "other,other-model",
     );
-    let app = build_app(config);
+    let app = build_responses_app(config);
 
     let turn1_req = json!({
         "model": "other,other-model",
@@ -638,7 +617,7 @@ async fn parallel_indexless_gemini_sse_tool_calls_complete_cleanly_on_responses(
         }]),
         "gemini,gemini-4-hydrogen",
     );
-    let app = build_app(config);
+    let app = build_responses_app(config);
     let req_body = json!({
         "model": "gemini,gemini-4-hydrogen",
         "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run pwd and ls"}]}],
@@ -716,7 +695,7 @@ async fn gemini_normalizer_appends_user_continuation_after_trailing_assistant_tu
         }]),
         "gemini,gemini-4-hydrogen",
     );
-    let app = build_app(config);
+    let app = build_responses_app(config);
     let req_body = json!({
         "model": "gemini,gemini-4-hydrogen",
         "input": [
@@ -780,7 +759,7 @@ async fn gemini_normalizer_pops_empty_assistant_turn_and_keeps_user_and_tool_cal
         }]),
         "gemini,gemini-4-hydrogen",
     );
-    let app = build_app(config);
+    let app = build_responses_app(config);
 
     // Case 1: trailing empty assistant turn is popped, leaving the user turn last without "Continue.".
     let empty_trailing_req = json!({
@@ -880,7 +859,7 @@ async fn repeated_zero_index_parallel_tool_calls_stay_separate_across_responses_
         }]),
         "gemini,gemini-4-hydrogen",
     );
-    let app = build_app(config);
+    let app = build_responses_app(config);
     let req_body = json!({
         "model": "gemini,gemini-4-hydrogen",
         "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run pwd and ls"}]}],
@@ -1054,7 +1033,7 @@ async fn custom_tool_apply_patch_round_trip_streams_custom_tool_call_and_replays
         }]),
         "gemini,gemini-4-hydrogen",
     );
-    let app = build_app(config);
+    let app = build_responses_app(config);
 
     let tools = json!([
         {
@@ -1352,7 +1331,7 @@ async fn messages_gemini_strips_thinking_and_maps_stop_with_tool_calls_to_tool_u
         }]),
         "gemini,gemini-4-hydrogen",
     );
-    let app = build_app(config);
+    let app = build_responses_app(config);
 
     let base_req = |stream: bool| {
         json!({
