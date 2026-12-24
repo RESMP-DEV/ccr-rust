@@ -320,7 +320,28 @@ pub(super) fn translate_request_anthropic_to_openai(
             }
         }
 
+        // Tool-result blocks are represented by the `role: "tool"` messages
+        // emitted above. Keep only the remaining blocks so the original
+        // tool_result payload is never duplicated into a phantom user turn,
+        // and skip a tool-result-only user turn entirely.
         let mut content_source = msg.content.clone();
+        if role == "user" {
+            if let Some(arr) = msg.content.as_array() {
+                let remaining: Vec<serde_json::Value> = arr
+                    .iter()
+                    .filter(|block| {
+                        block.get("type").and_then(|t| t.as_str()) != Some("tool_result")
+                    })
+                    .cloned()
+                    .collect();
+                if remaining.len() != arr.len() {
+                    if remaining.is_empty() {
+                        continue;
+                    }
+                    content_source = serde_json::Value::Array(remaining);
+                }
+            }
+        }
         let mut tool_calls: Option<Vec<OpenAIToolCall>> = None;
         let mut reasoning_content: Option<String> = None;
         let mut reasoning_blocks: Option<Vec<serde_json::Value>> = None;
