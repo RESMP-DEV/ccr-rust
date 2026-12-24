@@ -12,11 +12,9 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::routing::post;
-use axum::Router;
 use serde_json::json;
 use std::io::Write;
-use support::skip_if_localhost_bind_unavailable;
+use support::{build_messages_app, skip_if_localhost_bind_unavailable};
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -28,14 +26,6 @@ fn write_config_file(config_json: &serde_json::Value) -> tempfile::NamedTempFile
     serde_json::to_writer_pretty(&mut f, config_json).unwrap();
     f.flush().unwrap();
     f
-}
-
-/// Build the Axum app with test state.
-fn build_app(config: ccr_rust::config::Config) -> Router {
-    let state = ccr_rust::router::AppState::from_config(config).unwrap();
-    Router::new()
-        .route("/v1/messages", post(ccr_rust::router::handle_messages))
-        .with_state(state)
 }
 
 /// Skip integration tests that require opening localhost sockets.
@@ -128,7 +118,7 @@ async fn anthropic_nonstream_cache_fields_recorded_and_priced() {
     });
     let config_file = write_config_file(&config_json);
     let config = ccr_rust::config::Config::from_file(config_file.path().to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_messages_app(config);
 
     let request_body = json!({
         "model": "cache-nonstream-probe,claude-sonnet-4-6",
@@ -255,7 +245,7 @@ async fn anthropic_stream_message_start_cache_fields_recorded() {
     });
     let config_file = write_config_file(&config_json);
     let config = ccr_rust::config::Config::from_file(config_file.path().to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_messages_app(config);
 
     let request_body = json!({
         "model": "cache-stream-probe,claude-sonnet-4-6",
@@ -345,7 +335,7 @@ async fn openai_cached_tokens_priced_at_cached_rate() {
     });
     let config_file = write_config_file(&config_json);
     let config = ccr_rust::config::Config::from_file(config_file.path().to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_messages_app(config);
 
     let request_body = json!({
         "model": "cache-openai-probe,claude-sonnet-4-6",
@@ -438,7 +428,7 @@ async fn run_openai_stream_usage_case(
     });
     let config_file = write_config_file(&config_json);
     let config = ccr_rust::config::Config::from_file(config_file.path().to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_messages_app(config);
     let message_content = if prompt_tokens == 0 && cached_tokens > 0 {
         "alpha beta gamma delta ".repeat(1000)
     } else {
@@ -583,7 +573,7 @@ async fn openai_nonstream_missing_usage_uses_local_estimates() {
     });
     let config_file = write_config_file(&config_json);
     let config = ccr_rust::config::Config::from_file(config_file.path().to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_messages_app(config);
 
     let request_body = json!({
         "model": "openai-missing-usage-probe,claude-sonnet-4-6",

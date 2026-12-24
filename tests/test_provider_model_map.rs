@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use support::skip_if_localhost_bind_unavailable;
+use support::{build_messages_app, skip_if_localhost_bind_unavailable};
 
 async fn send(app: &Router, body: Value) -> (StatusCode, Value) {
     support::send_json(app, "/v1/messages", body).await
@@ -89,14 +89,6 @@ fn load_config_result(config_json: &Value) -> Result<ccr_rust::config::Config, S
     ccr_rust::config::Config::from_file(path.to_str().unwrap()).map_err(|e| e.to_string())
 }
 
-/// Build the Axum app with test state.
-fn build_app(config: ccr_rust::config::Config) -> Router {
-    let state = ccr_rust::router::AppState::from_config(config).unwrap();
-    Router::new()
-        .route("/v1/messages", post(ccr_rust::router::handle_messages))
-        .with_state(state)
-}
-
 /// Send an Anthropic-shaped client request and return the status and body.
 /// A retired model id pinned by a client is aliased onto its successor: the
 /// upstream receives the mapped id and the client response reports it.
@@ -114,7 +106,7 @@ async fn provider_model_map_aliases_retired_model_for_upstream() {
         "zai,glm-5.3",
     ))
     .expect("config with a registered model map target must load");
-    let app = build_app(config);
+    let app = build_messages_app(config);
 
     let (status, body) = send(
         &app,
@@ -155,7 +147,7 @@ async fn provider_model_map_leaves_unmapped_model_unchanged() {
         "zai,glm-5.5",
     ))
     .expect("config with a registered model map target must load");
-    let app = build_app(config);
+    let app = build_messages_app(config);
 
     let (status, body) = send(
         &app,

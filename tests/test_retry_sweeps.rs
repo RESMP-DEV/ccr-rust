@@ -16,8 +16,10 @@ use axum::Router;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use support::skip_if_localhost_bind_unavailable;
-use support::spawn_blocking_upstream;
+use support::{
+    build_messages_app, load_config_str, skip_if_localhost_bind_unavailable,
+    spawn_blocking_upstream,
+};
 use tower::ServiceExt;
 mod support;
 
@@ -89,23 +91,11 @@ async fn spawn_rate_limited_upstream(retry_after: &'static str) -> (String, Arc<
 /// Build test config pointing at the flaky upstream. `retry_sweeps` is the
 /// raw `Router.retrySweeps` JSON value.
 fn make_test_config(upstream_url: &str, retry_sweeps: Value) -> String {
-    let config = json!({
-        "Providers": [
-            {
-                "name": "mock",
-                "api_base_url": upstream_url,
-                "api_key": "test-key",
-                "models": ["test-model"]
-            }
-        ],
-        "Router": {
-            "default": "mock,test-model",
-            // Zero in-tier retries so hit counts map 1:1 to sweeps.
-            "tierRetries": {"mock": {"max_retries": 0}},
-            "retrySweeps": retry_sweeps
-        },
-        "API_TIMEOUT_MS": 5000
-    });
+    let mut config: Value =
+        serde_json::from_str(&support::make_test_config("openai", upstream_url)).unwrap();
+    // Zero in-tier retries so hit counts map 1:1 to sweeps.
+    config["Router"]["tierRetries"] = json!({"mock": {"max_retries": 0}});
+    config["Router"]["retrySweeps"] = retry_sweeps;
     serde_json::to_string_pretty(&config).unwrap()
 }
 
@@ -142,21 +132,6 @@ fn make_two_tier_config(slow_url: &str, limited_url: &str, retry_sweeps: Value) 
         "API_TIMEOUT_MS": 5000
     });
     serde_json::to_string_pretty(&config).unwrap()
-}
-
-/// Build the Axum app with test state.
-fn build_app(config: ccr_rust::config::Config) -> Router {
-    let state = ccr_rust::router::AppState::from_config(config).unwrap();
-    Router::new()
-        .route("/v1/messages", post(ccr_rust::router::handle_messages))
-        .with_state(state)
-}
-
-fn load_config(config_json: &str) -> ccr_rust::config::Config {
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, config_json).unwrap();
-    ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap()
 }
 
 async fn send_message(app: Router) -> (StatusCode, Value) {
@@ -204,7 +179,7 @@ async fn sweeps_disabled_surfaces_503_after_single_cascade() {
     let (url, hits) = spawn_flaky_upstream(usize::MAX, 500).await;
     let config = make_test_config(&url, json!({"enabled": false}));
 
-    let (status, body) = send_message(build_app(load_config(&config))).await;
+    let (status, body) = send_message(build_messages_app(load_config_str(&config))).await;
 
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"]["code"], "service_unavailable");
@@ -222,7 +197,7 @@ async fn sweeps_hold_request_until_upstream_recovers() {
     let (url, hits) = spawn_flaky_upstream(2, 500).await;
     let config = make_test_config(&url, json!({"enabled": true, "sweepCooldownMs": 25}));
 
-    let (status, body) = send_message(build_app(load_config(&config))).await;
+    let (status, body) = send_message(build_messages_app(load_config_str(&config))).await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["type"], "message");
@@ -244,7 +219,7 @@ async fn sweeps_give_up_after_max_sweeps() {
         json!({"enabled": true, "maxSweeps": 2, "sweepCooldownMs": 25}),
     );
 
-    let (status, body) = send_message(build_app(load_config(&config))).await;
+    let (status, body) = send_message(build_messages_app(load_config_str(&config))).await;
 
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let message = body["error"]["message"].as_str().unwrap();
@@ -268,7 +243,7 @@ async fn client_disconnect_cancels_retry_sweeps() {
     }
     let (url, hits) = spawn_flaky_upstream(usize::MAX, 500).await;
     let config = make_test_config(&url, json!({"enabled": true, "sweepCooldownMs": 100}));
-    let app = build_app(load_config(&config));
+    let app = build_messages_app(load_config_str(&config));
 
     // Serve the app over a real socket so the client can actually drop the
     // connection mid-hold (oneshot bypasses the transport entirely).
@@ -374,7 +349,7 @@ async fn deterministic_rejected_tier_skipped_in_later_sweeps() {
     });
 
     let config_json = serde_json::to_string_pretty(&config).unwrap();
-    let (status, body) = send_message(build_app(load_config(&config_json))).await;
+    let (status, body) = send_message(build_messages_app(load_config_str(&config_json))).await;
 
     // Terminal state reflects the last sweep: the rejected tier is skipped
     // silently by then, so only rate-limit signals remain and the
@@ -404,7 +379,7 @@ async fn deterministic_rejections_do_not_sweep() {
     let (url, hits) = spawn_flaky_upstream(usize::MAX, 401).await;
     let config = make_test_config(&url, json!({"enabled": true, "sweepCooldownMs": 25}));
 
-    let (status, _body) = send_message(build_app(load_config(&config))).await;
+    let (status, _body) = send_message(build_messages_app(load_config_str(&config))).await;
 
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -428,7 +403,7 @@ async fn rate_limited_tier_holds_then_synthesizes_429() {
     );
 
     let started = std::time::Instant::now();
-    let (status, body) = send_message(build_app(load_config(&config))).await;
+    let (status, body) = send_message(build_messages_app(load_config_str(&config))).await;
     let elapsed = started.elapsed();
 
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
@@ -463,7 +438,7 @@ async fn admission_deferral_ignores_another_tier_retry_after() {
         &limited_url,
         json!({"enabled": true, "maxSweeps": 1, "sweepCooldownMs": 50}),
     );
-    let app = build_app(load_config(&config));
+    let app = build_messages_app(load_config_str(&config));
     let content = "The quick brown fox jumps over the lazy dog. ".repeat(400);
 
     let first = tokio::spawn({
@@ -520,7 +495,7 @@ async fn max_hold_deadline_surfaces_failure() {
     );
 
     let started = std::time::Instant::now();
-    let (status, _body) = send_message(build_app(load_config(&config))).await;
+    let (status, _body) = send_message(build_messages_app(load_config_str(&config))).await;
     let elapsed = started.elapsed();
 
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -602,7 +577,7 @@ async fn request_deadline_bounds_a_hung_first_cascade() {
     });
 
     let started = std::time::Instant::now();
-    let (status, body) = send_message(build_app(load_config(
+    let (status, body) = send_message(build_messages_app(load_config_str(
         &serde_json::to_string_pretty(&config).unwrap(),
     )))
     .await;
@@ -638,7 +613,7 @@ async fn request_deadline_allows_a_fast_healthy_response() {
         "API_TIMEOUT_MS": 5000
     });
 
-    let (status, body) = send_message(build_app(load_config(
+    let (status, body) = send_message(build_messages_app(load_config_str(
         &serde_json::to_string_pretty(&config).unwrap(),
     )))
     .await;

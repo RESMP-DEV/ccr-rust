@@ -5,8 +5,48 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const AUTH_TOKEN: &str = "mcp-daemon-test-token";
 
-async fn start_daemon(port: u16) -> tokio::task::JoinHandle<()> {
-    start_daemon_with_jina(port, None, None).await
+/// A daemon under test: its ephemeral port and the task keeping it alive.
+struct TestDaemon {
+    port: u16,
+    _handle: tokio::task::JoinHandle<()>,
+}
+
+async fn start_daemon() -> TestDaemon {
+    start_daemon_with_jina(None, None).await
+}
+
+/// Reserve an ephemeral localhost port for the daemon. The daemon binds the
+/// port itself, so the reservation is released just before it starts.
+fn reserve_ephemeral_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .expect("bind ephemeral localhost port")
+        .local_addr()
+        .expect("read ephemeral localhost port")
+        .port()
+}
+
+/// Poll the authenticated health endpoint until the daemon serves requests,
+/// instead of sleeping for a fixed startup interval.
+async fn wait_for_daemon(port: u16) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let client = reqwest::Client::new();
+    loop {
+        if let Ok(response) = client
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .bearer_auth(AUTH_TOKEN)
+            .send()
+            .await
+        {
+            if response.status() == reqwest::StatusCode::OK {
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mcp daemon on port {port} did not become ready"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 #[cfg(feature = "memory-graph")]
@@ -43,14 +83,14 @@ fn entity_names(graph: &Value) -> Vec<String> {
 }
 
 async fn start_daemon_with_jina(
-    port: u16,
     jina_api_key: Option<String>,
     jina_bases: Option<(String, String)>,
-) -> tokio::task::JoinHandle<()> {
+) -> TestDaemon {
+    let port = reserve_ephemeral_port();
     let (jina_search_base, jina_reader_base) = jina_bases
         .map(|(search, reader)| (Some(search), Some(reader)))
         .unwrap_or((None, None));
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         ccr_rust::mcp::daemon::run(ccr_rust::mcp::daemon::DaemonArgs {
             port,
             host: "127.0.0.1".to_string(),
@@ -64,7 +104,12 @@ async fn start_daemon_with_jina(
         })
         .await
         .ok();
-    })
+    });
+    wait_for_daemon(port).await;
+    TestDaemon {
+        port,
+        _handle: handle,
+    }
 }
 
 #[tokio::test]
@@ -89,9 +134,7 @@ async fn test_jina_tools_call_through_daemon_dispatch() {
         .mount(&upstream)
         .await;
 
-    let port = 13463;
-    let _handle = start_daemon_with_jina(
-        port,
+    let daemon = start_daemon_with_jina(
         Some("test-jina-key".to_string()),
         Some((
             format!("{}/search", upstream.uri()),
@@ -99,7 +142,7 @@ async fn test_jina_tools_call_through_daemon_dispatch() {
         )),
     )
     .await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let port = daemon.port;
 
     let init_resp = mcp_post(
         port,
@@ -164,9 +207,8 @@ async fn send_mcp(port: u16, body: &Value, auth_token: Option<&str>) -> reqwest:
 
 #[tokio::test]
 async fn test_initialize_and_tools_list() {
-    let port = 13457;
-    let _handle = start_daemon(port).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let daemon = start_daemon().await;
+    let port = daemon.port;
 
     let init_resp = mcp_post(
         port,
@@ -232,9 +274,8 @@ async fn test_initialize_and_tools_list() {
 
 #[tokio::test]
 async fn test_memory_crud() {
-    let port = 13458;
-    let _handle = start_daemon(port).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let daemon = start_daemon().await;
+    let port = daemon.port;
 
     // Initialize
     let init_resp = mcp_post(
@@ -304,9 +345,8 @@ async fn test_memory_crud() {
 #[cfg(feature = "memory-graph")]
 #[tokio::test]
 async fn test_memory_open_related_nodes_through_daemon() {
-    let port = 13464;
-    let _handle = start_daemon(port).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let daemon = start_daemon().await;
+    let port = daemon.port;
 
     let init = mcp_post(
         port,
@@ -541,9 +581,8 @@ async fn test_memory_open_related_nodes_traversal_edges() {
 
 #[tokio::test]
 async fn test_health_endpoint() {
-    let port = 13459;
-    let _handle = start_daemon(port).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let daemon = start_daemon().await;
+    let port = daemon.port;
 
     let client = reqwest::Client::new();
     let resp = client
@@ -558,9 +597,8 @@ async fn test_health_endpoint() {
 
 #[tokio::test]
 async fn test_health_and_mcp_require_correct_bearer_auth() {
-    let port = 13460;
-    let _handle = start_daemon(port).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let daemon = start_daemon().await;
+    let port = daemon.port;
 
     let client = reqwest::Client::new();
     for auth_token in [None, Some("wrong-token")] {
@@ -612,10 +650,8 @@ async fn test_health_and_mcp_require_correct_bearer_auth() {
 /// the Python-side readiness contract (services.py _WEB_SEARCH_TOOLS).
 #[tokio::test]
 async fn test_jina_tools_registered_when_key_set() {
-    // Use a unique port to avoid collisions with other tests.
-    let port = 13461;
-    let _handle = start_daemon_with_jina(port, Some("test-jina-key".to_string()), None).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let daemon = start_daemon_with_jina(Some("test-jina-key".to_string()), None).await;
+    let port = daemon.port;
 
     let init_resp = mcp_post(
         port,
@@ -655,9 +691,8 @@ async fn test_jina_tools_registered_when_key_set() {
 
 #[tokio::test]
 async fn test_jina_tools_absent_when_key_override_is_empty() {
-    let port = 13462;
-    let _handle = start_daemon_with_jina(port, Some(String::new()), None).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let daemon = start_daemon_with_jina(Some(String::new()), None).await;
+    let port = daemon.port;
 
     let init_resp = mcp_post(
         port,
