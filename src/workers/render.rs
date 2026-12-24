@@ -168,3 +168,35 @@ pub(super) fn write(output: &mut impl Write, value: &Value) -> Result<()> {
 #[cfg(test)]
 #[path = "render_tests.rs"]
 mod render_tests;
+
+#[cfg(test)]
+mod completed_footer_tests {
+    use super::write;
+    use serde_json::json;
+
+    /// ORACLE-CLI-01: a completed run ends with the saved-receipt footer.
+    #[test]
+    fn completed_run_renders_saved_receipt_footer() {
+        let mut output = Vec::new();
+        write(&mut output, &json!({"outcome": "completed"})).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(
+            rendered.contains(
+                "Run completed; saved receipt parsed. Use workers detail RUN CURSOR for specific output."
+            ),
+            "missing completed-run footer: {rendered}"
+        );
+    }
+
+    /// Negative control: a non-completed run must not claim a saved receipt.
+    #[test]
+    fn non_completed_run_does_not_render_saved_receipt_footer() {
+        let mut output = Vec::new();
+        write(&mut output, &json!({"outcome": "failed"})).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(
+            !rendered.contains("Run completed; saved receipt parsed."),
+            "failed run rendered the completed-run footer: {rendered}"
+        );
+    }
+}
