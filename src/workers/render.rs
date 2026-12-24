@@ -150,7 +150,17 @@ pub(super) fn write(output: &mut impl Write, value: &Value) -> Result<()> {
             "Trace: {} bytes; cursor={}; stderr={} bytes (not included)",
             value["trace"]["file_bytes"], value["trace"]["next_cursor"], value["stderr_bytes"]
         )?;
-        writeln!(output, "Receipt pending does not prove liveness. Use workers detail RUN CURSOR for specific output.")?;
+        if value["outcome"].as_str() == Some("completed") {
+            writeln!(
+                output,
+                "Run completed; saved receipt parsed. Use workers detail RUN CURSOR for specific output."
+            )?;
+        } else {
+            writeln!(
+                output,
+                "Receipt pending does not prove liveness. Use workers detail RUN CURSOR for specific output."
+            )?;
+        }
     }
     Ok(())
 }

@@ -258,11 +258,6 @@ impl Config {
         &self.inner.file.router
     }
 
-    #[allow(dead_code)]
-    pub fn api_timeout_ms(&self) -> u64 {
-        self.inner.file.api_timeout_ms
-    }
-
     pub fn sse_buffer_size(&self) -> usize {
         self.inner.file.sse_buffer_size
     }

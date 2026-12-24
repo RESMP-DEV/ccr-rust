@@ -544,9 +544,8 @@ async fn handle_messages_scoped(
     // body; behavior flags below must use the frontend of the normalized request,
     // since normalization (e.g. a role-less message becoming role user) can change
     // the classification.
-    let telemetry_frontend =
-        frontend_override.unwrap_or_else(|| detect_frontend(&headers, &body_json));
     let frontend = detect_frontend(&headers, &body_json);
+    let telemetry_frontend = frontend_override.unwrap_or(frontend);
     record_anthropic_request_tools(&body_json, telemetry_frontend);
     info!(
         req_id = %ccr_request_id,
@@ -902,7 +901,6 @@ async fn handle_messages_scoped(
                                     tier,
                                     attempt,
                                     Some(attempt_start.elapsed().as_secs_f64()),
-                                    config,
                                 );
                             }
                             record_request_with_frontend(tier_name, telemetry_frontend);
@@ -926,7 +924,6 @@ async fn handle_messages_scoped(
                                     tier,
                                     attempt,
                                     Some(attempt_duration),
-                                    config,
                                 );
                             }
                             let total_duration = start.elapsed().as_secs_f64();
@@ -1019,7 +1016,7 @@ async fn handle_messages_scoped(
                         if let (Some(gp_router), Some(plan)) =
                             (policy.gp_router.as_ref(), gp_plan.as_ref())
                         {
-                            gp_router.record_attempt(plan, tier, attempt, None, config);
+                            gp_router.record_attempt(plan, tier, attempt, None);
                         }
                         saw_rate_limit = true;
                         note_rate_limited_tier(
@@ -1056,7 +1053,7 @@ async fn handle_messages_scoped(
                         if let (Some(gp_router), Some(plan)) =
                             (policy.gp_router.as_ref(), gp_plan.as_ref())
                         {
-                            gp_router.record_attempt(plan, tier, attempt, None, config);
+                            gp_router.record_attempt(plan, tier, attempt, None);
                         }
                         if !matches!(code, 401..=404) {
                             saw_non_rate_limit_failure = true;
@@ -1089,7 +1086,7 @@ async fn handle_messages_scoped(
                         if let (Some(gp_router), Some(plan)) =
                             (policy.gp_router.as_ref(), gp_plan.as_ref())
                         {
-                            gp_router.record_attempt(plan, tier, attempt, None, config);
+                            gp_router.record_attempt(plan, tier, attempt, None);
                         }
                         sync_ewma_gauge(&state.ewma_tracker);
                         error!(
@@ -1117,7 +1114,7 @@ async fn handle_messages_scoped(
                         if let (Some(gp_router), Some(plan)) =
                             (policy.gp_router.as_ref(), gp_plan.as_ref())
                         {
-                            gp_router.record_attempt(plan, tier, attempt, None, config);
+                            gp_router.record_attempt(plan, tier, attempt, None);
                         }
                         saw_non_rate_limit_failure = true;
                         saw_retryable_failure = true;

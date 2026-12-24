@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::extract::{Request, State};
-use axum::http::{header::WWW_AUTHENTICATE, HeaderMap, StatusCode};
+use axum::http::{header::WWW_AUTHENTICATE, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -182,21 +182,12 @@ async fn handle_health() -> impl IntoResponse {
     (StatusCode::OK, "ok")
 }
 
-async fn handle_mcp(
-    State(state): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    body: String,
-) -> impl IntoResponse {
-    let accept = headers
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
+async fn handle_mcp(State(state): State<Arc<DaemonState>>, body: String) -> impl IntoResponse {
     let request: JsonRpcMessage = match serde_json::from_str(&body) {
         Ok(msg) => msg,
         Err(err) => {
             let resp = rpc_error(None, -32700, format!("parse error: {err}"));
-            return mcp_response(resp, accept);
+            return mcp_response(resp);
         }
     };
 
@@ -222,13 +213,10 @@ async fn handle_mcp(
         },
     };
 
-    mcp_response(response, accept)
+    mcp_response(response)
 }
 
-fn mcp_response(
-    msg: JsonRpcMessage,
-    _accept: &str,
-) -> (StatusCode, [(&'static str, &'static str); 1], String) {
+fn mcp_response(msg: JsonRpcMessage) -> (StatusCode, [(&'static str, &'static str); 1], String) {
     let body = serde_json::to_string(&msg).unwrap_or_default();
     (StatusCode::OK, [("content-type", "application/json")], body)
 }
