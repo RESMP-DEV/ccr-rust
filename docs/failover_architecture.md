@@ -108,7 +108,13 @@ Verified against the tree at the revision above.
 ### Failure classification (`src/router/dispatch.rs`)
 
 - `TryRequestError` = `RateLimited(Option<Duration>)` | `Rejected(u16)` |
-  `Other` (src/router/types.rs:20-29).
+  `PluginRejected(anyhow::Error)` | `Other` (src/router/types.rs:28-38).
+  `PluginRejected` is terminal HTTP 500 (`transform_rejected`) with no retry
+  and no cascade across tiers (src/router/mod.rs:1086-1112,
+  src/router/terminal.rs:55-82).
+- Terminal 429 is synthesized when
+  `(saw_rate_limit || saw_admission_deferral) && !saw_non_rate_limit_failure`
+  (src/router/mod.rs:1235-1260), with `Retry-After` floored to `>= 1000ms`.
 - `provider_upstream_error` (dispatch.rs:657-681): **401-404 → `Rejected`
   (deterministic); everything else, including 400 and 422, → `Other`
   (retryable)**. Anthropic-protocol path duplicates this

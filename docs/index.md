@@ -51,8 +51,16 @@ for launch commands, Codex profiles, presets, direct connections, and fallback.
 - [Debug capture](debug_capture.md) — capture requests/responses for troubleshooting
 - [Streaming design](streaming_incremental_design.md) — how streaming responses are handled
 - [Failover architecture](failover_architecture.md) — failover v2 design and phased execution plan: failure classification, AIMD admission, retry budgets, stickiness
+- [Shared fallback policy](shared-fallback-policy.md) — shared fallback policy and tier-order contract
 - [Token optimization](token_optimization.md) — KimiTransformer, output_compress, semantic hints
+- [Telemetry](telemetry.md) — routing telemetry, request correlation, and diagnostics
+- [Worker inspection](worker-inspection.md) — `ccr-rust workers` list/show/events/detail contract and cursor paging
 
 ## Reference
 
+- [Behavioral oracle](behavioral-oracle.md) — canonical invariant contract across routing, rate limits, streaming, translation, transforms, config, metrics, and CLI
+- [Architecture](architecture.md) — repository module structure and runtime dataflow
+- [Claude Code API research](claude_code_api_research.md) — Anthropic Messages wire-format notes
+- [Codex API research](codex_api_research.md) — OpenAI/Codex wire-format notes
+- [Test suite audit](test-suite-audit.md) — test coverage and gap audit
 - [Lessons learned](lessons_learned.md) — past issues, fixes, gotchas

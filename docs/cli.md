@@ -58,10 +58,12 @@ Check if the CCR server is running.
 ccr-rust status [OPTIONS]
 ```
 
-| Option | Short | Default | Description |
-|--------|-------|---------|-------------|
-| `--host` | - | `127.0.0.1` | Server host to check |
-| `--port` | `-p` | `3456` | Server port to check |
+| Option | Short | Environment | Default | Description |
+|--------|-------|-------------|---------|-------------|
+| `--host` | - | - | `127.0.0.1` | Server host to check |
+| `--port` | `-p` | - | `3456` | Server port to check |
+| `--client-api-key` | - | `CCR_CLIENT_API_KEY` | - | Client API key for authenticated observability endpoints |
+| `--liveness-only` | - | - | `false` | Only check the unauthenticated `/health` liveness endpoint |
 
 ### `validate`
 Validate configuration file syntax and providers.
@@ -171,8 +173,8 @@ ccr-rust mcp [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--level` | Log level (default `low`) |
-| `--wrap <backend>` | Wrap another MCP backend (repeatable) |
+| `--level` | Compression level (`none`, `low`, `medium`/`light`, `minimal`/`min`/`high`/`aggressive`; default `low`) |
+| `--wrap <backend>` | Wrap another MCP backend (repeatable; `num_args = 1`) |
 | `--include <tools>` | Comma-separated tool allowlist |
 | `--exclude <tools>` | Comma-separated tool denylist |
 

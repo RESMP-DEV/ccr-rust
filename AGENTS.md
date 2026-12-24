@@ -83,7 +83,7 @@ Keep these invariants intact:
 - Keep frontend detection and serialization aligned when adding client-specific behavior.
 - Use environment-backed config placeholders instead of embedding secrets.
 - Preserve the existing rate-limit and retry model unless the change is explicitly about routing semantics.
-- Treat 429s as tracked failures: stop retries for that tier, continue to later eligible tiers, and synthesize a 429 only when every candidate is rate-limited.
+- Treat 429s as tracked failures: stop retries for that tier, continue to later eligible tiers, and synthesize a terminal 429 only when every candidate was rate-limited or admission-deferred (`saw_rate_limit || saw_admission_deferral` with no non-rate-limit failure). Deterministic 401-404 rejections (`Rejected`) stop retries on that tier and are memoized across sweeps; fail-mode transformer rejections (`PluginRejected`) terminate immediately with HTTP 500 `transform_rejected` without retrying or cascading.
 - When direct or search routing pins entries at the front, update `pinned_prefix_len`; GP reranking must never move the pinned prefix.
 - When `AppState` gains a field, update every integration-test helper that constructs it directly.
 - Keep `vendor/gp-routing/NOTICE` accurate when modifying the vendored encoder or surrogate boundary.
