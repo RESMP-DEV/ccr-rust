@@ -56,10 +56,6 @@ impl ToolCatalog {
             .collect()
     }
 
-    pub fn get_schema(&self, name: &str) -> Option<&McpTool> {
-        self.tools.iter().find(|tool| tool.name == name)
-    }
-
     pub fn route(&self, name: &str) -> Option<usize> {
         let result = self.routes.get(name).copied();
         if result.is_none() {

@@ -44,20 +44,6 @@ struct Diagnostic {
 struct PyrightOutput {
     #[serde(default)]
     general_diagnostics: Vec<PyrightDiagnostic>,
-    #[serde(default)]
-    summary: PyrightSummary,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
-struct PyrightSummary {
-    #[serde(default)]
-    error_count: usize,
-    #[serde(default)]
-    warning_count: usize,
-    #[serde(default)]
-    information_count: usize,
 }
 
 #[derive(Debug, Deserialize)]

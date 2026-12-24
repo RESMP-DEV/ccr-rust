@@ -1281,7 +1281,8 @@ pub(super) async fn try_request_via_anthropic_protocol(
         )
         .await;
 
-        // For 429 rate limit, pass through to let coordinator/client handle routing
+        // Record the 429 and surface RateLimited so the coordinator cascades
+        // to later eligible tiers instead of retrying this one.
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             record_rate_limit_hit(tier_name);
             ratelimit_tracker.record_429(ratelimit_key, retry_after);

@@ -2,7 +2,6 @@
 pub mod cargo;
 pub mod git;
 pub mod grep;
-pub mod npm;
 pub mod test_runner;
 
 use lazy_static::lazy_static;
@@ -50,9 +49,6 @@ pub fn compress(text: &str) -> String {
         return result;
     }
     if let Some(result) = test_runner::try_compress(&cleaned) {
-        return result;
-    }
-    if let Some(result) = npm::try_compress(&cleaned) {
         return result;
     }
     if let Some(result) = grep::try_compress(&cleaned) {

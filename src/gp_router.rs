@@ -245,7 +245,6 @@ impl GpRequestRouter {
         tier: &str,
         attempt: usize,
         duration_secs: Option<f64>,
-        _config: &Config,
     ) {
         let relative_cost = plan.tier_costs.get(tier).and_then(|cost| cost.relative);
         let Some(features) =
