@@ -156,18 +156,19 @@ MACHINE_REGISTERED_NOT_ROUTED: dict[str, str] = {
 
 MACHINE_CONSUMERS: dict[str, str] = {
     # 2026-12-04 user direction: main, auth, and OCR keep GLM-5.4 as the
-    # primary driver. Parallelizable task workers start on MiniMax-M3.1-Flash
-    # (15-17x more tokens per MiniMax quota unit than M4) with GLM-5.3-Flash
-    # and GLM-5.4 behind it for overflow and difficulty escalation; MiniMax M4
+    # primary driver. 2026-12-24 operator direction: parallelizable task
+    # workers also start on GLM-5.4, with GLM-5.3-Flash and the MiniMax
+    # seats behind it for cheaper overflow and quota scarcity; MiniMax M4
     # stays a direct-only first judgment seat below.
     "config.json": "zai,glm-5.4",
     "config-auth.json": "zai,glm-5.4",
-    # 2026-12-22 Pass 2: the task-worker lane is GLM-5.3-Flash-first with an
-    # exact four-tier order (zai,glm-5.3-flash -> minimax,DeepSeek-Flash ->
-    # zai,glm-5.4 -> minimax,MiniMax-M3.1-Flash), dynamic tier ordering, and
-    # sticky sessions. The B550 Strata lanes (local-first on 2026-12-06) are
+    # 2026-12-24 operator direction: the task-worker lane is GLM-5.4-first
+    # with an exact four-tier order (zai,glm-5.4 -> zai,glm-5.3-flash ->
+    # minimax,DeepSeek-Flash -> minimax,MiniMax-M3.1-Flash), dynamic tier
+    # ordering, and sticky sessions. The B550 Strata lanes (local-first on
+    # 2026-12-06) are
     # registered-not-routed and are not in the automatic chain.
-    "workers.json": "zai,glm-5.3-flash",
+    "workers.json": "zai,glm-5.4",
     # The reviewers lane keeps its distinct code-review route, but that route
     # is no longer the default: the lane now defaults to GLM-5.4 and the
     # OpenRouter pin moves to a direct-only seat below. SenseNova is not
@@ -192,16 +193,16 @@ MACHINE_CONSUMER_ADDITIONAL_ROUTES: dict[str, tuple[str, ...]] = {
     ),
     "workers.json": ("minimax,DeepSeek-Flash",),
 }
-# 2026-12-22 Pass 2: workers.json uses an explicit tier order instead of the
-# derive() candidate order. The route set is identical to the configured
-# primary + additional + shared-chain set, but GLM-5.4 now sits ahead of the
-# M3.1-Flash reserve fallback. derive() rejects an explicit list that adds or
-# drops a route, so this cannot silently widen or narrow the worker chain.
+# 2026-12-24 operator direction: workers.json uses an explicit tier order
+# instead of the derive() candidate order. The route set is identical to the
+# configured primary + additional + shared-chain set, with GLM-5.4 first and
+# the M3.1-Flash reserve fallback last. derive() rejects an explicit list that
+# adds or drops a route, so this cannot silently widen or narrow the chain.
 MACHINE_CONSUMER_TIERS: dict[str, tuple[str, ...]] = {
     "workers.json": (
+        "zai,glm-5.4",
         "zai,glm-5.3-flash",
         "minimax,DeepSeek-Flash",
-        "zai,glm-5.4",
         "minimax,MiniMax-M3.1-Flash",
     ),
 }
@@ -211,7 +212,11 @@ MACHINE_CONSUMER_TIERS: dict[str, tuple[str, ...]] = {
 MACHINE_CONSUMER_STICKY_SESSIONS: dict[str, dict[str, Any]] = {
     "workers.json": {"enabled": True, "ttlMs": 3_600_000},
 }
-# 2026-12-22 Pass 2: dynamic tier ordering for the worker lane. The scorer
+# 2026-12-24 operator direction: dynamic tier ordering for the worker lane.
+# Healthy Z.AI headroom makes GLM-5.4 the scorer favorite (2.5 / 1.0 = 2.5,
+# ahead of post-cutover GLM-5.3-Flash at 1.0 / 0.5 = 2.0 and DeepSeek-Flash at
+# 1.1 / 1.0 = 1.1); quota-source scarcity and the existing tier gates still
+# fail over to the cheaper seats. The scorer
 # multiplies the multiplier of every matching cost window and applies the last
 # matching baseCostOverride, so the schedule below is partitioned into
 # non-overlapping windows. In particular, the Friday 10:00Z off-peak window
@@ -234,9 +239,47 @@ MACHINE_CONSUMER_DYNAMIC_ORDER: dict[str, dict[str, Any]] = {
         },
         "tiers": [
             {
+                "route": "zai,glm-5.4",
+                "quotaSource": "zai",
+                "baseWeight": 2.5,
+                "baseCost": 1.0,
+                "cacheReadDiscount": 0.7609,
+                "costWindows": [
+                    {
+                        "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"],
+                        "startHourUtc": 6,
+                        "endHourUtc": 10,
+                        "multiplier": 1.0,
+                    },
+                    {
+                        "daysOfWeek": ["mon", "tue", "wed", "thu"],
+                        "startHourUtc": 10,
+                        "endHourUtc": 6,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["fri"],
+                        "startHourUtc": 10,
+                        "endHourUtc": 0,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["sat", "sun"],
+                        "allDay": True,
+                        "multiplier": 0.5,
+                    },
+                    {
+                        "daysOfWeek": ["mon"],
+                        "startHourUtc": 0,
+                        "endHourUtc": 6,
+                        "multiplier": 0.5,
+                    },
+                ],
+            },
+            {
                 "route": "zai,glm-5.3-flash",
                 "quotaSource": "zai",
-                "baseWeight": 1.4,
+                "baseWeight": 1.0,
                 "baseCost": 0.25,
                 "cacheReadDiscount": 0.7609,
                 "costWindows": [
@@ -283,7 +326,7 @@ MACHINE_CONSUMER_DYNAMIC_ORDER: dict[str, dict[str, Any]] = {
             {
                 "route": "minimax,DeepSeek-Flash",
                 "quotaSource": "minimax",
-                "baseWeight": 1.2,
+                "baseWeight": 1.1,
                 "baseCost": 1.0,
                 "cacheReadDiscount": 0.80,
                 "costWindows": [
@@ -326,44 +369,6 @@ MACHINE_CONSUMER_DYNAMIC_ORDER: dict[str, dict[str, Any]] = {
                         "daysOfWeek": ["mon"],
                         "startHourUtc": 0,
                         "endHourUtc": 1,
-                        "multiplier": 0.5,
-                    },
-                ],
-            },
-            {
-                "route": "zai,glm-5.4",
-                "quotaSource": "zai",
-                "baseWeight": 1.0,
-                "baseCost": 1.0,
-                "cacheReadDiscount": 0.7609,
-                "costWindows": [
-                    {
-                        "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"],
-                        "startHourUtc": 6,
-                        "endHourUtc": 10,
-                        "multiplier": 1.0,
-                    },
-                    {
-                        "daysOfWeek": ["mon", "tue", "wed", "thu"],
-                        "startHourUtc": 10,
-                        "endHourUtc": 6,
-                        "multiplier": 0.5,
-                    },
-                    {
-                        "daysOfWeek": ["fri"],
-                        "startHourUtc": 10,
-                        "endHourUtc": 0,
-                        "multiplier": 0.5,
-                    },
-                    {
-                        "daysOfWeek": ["sat", "sun"],
-                        "allDay": True,
-                        "multiplier": 0.5,
-                    },
-                    {
-                        "daysOfWeek": ["mon"],
-                        "startHourUtc": 0,
-                        "endHourUtc": 6,
                         "multiplier": 0.5,
                     },
                 ],
@@ -1293,7 +1298,13 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # so dynamicOrder owns promotion cleanly across all worker tiers; reviewers
     # and main/auth keep their static promotion gates. Recomputed with
     # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "b3e011a93819db4c7166343ad5350a5cb12eabbf46a5745808feec4dd31f4468"
+    # 2026-12-24 operator direction: workers.json promotes zai,glm-5.4 to
+    # primary and explicit-tier leader, and the dynamic tier scorer moves it
+    # ahead of post-cutover GLM-5.3-Flash with baseWeight 2.5 / baseCost 1.0.
+    # The existing cost windows, gates, sticky sessions, quota sources, and
+    # every other consumer are unchanged. Recomputed with
+    # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "e89e23a320591c17bc682a0de9952bb38fefdf99423b857b220f5afe46454aa1"
 )
 
 
