@@ -8,7 +8,7 @@ Production incidents, debugging patterns, and architectural insights accumulated
 
 **Incident:** 100% of Kimi tool-calling tasks failed with Claude CLI exit code 1.
 
-**Root cause:** `emit_anthropic_sse_events()` in `streaming.rs` only converted `Text` content blocks to SSE events. `ToolUse` and `Thinking` blocks were silently dropped via `_ => continue` in a match arm. When `forceNonStreaming: true` is enabled, ALL non-streaming responses pass through this function.
+**Root cause:** `emit_anthropic_sse_events()` in `src/router/streaming/` (formerly `streaming.rs`) only converted `Text` content blocks to SSE events. `ToolUse` and `Thinking` blocks were silently dropped via `_ => continue` in a match arm. When `forceNonStreaming: true` is enabled, ALL non-streaming responses pass through this function.
 
 **Impact:** Every response with `stop_reason: tool_use` was delivered to Claude CLI missing the actual tool call blocks. Claude CLI saw "model wants to use tools" but found no tools in the content, generating `[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use`.
 
@@ -130,7 +130,7 @@ AnthropicContentBlock::Thinking { .. } => { /* emit thinking */ }
 
 **Pattern:** An idle-gated deploy changes the machine configs hours before the main router restarts, so a cordoned tier keeps serving from the old in-memory config until the restart lands. Clients pinned to an explicit `provider,model` that the new config removes then fail deterministically: direct routing replaces the candidate list with the requested tier alone (the "not in tier list" path in `src/router/mod.rs`), there is no chain fallback, and the sweep machinery retries the config miss ~84 times across ~22 sweeps before returning `All N backend tier(s) failed`. No upstream provider is ever contacted.
 
-**Rule:** When cordoning or renaming a tier, update client pins in the same change (`~/.codex/config.toml` `model =`, Claude `ANTHROPIC_*_MODEL` env vars). Treat `Direct routing: <tier> (not in tier list)` in the service log as a stale client pin, not a provider outage. Evidence 2026-10-18: cordoned configs deployed 01:32 local (commit a0fe126), workers listener restarted 01:34, main router idle-gated restart 03:04:22-27; every subsequent `frontend: Codex` request for `zai,glm-5.3` returned 503 (5,408 provider-lookup misses, 1,353 terminal failures) while chain-routed clients kept serving via the minimax tier.
+**Rule:** When cordoning or renaming a tier, update client pins in the same change (`~/.codex/config.toml` `model =`, Claude `ANTHROPIC_*_MODEL` env vars). Treat `Direct routing: <tier> (not in tier list)` in the service log as a stale client pin, not a provider outage. Non-rate-limit terminal failures return 503 (distinct from terminal 429 when all candidates are rate-limited or admission-deferred). Evidence 2026-10-18: cordoned configs deployed 01:32 local (commit a0fe126), workers listener restarted 01:34, main router idle-gated restart 03:04:22-27; every subsequent `frontend: Codex` request for `zai,glm-5.3` returned 503 (5,408 provider-lookup misses, 1,353 terminal failures) while chain-routed clients kept serving via the minimax tier.
 
 ---
 
