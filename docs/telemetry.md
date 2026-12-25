@@ -44,6 +44,27 @@ and queue limits, and sample 10% of successful traces. Keep Prometheus counters
 unsampled. Use a workspace ingestion cap and alerts as secondary cost controls;
 daily caps can overshoot. Do not forward unrestricted application logs.
 
+## Centralized telemetry hub
+
+`python3 scripts/ccr_telemetry_hub.py` builds a local telemetry snapshot from
+CCR configuration and listener state plus toolbelt telemetry files, using only
+the Python standard library and never emitting credentials. Flags are `--json`
+to print the full snapshot, `--check` to enforce error findings as an exit
+code, `--write-report [PATH]` (default
+`build/reports/telemetry-hub/latest.json`) or its `--output` alias to write the
+report, `--ccr-root`, `--state-root`, and `--repo-root` to override input
+roots, `--no-live-probes` to skip HTTP listener checks, `--minimax-usage-json`
+and `--minimax-status-json` to provide external snapshots, and
+`--watch-max-age-seconds` (default 3600), `--jsonl-max-age-seconds` (default
+86400), and `--listener-timeout-seconds` (default 3.0) to control age and
+timeout thresholds.
+
+The snapshot has four sections: `listeners`, `dynamic_capabilities`,
+`quota_and_reset_cards`, and `external_telemetry`. When a check fails, the
+snapshot includes a deterministic `findings` list; each finding has `id`,
+`severity` (`error` or `warn`), `section`, and `detail`. `--check` exits `1`
+if any `error` finding is present, otherwise `0`.
+
 Validation includes response preservation, secret sentinels in headers, bodies,
 path parameters and query strings, error status, streaming, cancellation and
 disabled-export routing. The Azure destination and Collector require separate
@@ -51,6 +72,8 @@ deployment and live verification.
 Run `cargo test --locked --all-features` for the complete local validation gate;
 `cargo test --locked --features telemetry` is the minimum gate for the privacy
 and transport suites. No GitHub Actions telemetry test job is enabled.
+Run `python3 -m unittest discover -s scripts -p 'test_ccr_telemetry_hub.py'`
+for the telemetry hub suite.
 
 References:
 - https://learn.microsoft.com/azure/developer/rust/sdk/logging

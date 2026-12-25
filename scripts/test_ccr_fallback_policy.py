@@ -1891,13 +1891,103 @@ class PolicyTests(unittest.TestCase):
                     copy.deepcopy(base_config), machine_policy, consumer
                 )
                 self.assertEqual(derived["Router"]["policySha256"], expected_sha)
-        for consumer in ("config.json", "config-auth.json", "reviewers.json"):
+
+    def test_every_machine_consumer_emits_all_dynamic_flags(self) -> None:
+        machine_policy = policy.default_policy()
+        expected_hedging = {
+            consumer: {"enabled": False, "ttftThresholdMs": 10_000}
+            for consumer in policy.MACHINE_CONSUMERS
+        }
+        expected_sticky = {
+            "config.json": {"enabled": True, "ttlMs": 3_600_000},
+            "config-auth.json": {"enabled": True, "ttlMs": 3_600_000},
+            "workers.json": {"enabled": True, "ttlMs": 3_600_000},
+            "reviewers.json": {"enabled": False, "ttlMs": 3_600_000},
+        }
+        expected_order = {
+            "config.json": {"enabled": False},
+            "config-auth.json": {"enabled": False},
+            "reviewers.json": {"enabled": False},
+            "workers.json": copy.deepcopy(
+                policy.MACHINE_CONSUMER_DYNAMIC_ORDER["workers.json"]
+            ),
+        }
+        base_config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+            },
+        }
+        self.assertEqual(
+            policy.MACHINE_CONSUMER_STICKY_SESSIONS,
+            expected_sticky,
+        )
+        self.assertEqual(
+            policy.MACHINE_CONSUMER_DYNAMIC_ORDER,
+            expected_order,
+        )
+        for consumer in policy.MACHINE_CONSUMERS:
             with self.subTest(consumer=consumer):
-                derived = policy.derive(
+                router = policy.derive(
                     copy.deepcopy(base_config), machine_policy, consumer
-                )
-                self.assertNotIn("dynamicOrder", derived["Router"])
-                self.assertNotIn("stickySessions", derived["Router"])
+                )["Router"]
+                self.assertIn("hedging", router)
+                self.assertIn("stickySessions", router)
+                self.assertIn("dynamicOrder", router)
+                self.assertEqual(router["hedging"], expected_hedging[consumer])
+                self.assertEqual(router["stickySessions"], expected_sticky[consumer])
+                self.assertEqual(router["dynamicOrder"], expected_order[consumer])
+
+    def test_machine_consumer_missing_dynamic_flag_is_rejected(self) -> None:
+        for field, message in (
+            ("hedging", "hedging must remain"),
+            ("sticky_sessions", "sticky sessions must remain"),
+            ("dynamic_order", "dynamic order must remain"),
+        ):
+            with self.subTest(field=field):
+                machine_policy = policy.default_policy()
+                del machine_policy["consumers"]["workers.json"][field]
+                self.policy = machine_policy
+                self.write_policy()
+                with (
+                    unittest.mock.patch.object(policy, "MACHINE_ROOT", self.root),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    policy.load_policy(self.root)
+
+    def test_disabled_dynamic_order_requires_no_tiers(self) -> None:
+        machine_policy = policy.default_policy()
+        machine_policy["consumers"]["reviewers.json"]["dynamic_order"] = {
+            "enabled": False
+        }
+        self.policy = machine_policy
+        self.write_policy()
+        with unittest.mock.patch.object(policy, "MACHINE_ROOT", self.root):
+            self.assertEqual(
+                policy.load_policy(self.root)["consumers"]["reviewers.json"][
+                    "dynamic_order"
+                ],
+                {"enabled": False},
+            )
+
+    def test_invalid_hedging_and_sticky_settings_are_rejected(self) -> None:
+        for field, value, message in (
+            ("hedging", {"enabled": True, "ttftThresholdMs": 0}, "Invalid hedging"),
+            ("hedging", {"enabled": True, "extra": 1}, "Invalid hedging"),
+            ("sticky_sessions", {"enabled": True, "ttlMs": -1}, "Invalid sticky"),
+            ("sticky_sessions", {"enabled": "yes"}, "Invalid sticky"),
+        ):
+            with self.subTest(field=field, value=value):
+                machine_policy = policy.default_policy()
+                machine_policy["consumers"]["workers.json"][field] = value
+                self.policy = machine_policy
+                self.write_policy()
+                with (
+                    unittest.mock.patch.object(policy, "MACHINE_ROOT", self.root),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    policy.load_policy(self.root)
 
     def test_worker_dynamic_primary_wins_when_healthy_and_gates_fail_over(
         self,

@@ -207,11 +207,26 @@ MACHINE_CONSUMER_TIERS: dict[str, tuple[str, ...]] = {
         "minimax,MiniMax-M3.1-Flash",
     ),
 }
+# 2026-12-24 operator direction: hedging is explicitly gated off everywhere
+# pending live TTFT verification and fail-mode request plugin compatibility
+# (Rust validation rejects hedging while fail-mode request plugins are
+# configured). Declaring it per consumer keeps silent omission out of the
+# derived configs.
+MACHINE_CONSUMER_HEDGING: dict[str, dict[str, Any]] = {
+    "config.json": {"enabled": False, "ttftThresholdMs": 10_000},
+    "config-auth.json": {"enabled": False, "ttftThresholdMs": 10_000},
+    "workers.json": {"enabled": False, "ttftThresholdMs": 10_000},
+    "reviewers.json": {"enabled": False, "ttftThresholdMs": 10_000},
+}
 # 2026-12-22 Pass 2: worker conversations stay on their last successful
-# provider family for one hour while eligible. Other consumers keep whatever
-# their on-disk config already carries; the policy does not touch them.
+# provider family for one hour while eligible. 2026-12-24: main/auth/workers
+# explicitly enable it; reviewers are single-shot and explicitly disable it so
+# no consumer silently omits the field.
 MACHINE_CONSUMER_STICKY_SESSIONS: dict[str, dict[str, Any]] = {
+    "config.json": {"enabled": True, "ttlMs": 3_600_000},
+    "config-auth.json": {"enabled": True, "ttlMs": 3_600_000},
     "workers.json": {"enabled": True, "ttlMs": 3_600_000},
+    "reviewers.json": {"enabled": False, "ttlMs": 3_600_000},
 }
 # 2026-12-24 operator direction: dynamic tier ordering for the worker lane.
 # Healthy Z.AI headroom makes GLM-5.3-Flash the scorer favorite (1.4 / 0.5 =
@@ -225,6 +240,12 @@ MACHINE_CONSUMER_STICKY_SESSIONS: dict[str, dict[str, Any]] = {
 # 00:00-06:00Z tail is already covered by the weekend all-day window, and
 # matching both would multiply 0.5 twice (0.25) in effective_cost_at.
 MACHINE_CONSUMER_DYNAMIC_ORDER: dict[str, dict[str, Any]] = {
+    "config.json": {"enabled": False},
+    # 2026-12-24 operator direction: only the worker lane uses dynamic tier
+    # ordering; main, auth, and review lanes keep their static order and are
+    # explicitly disabled so nothing is silently omitted.
+    "config-auth.json": {"enabled": False},
+    "reviewers.json": {"enabled": False},
     "workers.json": {
         "enabled": True,
         "weights": {
@@ -382,7 +403,7 @@ MACHINE_CONSUMER_DYNAMIC_ORDER: dict[str, dict[str, Any]] = {
                 "cacheReadDiscount": 0.80,
             },
         ],
-    }
+    },
 }
 MACHINE_QUOTA_SOURCES: dict[str, dict[str, Any]] = {
     "minimax": {
@@ -1315,7 +1336,11 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # Existing cost windows, gates, sticky sessions, quota sources, and
     # every other consumer are unchanged. Recomputed with
     # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "f09f2df04c2df4b4170058fbda02a863f2efad8bc3c109ef801dbe20bb73afc2"
+    # 2026-12-24 (dynamic-flag completion): explicitly declare Router.hedging
+    # (disabled, 10s TTFT threshold), stickySessions, and dynamicOrder for all
+    # four consumers so none silently inherits omitted settings. Recomputed
+    # with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "5bfb67baf617a6968ffb4fd1d5034366ace0c5be05d78d1fc970e4d6fd114dcf"
 )
 
 
@@ -1372,6 +1397,7 @@ def default_policy() -> dict[str, Any]:
             settings["tier_gates"] = copy.deepcopy(tier_gates)
         if name in MACHINE_CONSUMER_TIERS:
             settings["tiers"] = list(MACHINE_CONSUMER_TIERS[name])
+        settings["hedging"] = copy.deepcopy(MACHINE_CONSUMER_HEDGING[name])
         if name in MACHINE_CONSUMER_STICKY_SESSIONS:
             settings["sticky_sessions"] = copy.deepcopy(
                 MACHINE_CONSUMER_STICKY_SESSIONS[name]
@@ -1458,45 +1484,79 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
             or len(set(explicit_tiers)) != len(explicit_tiers)
         ):
             raise ValueError(f"Invalid explicit tiers for {name}")
+        hedging = settings.get("hedging")
+        if hedging is not None:
+            hedging_threshold = hedging.get("ttftThresholdMs")
+            if (
+                not isinstance(hedging, dict)
+                or set(hedging) - {"enabled", "ttftThresholdMs"}
+                or type(hedging.get("enabled")) is not bool
+                or (
+                    "ttftThresholdMs" in hedging
+                    and (type(hedging_threshold) is not int or hedging_threshold <= 0)
+                )
+            ):
+                raise ValueError(f"Invalid hedging for {name}")
         sticky_sessions = settings.get("sticky_sessions")
-        if sticky_sessions is not None and (
-            not isinstance(sticky_sessions, dict)
-            or set(sticky_sessions) - {"enabled", "ttlMs"}
-            or type(sticky_sessions.get("enabled")) is not bool
-            or type(sticky_sessions.get("ttlMs")) is not int
-            or sticky_sessions["ttlMs"] <= 0
-        ):
-            raise ValueError(f"Invalid sticky sessions for {name}")
+        if sticky_sessions is not None:
+            sticky_ttl = sticky_sessions.get("ttlMs")
+            if (
+                not isinstance(sticky_sessions, dict)
+                or set(sticky_sessions) - {"enabled", "ttlMs"}
+                or type(sticky_sessions.get("enabled")) is not bool
+                or (
+                    "ttlMs" in sticky_sessions
+                    and (type(sticky_ttl) is not int or sticky_ttl <= 0)
+                )
+            ):
+                raise ValueError(f"Invalid sticky sessions for {name}")
         dynamic_order = settings.get("dynamic_order")
         if dynamic_order is not None:
+            order_enabled = (
+                dynamic_order.get("enabled")
+                if isinstance(dynamic_order, dict)
+                else None
+            )
             if (
                 not isinstance(dynamic_order, dict)
-                or dynamic_order.get("enabled") is not True
+                or type(order_enabled) is not bool
+                or (order_enabled is False and set(dynamic_order) != {"enabled"})
+                or (
+                    order_enabled is True
+                    and set(dynamic_order) - {"enabled", "tiers", "weights"}
+                )
             ):
                 raise ValueError(f"Consumer {name} dynamic_order must be enabled")
-            order_tiers = dynamic_order.get("tiers")
-            if not isinstance(order_tiers, list) or not order_tiers:
-                raise ValueError(f"Consumer {name} dynamic_order requires tiers")
-            order_routes: list[str] = []
-            for entry in order_tiers:
-                if not isinstance(entry, dict):
-                    raise TypeError(f"Consumer {name} has invalid dynamic_order tier")
-                route = entry.get("route")
-                if not isinstance(route, str) or route.count(",") != 1:
+            elif dynamic_order.get("enabled") is True:
+                order_tiers = dynamic_order.get("tiers")
+                if not isinstance(order_tiers, list) or not order_tiers:
+                    raise ValueError(f"Consumer {name} dynamic_order requires tiers")
+                order_routes: list[str] = []
+                for entry in order_tiers:
+                    if not isinstance(entry, dict):
+                        raise TypeError(
+                            f"Consumer {name} has invalid dynamic_order tier"
+                        )
+                    route = entry.get("route")
+                    if not isinstance(route, str) or route.count(",") != 1:
+                        raise ValueError(
+                            f"Consumer {name} has invalid dynamic_order route:"
+                            f" {route!r}"
+                        )
+                    order_routes.append(route)
+                    source_name = entry.get("quotaSource")
+                    if source_name is not None and (
+                        not isinstance(source_name, str)
+                        or source_name not in quota_sources
+                    ):
+                        raise ValueError(
+                            f"Consumer {name} dynamic_order tier {route} references"
+                            f" unknown quota source: {source_name}"
+                        )
+                if len(set(order_routes)) != len(order_routes):
                     raise ValueError(
-                        f"Consumer {name} has invalid dynamic_order route: {route!r}"
+                        f"Consumer {name} has duplicate dynamic_order tiers"
                     )
-                order_routes.append(route)
-                source_name = entry.get("quotaSource")
-                if source_name is not None and (
-                    not isinstance(source_name, str) or source_name not in quota_sources
-                ):
-                    raise ValueError(
-                        f"Consumer {name} dynamic_order tier {route} references"
-                        f" unknown quota source: {source_name}"
-                    )
-            if len(set(order_routes)) != len(order_routes):
-                raise ValueError(f"Consumer {name} has duplicate dynamic_order tiers")
     if root.resolve() == MACHINE_ROOT.resolve():
         if tuple(routes) != MACHINE_ROUTE_CHAIN:
             raise ValueError(
@@ -1554,6 +1614,14 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
             elif consumers[name].get("tiers") != list(expected_tiers):
                 raise ValueError(
                     f"Consumer {name} tiers must remain {list(expected_tiers)}"
+                )
+            expected_hedging = MACHINE_CONSUMER_HEDGING.get(name)
+            if expected_hedging is None:
+                if "hedging" in consumers[name]:
+                    raise ValueError(f"Consumer {name} must not configure hedging")
+            elif consumers[name].get("hedging") != expected_hedging:
+                raise ValueError(
+                    f"Consumer {name} hedging must remain {expected_hedging}"
                 )
             expected_sticky = MACHINE_CONSUMER_STICKY_SESSIONS.get(name)
             if expected_sticky is None:
@@ -1822,6 +1890,9 @@ def derive(
     sticky_sessions = settings.get("sticky_sessions")
     if sticky_sessions is not None:
         router["stickySessions"] = copy.deepcopy(sticky_sessions)
+    hedging = settings.get("hedging")
+    if hedging is not None:
+        router["hedging"] = copy.deepcopy(hedging)
     dynamic_order = settings.get("dynamic_order")
     if dynamic_order is not None:
         order = copy.deepcopy(dynamic_order)
