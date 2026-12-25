@@ -482,17 +482,16 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "approved integrity pin"):
                 policy.load_policy(self.root)
 
-    def test_minimax_m4_is_direct_only_judgment_seat_and_glm54_is_worker_primary(
+    def test_minimax_m4_is_direct_only_judgment_seat_and_glm53_flash_is_worker_primary(
         self,
     ) -> None:
         # 2026-12-04: MiniMax M4 is a direct-only first judgment seat (never in
         # Router.tiers). 2026-12-07: both Strata routes left the automatic
-        # chains. 2026-12-24 operator direction: GLM-5.4 is the task-worker
-        # primary
-        # with an explicit four-tier order.
+        # chains. 2026-12-24 operator direction: GLM-5.3-Flash is the
+        # task-worker primary with an explicit four-tier order.
         self.assertEqual(
             policy.MACHINE_CONSUMERS["workers.json"],
-            "zai,glm-5.4",
+            "zai,glm-5.3-flash",
         )
         self.assertEqual(
             policy.MACHINE_CONSUMER_ADDITIONAL_ROUTES,
@@ -550,6 +549,12 @@ class PolicyTests(unittest.TestCase):
         # history and made the Codex local-epoch gate under-compact.
         zai = policy.MACHINE_SHARED_PROVIDERS["zai"]
         self.assertEqual(zai["cacheReadDiscount"], 0.2391)
+
+    def test_zai_carries_no_synthetic_max_inflight_cap(self) -> None:
+        # 2026-12-24: Z.AI concurrency is governed by real upstream feedback
+        # (429s) and dynamicOrder, matching minimax; the unmeasured local cap
+        # of 4 must not return in the provider definition.
+        self.assertNotIn("maxInflight", policy.MACHINE_SHARED_PROVIDERS["zai"])
 
     def test_meta_and_deepseek_are_registered_but_unrouted(self) -> None:
         # 2026-12-02: Meta and DeepSeek left the chain for noise reduction
@@ -708,16 +713,17 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertEqual(
             policy.MACHINE_CONSUMERS["workers.json"],
-            "zai,glm-5.4",
+            "zai,glm-5.3-flash",
         )
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
 
-    def test_worker_chain_leads_with_glm54_and_keeps_the_shared_chain(
+    def test_worker_chain_leads_with_glm53_flash_and_keeps_the_shared_chain(
         self,
     ) -> None:
-        # 2026-12-24 operator direction: GLM-5.4 leads the task-worker lane
-        # with the explicit order glm-5.4 -> glm-5.3-flash -> DeepSeek-Flash ->
-        # MiniMax-M3.1-Flash. MiniMax M4 remains a direct-only judgment seat.
+        # 2026-12-24 operator direction: GLM-5.3-Flash leads the task-worker
+        # lane with the explicit order glm-5.3-flash -> DeepSeek-Flash ->
+        # glm-5.4 -> MiniMax-M3.1-Flash. MiniMax M4 remains a direct-only
+        # judgment seat.
         # 2026-12-07: Strata left the automatic chain. 2026-12-09: zai-alt
         # and local35 left the automatic chain too.
         self.assertEqual(
@@ -733,14 +739,14 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(
             policy.MACHINE_CONSUMERS["workers.json"],
-            "zai,glm-5.4",
+            "zai,glm-5.3-flash",
         )
         self.assertEqual(
             policy.MACHINE_CONSUMER_TIERS["workers.json"],
             (
-                "zai,glm-5.4",
                 "zai,glm-5.3-flash",
                 "minimax,DeepSeek-Flash",
+                "zai,glm-5.4",
                 "minimax,MiniMax-M3.1-Flash",
             ),
         )
@@ -841,9 +847,9 @@ class PolicyTests(unittest.TestCase):
                 "minimax,MiniMax-M3.1-Flash",
             ],
             "workers.json": [
-                "zai,glm-5.4",
                 "zai,glm-5.3-flash",
                 "minimax,DeepSeek-Flash",
+                "zai,glm-5.4",
                 "minimax,MiniMax-M3.1-Flash",
             ],
         }
@@ -1475,7 +1481,7 @@ class PolicyTests(unittest.TestCase):
         # 2026-12-04 user direction: GLM-5.3-Flash is a real cheap route and
         # MiniMax M4 is a direct-only first judgment seat. 2026-12-06: the
         # task-worker lane is local-first on the two B550 lanes.
-        # 2026-12-24 operator direction: workers lead with GLM-5.4 and
+        # 2026-12-24 operator direction: workers lead with GLM-5.3-Flash and
         # dynamic tier ordering.
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(policy.MACHINE_CONSUMERS["config-auth.json"], "zai,glm-5.4")
@@ -1485,7 +1491,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("zai,glm-5.3-flash", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
             policy.MACHINE_CONSUMERS["workers.json"],
-            "zai,glm-5.4",
+            "zai,glm-5.3-flash",
         )
 
     def test_glm53_is_aliased_onto_glm54_but_glm53_flash_is_real(self) -> None:
@@ -1515,7 +1521,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(policy.MACHINE_CONSUMERS[consumer], "zai,glm-5.4")
         self.assertEqual(
             policy.MACHINE_CONSUMERS["workers.json"],
-            "zai,glm-5.4",
+            "zai,glm-5.3-flash",
         )
 
     def test_glm54_aliases_replace_the_glm53_aliases(self) -> None:
@@ -1826,13 +1832,13 @@ class PolicyTests(unittest.TestCase):
             copy.deepcopy(base_config), machine_policy, "workers.json"
         )
         router = workers["Router"]
-        self.assertEqual(router["default"], "zai,glm-5.4")
+        self.assertEqual(router["default"], "zai,glm-5.3-flash")
         self.assertEqual(
             router["tiers"],
             [
-                "zai,glm-5.4",
                 "zai,glm-5.3-flash",
                 "minimax,DeepSeek-Flash",
+                "zai,glm-5.4",
                 "minimax,MiniMax-M3.1-Flash",
             ],
         )
@@ -1858,23 +1864,22 @@ class PolicyTests(unittest.TestCase):
             ),
         )
         routes = [
-            "zai,glm-5.4",
             "zai,glm-5.3-flash",
             "minimax,DeepSeek-Flash",
+            "zai,glm-5.4",
             "minimax,MiniMax-M3.1-Flash",
         ]
         self.assertEqual([tier["route"] for tier in order["tiers"]], routes)
         by_route = {tier["route"]: tier for tier in order["tiers"]}
-        self.assertEqual(by_route["zai,glm-5.4"]["quotaSource"], "zai")
-        self.assertEqual(by_route["zai,glm-5.4"]["baseWeight"], 2.5)
         self.assertEqual(by_route["zai,glm-5.4"]["baseCost"], 1.0)
         self.assertEqual(by_route["zai,glm-5.4"]["cacheReadDiscount"], 0.7609)
+        self.assertEqual(by_route["zai,glm-5.4"]["baseWeight"], 1.0)
         self.assertEqual(by_route["zai,glm-5.3-flash"]["quotaSource"], "zai")
-        self.assertEqual(by_route["zai,glm-5.3-flash"]["baseWeight"], 1.0)
+        self.assertEqual(by_route["zai,glm-5.3-flash"]["baseWeight"], 1.4)
         self.assertEqual(by_route["zai,glm-5.3-flash"]["baseCost"], 0.25)
         self.assertEqual(by_route["zai,glm-5.3-flash"]["cacheReadDiscount"], 0.7609)
         self.assertEqual(by_route["minimax,DeepSeek-Flash"]["quotaSource"], "minimax")
-        self.assertEqual(by_route["minimax,DeepSeek-Flash"]["baseWeight"], 1.1)
+        self.assertEqual(by_route["minimax,DeepSeek-Flash"]["baseWeight"], 1.2)
         self.assertEqual(by_route["minimax,DeepSeek-Flash"]["baseCost"], 1.0)
         self.assertEqual(by_route["minimax,MiniMax-M3.1-Flash"]["baseWeight"], 0.6)
         self.assertNotIn("costWindows", by_route["minimax,MiniMax-M3.1-Flash"])
@@ -1899,8 +1904,8 @@ class PolicyTests(unittest.TestCase):
     ) -> None:
         # 2026-12-24 operator direction: with healthy Z.AI headroom and no
         # sticky bonus, base score is baseWeight / effective cost. After the
-        # published cutover, GLM-5.4 scores 2.5 and leads post-cutover
-        # GLM-5.3-Flash at 2.0, DeepSeek-Flash at 1.1, and M3.1-Flash at 0.6.
+        # published cutover, GLM-5.3-Flash scores 2.8 and leads DeepSeek-Flash
+        # at 1.2, GLM-5.4 at 1.0, and M3.1-Flash at 0.6.
         # Scarcity failover remains structural: every eligible non-primary
         # seat keeps its reserve-floor gate, and the M3.1-Flash reserve stays
         # last in the explicit tier order.
@@ -1923,15 +1928,15 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(
             scores,
             {
-                "zai,glm-5.4": 2.5,
-                "zai,glm-5.3-flash": 2.0,
-                "minimax,DeepSeek-Flash": 1.1,
+                "zai,glm-5.3-flash": 2.8,
+                "minimax,DeepSeek-Flash": 1.2,
+                "zai,glm-5.4": 1.0,
                 "minimax,MiniMax-M3.1-Flash": 0.6,
             },
         )
         top_route, top_score = max(scores.items(), key=lambda item: item[1])
-        self.assertEqual((top_route, top_score), ("zai,glm-5.4", 2.5))
-        self.assertEqual(tiers[0]["route"], "zai,glm-5.4")
+        self.assertEqual((top_route, top_score), ("zai,glm-5.3-flash", 2.8))
+        self.assertEqual(tiers[0]["route"], "zai,glm-5.3-flash")
         self.assertEqual(tiers[-1]["route"], "minimax,MiniMax-M3.1-Flash")
         gates = policy.MACHINE_CONSUMER_TIER_GATES["workers.json"]
         self.assertEqual(
