@@ -482,13 +482,13 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "approved integrity pin"):
                 policy.load_policy(self.root)
 
-    def test_minimax_m4_is_direct_only_judgment_seat_and_m31_is_worker_primary(
+    def test_minimax_m4_is_direct_only_judgment_seat_and_glm53_flash_is_worker_primary(
         self,
     ) -> None:
         # 2026-12-04: MiniMax M4 is a direct-only first judgment seat (never in
         # Router.tiers). 2026-12-07: both Strata routes left the automatic
-        # chains. 2026-12-22 Pass 2: GLM-5.3-Flash is the task-worker primary
-        # with an explicit four-tier order.
+        # chains. 2026-12-24 operator direction: GLM-5.3-Flash is the
+        # task-worker primary with an explicit four-tier order.
         self.assertEqual(
             policy.MACHINE_CONSUMERS["workers.json"],
             "zai,glm-5.3-flash",
@@ -549,6 +549,12 @@ class PolicyTests(unittest.TestCase):
         # history and made the Codex local-epoch gate under-compact.
         zai = policy.MACHINE_SHARED_PROVIDERS["zai"]
         self.assertEqual(zai["cacheReadDiscount"], 0.2391)
+
+    def test_zai_carries_no_synthetic_max_inflight_cap(self) -> None:
+        # 2026-12-24: Z.AI concurrency is governed by real upstream feedback
+        # (429s) and dynamicOrder, matching minimax; the unmeasured local cap
+        # of 4 must not return in the provider definition.
+        self.assertNotIn("maxInflight", policy.MACHINE_SHARED_PROVIDERS["zai"])
 
     def test_meta_and_deepseek_are_registered_but_unrouted(self) -> None:
         # 2026-12-02: Meta and DeepSeek left the chain for noise reduction
@@ -714,9 +720,10 @@ class PolicyTests(unittest.TestCase):
     def test_worker_chain_leads_with_glm53_flash_and_keeps_the_shared_chain(
         self,
     ) -> None:
-        # 2026-12-22 Pass 2: GLM-5.3-Flash leads the task-worker lane with the
-        # explicit order glm-5.3-flash -> DeepSeek-Flash -> glm-5.4 ->
-        # MiniMax-M3.1-Flash. MiniMax M4 remains a direct-only judgment seat.
+        # 2026-12-24 operator direction: GLM-5.3-Flash leads the task-worker
+        # lane with the explicit order glm-5.3-flash -> DeepSeek-Flash ->
+        # glm-5.4 -> MiniMax-M3.1-Flash. MiniMax M4 remains a direct-only
+        # judgment seat.
         # 2026-12-07: Strata left the automatic chain. 2026-12-09: zai-alt
         # and local35 left the automatic chain too.
         self.assertEqual(
@@ -1473,8 +1480,9 @@ class PolicyTests(unittest.TestCase):
         # evidence/glm54-vision-qualification-20261123.md.
         # 2026-12-04 user direction: GLM-5.3-Flash is a real cheap route and
         # MiniMax M4 is a direct-only first judgment seat. 2026-12-06: the
-        # task-worker lane is local-first on the two B550 lanes. 2026-12-22
-        # Pass 2: workers lead with GLM-5.3-Flash and dynamic tier ordering.
+        # task-worker lane is local-first on the two B550 lanes.
+        # 2026-12-24 operator direction: workers lead with GLM-5.3-Flash and
+        # dynamic tier ordering.
         self.assertEqual(policy.MACHINE_CONSUMERS["config.json"], "zai,glm-5.4")
         self.assertEqual(policy.MACHINE_CONSUMERS["config-auth.json"], "zai,glm-5.4")
         self.assertEqual(policy.MACHINE_CONSUMERS["reviewers.json"], "zai,glm-5.4")
@@ -1863,32 +1871,171 @@ class PolicyTests(unittest.TestCase):
         ]
         self.assertEqual([tier["route"] for tier in order["tiers"]], routes)
         by_route = {tier["route"]: tier for tier in order["tiers"]}
+        self.assertEqual(by_route["zai,glm-5.4"]["baseCost"], 1.0)
+        self.assertEqual(by_route["zai,glm-5.4"]["cacheReadDiscount"], 0.7609)
+        self.assertEqual(by_route["zai,glm-5.4"]["baseWeight"], 1.0)
         self.assertEqual(by_route["zai,glm-5.3-flash"]["quotaSource"], "zai")
         self.assertEqual(by_route["zai,glm-5.3-flash"]["baseWeight"], 1.4)
         self.assertEqual(by_route["zai,glm-5.3-flash"]["baseCost"], 0.25)
         self.assertEqual(by_route["zai,glm-5.3-flash"]["cacheReadDiscount"], 0.7609)
-        self.assertEqual(by_route["zai,glm-5.4"]["cacheReadDiscount"], 0.7609)
         self.assertEqual(by_route["minimax,DeepSeek-Flash"]["quotaSource"], "minimax")
         self.assertEqual(by_route["minimax,DeepSeek-Flash"]["baseWeight"], 1.2)
         self.assertEqual(by_route["minimax,DeepSeek-Flash"]["baseCost"], 1.0)
-        self.assertEqual(by_route["zai,glm-5.4"]["quotaSource"], "zai")
-        self.assertEqual(by_route["zai,glm-5.4"]["baseWeight"], 1.0)
         self.assertEqual(by_route["minimax,MiniMax-M3.1-Flash"]["baseWeight"], 0.6)
         self.assertNotIn("costWindows", by_route["minimax,MiniMax-M3.1-Flash"])
         self.assertEqual(router["policySha256"], expected_sha)
+
         for consumer in machine_policy["consumers"]:
             with self.subTest(consumer=consumer):
                 derived = policy.derive(
                     copy.deepcopy(base_config), machine_policy, consumer
                 )
                 self.assertEqual(derived["Router"]["policySha256"], expected_sha)
-        for consumer in ("config.json", "config-auth.json", "reviewers.json"):
+
+    def test_every_machine_consumer_emits_all_dynamic_flags(self) -> None:
+        machine_policy = policy.default_policy()
+        expected_hedging = {
+            consumer: {"enabled": False, "ttftThresholdMs": 10_000}
+            for consumer in policy.MACHINE_CONSUMERS
+        }
+        expected_sticky = {
+            "config.json": {"enabled": True, "ttlMs": 3_600_000},
+            "config-auth.json": {"enabled": True, "ttlMs": 3_600_000},
+            "workers.json": {"enabled": True, "ttlMs": 3_600_000},
+            "reviewers.json": {"enabled": False, "ttlMs": 3_600_000},
+        }
+        expected_order = {
+            "config.json": {"enabled": False},
+            "config-auth.json": {"enabled": False},
+            "reviewers.json": {"enabled": False},
+            "workers.json": copy.deepcopy(
+                policy.MACHINE_CONSUMER_DYNAMIC_ORDER["workers.json"]
+            ),
+        }
+        base_config: dict[str, Any] = {
+            "Providers": [],
+            "Router": {
+                "default": policy.MACHINE_CONSUMERS["config.json"],
+                "retrySweeps": {"enabled": True, "maxHoldMs": 60_000},
+            },
+        }
+        self.assertEqual(
+            policy.MACHINE_CONSUMER_STICKY_SESSIONS,
+            expected_sticky,
+        )
+        self.assertEqual(
+            policy.MACHINE_CONSUMER_DYNAMIC_ORDER,
+            expected_order,
+        )
+        for consumer in policy.MACHINE_CONSUMERS:
             with self.subTest(consumer=consumer):
-                derived = policy.derive(
+                router = policy.derive(
                     copy.deepcopy(base_config), machine_policy, consumer
-                )
-                self.assertNotIn("dynamicOrder", derived["Router"])
-                self.assertNotIn("stickySessions", derived["Router"])
+                )["Router"]
+                self.assertIn("hedging", router)
+                self.assertIn("stickySessions", router)
+                self.assertIn("dynamicOrder", router)
+                self.assertEqual(router["hedging"], expected_hedging[consumer])
+                self.assertEqual(router["stickySessions"], expected_sticky[consumer])
+                self.assertEqual(router["dynamicOrder"], expected_order[consumer])
+
+    def test_machine_consumer_missing_dynamic_flag_is_rejected(self) -> None:
+        for field, message in (
+            ("hedging", "hedging must remain"),
+            ("sticky_sessions", "sticky sessions must remain"),
+            ("dynamic_order", "dynamic order must remain"),
+        ):
+            with self.subTest(field=field):
+                machine_policy = policy.default_policy()
+                del machine_policy["consumers"]["workers.json"][field]
+                self.policy = machine_policy
+                self.write_policy()
+                with (
+                    unittest.mock.patch.object(policy, "MACHINE_ROOT", self.root),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    policy.load_policy(self.root)
+
+    def test_disabled_dynamic_order_requires_no_tiers(self) -> None:
+        machine_policy = policy.default_policy()
+        machine_policy["consumers"]["reviewers.json"]["dynamic_order"] = {
+            "enabled": False
+        }
+        self.policy = machine_policy
+        self.write_policy()
+        with unittest.mock.patch.object(policy, "MACHINE_ROOT", self.root):
+            self.assertEqual(
+                policy.load_policy(self.root)["consumers"]["reviewers.json"][
+                    "dynamic_order"
+                ],
+                {"enabled": False},
+            )
+
+    def test_invalid_hedging_and_sticky_settings_are_rejected(self) -> None:
+        for field, value, message in (
+            ("hedging", {"enabled": True, "ttftThresholdMs": 0}, "Invalid hedging"),
+            ("hedging", {"enabled": True, "extra": 1}, "Invalid hedging"),
+            ("sticky_sessions", {"enabled": True, "ttlMs": -1}, "Invalid sticky"),
+            ("sticky_sessions", {"enabled": "yes"}, "Invalid sticky"),
+        ):
+            with self.subTest(field=field, value=value):
+                machine_policy = policy.default_policy()
+                machine_policy["consumers"]["workers.json"][field] = value
+                self.policy = machine_policy
+                self.write_policy()
+                with (
+                    unittest.mock.patch.object(policy, "MACHINE_ROOT", self.root),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    policy.load_policy(self.root)
+
+    def test_worker_dynamic_primary_wins_when_healthy_and_gates_fail_over(
+        self,
+    ) -> None:
+        # 2026-12-24 operator direction: with healthy Z.AI headroom and no
+        # sticky bonus, base score is baseWeight / effective cost. After the
+        # published cutover, GLM-5.3-Flash scores 2.8 and leads DeepSeek-Flash
+        # at 1.2, GLM-5.4 at 1.0, and M3.1-Flash at 0.6.
+        # Scarcity failover remains structural: every eligible non-primary
+        # seat keeps its reserve-floor gate, and the M3.1-Flash reserve stays
+        # last in the explicit tier order.
+        order = policy.MACHINE_CONSUMER_DYNAMIC_ORDER["workers.json"]
+        tiers = order["tiers"]
+        by_route = {tier["route"]: tier for tier in tiers}
+        scores = {
+            route: tier["baseWeight"] / effective_cost
+            for route, tier, effective_cost in (
+                ("zai,glm-5.4", by_route["zai,glm-5.4"], 1.0),
+                ("zai,glm-5.3-flash", by_route["zai,glm-5.3-flash"], 0.50),
+                ("minimax,DeepSeek-Flash", by_route["minimax,DeepSeek-Flash"], 1.0),
+                (
+                    "minimax,MiniMax-M3.1-Flash",
+                    by_route["minimax,MiniMax-M3.1-Flash"],
+                    1.0,
+                ),
+            )
+        }
+        self.assertEqual(
+            scores,
+            {
+                "zai,glm-5.3-flash": 2.8,
+                "minimax,DeepSeek-Flash": 1.2,
+                "zai,glm-5.4": 1.0,
+                "minimax,MiniMax-M3.1-Flash": 0.6,
+            },
+        )
+        top_route, top_score = max(scores.items(), key=lambda item: item[1])
+        self.assertEqual((top_route, top_score), ("zai,glm-5.3-flash", 2.8))
+        self.assertEqual(tiers[0]["route"], "zai,glm-5.3-flash")
+        self.assertEqual(tiers[-1]["route"], "minimax,MiniMax-M3.1-Flash")
+        gates = policy.MACHINE_CONSUMER_TIER_GATES["workers.json"]
+        self.assertEqual(
+            gates["minimax,DeepSeek-Flash"]["minIntervalRemainingPct"], 20.0
+        )
+        self.assertEqual(gates["minimax,DeepSeek-Flash"]["minWeeklyRemainingPct"], 15.0)
+        self.assertEqual(
+            gates["minimax,MiniMax-M3.1-Flash"]["minIntervalRemainingPct"], 20.0
+        )
 
     def test_worker_dynamic_cost_windows_are_exact_before_and_after_cutover(
         self,

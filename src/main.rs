@@ -500,7 +500,6 @@ async fn run_server(
     let state = AppState::from_config(config)?
         .with_ewma_tracker(ewma_tracker)
         .with_max_streams(max_streams)
-        .with_shutdown_timeout(shutdown_timeout)
         .with_debug_capture(debug_capture);
     let max_request_body_bytes = state.max_request_body_bytes;
     let abs_config_path = ccr_rust::reload::resolve_reload_path(config_path);

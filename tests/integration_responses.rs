@@ -129,25 +129,6 @@ fn parse_sse_events(body: &str) -> Vec<SseEvent> {
     events
 }
 
-fn make_test_config(mock_url: &str) -> String {
-    let config = json!({
-        "Providers": [
-            {
-                "name": "mock",
-                "api_base_url": mock_url,
-                "api_key": "test-key",
-                "models": ["test-model"]
-            }
-        ],
-        "Router": {
-            "default": "mock,test-model"
-        },
-        "API_TIMEOUT_MS": 5000
-    });
-
-    serde_json::to_string_pretty(&config).unwrap()
-}
-
 fn make_test_config_anthropic(mock_url: &str) -> String {
     let config = json!({
         "Providers": [
@@ -167,13 +148,6 @@ fn make_test_config_anthropic(mock_url: &str) -> String {
     });
 
     serde_json::to_string_pretty(&config).unwrap()
-}
-
-fn build_app(config: ccr_rust::config::Config) -> Router {
-    let state = ccr_rust::router::AppState::from_config(config).unwrap();
-    support::base_routes()
-        .route("/v1/responses", post(ccr_rust::router::handle_responses))
-        .with_state(state)
 }
 
 /// Skip integration tests that require opening localhost sockets when the
@@ -210,8 +184,8 @@ async fn test_responses_non_stream_returns_response_object() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
-    let app = support::app_from_config(&config_json, build_app);
+    let config_json = support::make_test_config("openai", &mock_server.uri());
+    let app = support::app_from_config(&config_json, support::build_responses_app);
     let request = json!({
         "model": "mock,test-model",
         "instructions": "You are a helpful assistant.",
@@ -288,8 +262,8 @@ async fn test_responses_accepts_zstd_encoded_request_body() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
-    let app = support::app_from_config(&config_json, build_app);
+    let config_json = support::make_test_config("openai", &mock_server.uri());
+    let app = support::app_from_config(&config_json, support::build_responses_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -358,8 +332,8 @@ async fn test_responses_normalizes_developer_role_for_backend() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
-    let app = support::app_from_config(&config_json, build_app);
+    let config_json = support::make_test_config("openai", &mock_server.uri());
+    let app = support::app_from_config(&config_json, support::build_responses_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -424,7 +398,7 @@ async fn test_responses_anthropic_protocol_routes_to_messages_endpoint() {
         .await;
 
     let config_json = make_test_config_anthropic(&mock_server.uri());
-    let app = support::app_from_config(&config_json, build_app);
+    let app = support::app_from_config(&config_json, support::build_responses_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -550,8 +524,8 @@ async fn test_responses_stream_emits_required_events() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
-    let app = support::app_from_config(&config_json, build_app);
+    let config_json = support::make_test_config("openai", &mock_server.uri());
+    let app = support::app_from_config(&config_json, support::build_responses_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -641,8 +615,8 @@ async fn test_responses_stream_emits_delta_before_upstream_completion() {
     let tail_gate = std::sync::Arc::new(tokio::sync::Notify::new());
     let mock_url = start_gated_openai_stream_server(tail_gate.clone()).await;
 
-    let config_json = make_test_config(&mock_url);
-    let app = support::app_from_config(&config_json, build_app);
+    let config_json = support::make_test_config("openai", &mock_url);
+    let app = support::app_from_config(&config_json, support::build_responses_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -804,8 +778,8 @@ async fn test_responses_stream_merges_tool_call_deltas_across_chunks() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
-    let app = support::app_from_config(&config_json, build_app);
+    let config_json = support::make_test_config("openai", &mock_server.uri());
+    let app = support::app_from_config(&config_json, support::build_responses_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -991,8 +965,8 @@ async fn test_responses_stream_complex_mixed_content_and_tools() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
-    let app = support::app_from_config(&config_json, build_app);
+    let config_json = support::make_test_config("openai", &mock_server.uri());
+    let app = support::app_from_config(&config_json, support::build_responses_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -1104,8 +1078,8 @@ async fn test_responses_stream_preserves_pre_stream_error_status() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
-    let app = support::app_from_config(&config_json, build_app);
+    let config_json = support::make_test_config("openai", &mock_server.uri());
+    let app = support::app_from_config(&config_json, support::build_responses_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -1172,8 +1146,8 @@ async fn test_responses_stream_preserves_exhausted_tier_rate_limit() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
-    let app = support::app_from_config(&config_json, build_app);
+    let config_json = support::make_test_config("openai", &mock_server.uri());
+    let app = support::app_from_config(&config_json, support::build_responses_app);
 
     let request = json!({
         "model": "mock,test-model",
@@ -1234,8 +1208,8 @@ async fn test_responses_stream_recovers_when_upstream_sends_anthropic_events() {
         .mount(&mock_server)
         .await;
 
-    let config_json = make_test_config(&mock_server.uri());
-    let app = support::app_from_config(&config_json, build_app);
+    let config_json = support::make_test_config("openai", &mock_server.uri());
+    let app = support::app_from_config(&config_json, support::build_responses_app);
 
     let request = json!({
         "model": "mock,test-model",

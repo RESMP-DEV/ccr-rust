@@ -1,6 +1,6 @@
 # Streaming Incremental Design
 
-This document defines an incremental (non-buffering) streaming design for `contrib/ccr-rust/src/router.rs`.
+This document defines an incremental (non-buffering) streaming design for `src/router/` (historically `contrib/ccr-rust/src/router.rs` before the standalone repo split; see `docs/behavioral-oracle.md` for the current contract).
 
 ## 1) Current Buffering Points In `src/router.rs`
 
@@ -84,7 +84,7 @@ No full-payload `to_bytes`; no full-output string assembly.
 1. Non-streaming endpoints:
 - Keep HTTP status semantics (`4xx/5xx` remain HTTP errors).
 - Keep JSON error objects for parse/decode failures.
-- For tier exhaustion (including rate-limit exhaustion), keep top-level `503`.
+- For tier exhaustion where every candidate was rate-limited or admission-deferred (`saw_rate_limit || saw_admission_deferral` with no non-rate-limit failure), return terminal HTTP `429` with `retry-after` >= 1s and provenance headers (`x-ccr-rate-limited-tiers`, `x-ccr-deferred-tiers`, `x-ccr-exhausted-tiers`). For mixed or non-rate-limit exhaustion, keep top-level `503`. (Older revisions returned `503` unconditionally.)
 
 2. Streaming endpoints:
 - Return protocol-native SSE error events, not mixed JSON bodies.
@@ -152,9 +152,9 @@ Primary files:
 - Upstream disconnect after partial output.
 - Assert one terminal error marker and stream close.
 
-6. `non_stream_returns_503_when_all_tiers_rate_limited`
-- Simulate all tiers returning 429.
-- Assert HTTP 503 JSON error body.
+6. `non_stream_returns_429_when_all_tiers_rate_limited`
+- Simulate all tiers returning 429 (or admission deferral with no non-rate-limit failure).
+- Assert HTTP 429 JSON error body with `Retry-After >= 1` (non-rate-limit exhaustion continues to return HTTP 503).
 
 ### C. Tool delta scenarios
 

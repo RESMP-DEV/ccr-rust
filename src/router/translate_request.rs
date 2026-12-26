@@ -265,6 +265,7 @@ pub(super) fn translate_request_anthropic_to_openai(
                 reasoning_content: None,
                 reasoning_blocks: None,
                 tool_call_id: None,
+                is_error: None,
                 tool_calls: None,
             });
         }
@@ -310,17 +311,44 @@ pub(super) fn translate_request_anthropic_to_openai(
                         .and_then(|id| id.as_str())
                         .map(String::from);
 
+                    let is_error = block
+                        .get("is_error")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false);
+
                     messages.push(OpenAIMessage {
                         role: "tool".to_string(),
                         content: tool_content.map(serde_json::Value::String),
                         tool_call_id,
+                        is_error: Some(is_error),
                         ..Default::default()
                     });
                 }
             }
         }
 
+        // Tool-result blocks are represented by the `role: "tool"` messages
+        // emitted above. Keep only the remaining blocks so the original
+        // tool_result payload is never duplicated into a phantom user turn,
+        // and skip a tool-result-only user turn entirely.
         let mut content_source = msg.content.clone();
+        if role == "user" {
+            if let Some(arr) = msg.content.as_array() {
+                let remaining: Vec<serde_json::Value> = arr
+                    .iter()
+                    .filter(|block| {
+                        block.get("type").and_then(|t| t.as_str()) != Some("tool_result")
+                    })
+                    .cloned()
+                    .collect();
+                if remaining.len() != arr.len() {
+                    if remaining.is_empty() {
+                        continue;
+                    }
+                    content_source = serde_json::Value::Array(remaining);
+                }
+            }
+        }
         let mut tool_calls: Option<Vec<OpenAIToolCall>> = None;
         let mut reasoning_content: Option<String> = None;
         let mut reasoning_blocks: Option<Vec<serde_json::Value>> = None;
@@ -417,6 +445,7 @@ pub(super) fn translate_request_anthropic_to_openai(
                 reasoning_content,
                 reasoning_blocks,
                 tool_call_id: msg.tool_call_id.clone(),
+                is_error: None,
                 tool_calls,
             });
         }
@@ -615,6 +644,55 @@ mod tests {
         );
         assert_eq!(converted.messages[0].content, Some(json!("")));
         assert_eq!(converted.messages[1].content, Some(json!("Visible answer")));
+    }
+
+    #[test]
+    fn tool_result_is_error_is_preserved_in_openai_tool_message() {
+        let make_request = |is_error: bool| {
+            serde_json::from_value::<AnthropicRequest>(json!({
+                "model": "claude-3",
+                "max_tokens": 1024,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "c",
+                                "content": "same",
+                                "is_error": is_error
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .expect("request parses")
+        };
+
+        let translated = translate_request_anthropic_to_openai(&make_request(true), "claude-3");
+        let tool = translated
+            .messages
+            .iter()
+            .find(|message| message.role == "tool")
+            .expect("tool message emitted");
+        assert_eq!(tool.tool_call_id.as_deref(), Some("c"));
+        assert_eq!(tool.is_error, Some(true));
+        assert!(
+            !serde_json::to_value(&tool)
+                .expect("message should serialize")
+                .as_object()
+                .expect("message should be an object")
+                .contains_key("is_error"),
+            "router-internal is_error must not leak into the wire body"
+        );
+
+        let translated = translate_request_anthropic_to_openai(&make_request(false), "claude-3");
+        let tool = translated
+            .messages
+            .iter()
+            .find(|message| message.role == "tool")
+            .expect("tool message emitted");
+        assert_eq!(tool.is_error, Some(false));
     }
 }
 

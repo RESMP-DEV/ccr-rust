@@ -178,6 +178,37 @@ fn test_claude_code_detection_codex_user_agent_precedence() {
     assert_eq!(detected, FrontendType::Codex);
 }
 
+/// ORACLE-TRANS-03: body-only Claude Code detection is a positive signal.
+///
+/// A payload with `model` plus `messages` but without OpenAI-style non-empty
+/// `role` fields resolves to `ClaudeCode` with no header help. The negative
+/// control shows the same model+messages shape with a non-empty `role` stays
+/// ambiguous and resolves to `Codex`, so the positive result is not a
+/// default-on-no-signal artifact.
+#[test]
+fn oracle_trans_03_body_only_claude_code_detection_is_positive() {
+    let headers = axum::http::HeaderMap::new();
+    let anthropic_shape = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 64,
+        "messages": [{"content": "Hello"}]
+    });
+    assert_eq!(
+        detect_frontend(&headers, &anthropic_shape),
+        FrontendType::ClaudeCode
+    );
+
+    let ambiguous_shape = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Hello"}]
+    });
+    assert_eq!(
+        detect_frontend(&headers, &ambiguous_shape),
+        FrontendType::Codex
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Anthropic Format Passthrough Tests
 // ---------------------------------------------------------------------------

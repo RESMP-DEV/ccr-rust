@@ -194,6 +194,49 @@ pub(crate) fn load_config(config_json: &Value) -> ccr_rust::config::Config {
     ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap()
 }
 
+/// Load a `Config` from a serialized JSON document, the shape `make_test_config`
+/// returns.
+pub(crate) fn load_config_str(config_json: &str) -> ccr_rust::config::Config {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, config_json).unwrap();
+    ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap()
+}
+
+/// Write a config JSON value to a temporary file and load it, keeping the
+/// directory alive for the caller so relative paths inside the config stay
+/// valid.
+pub(crate) fn write_config(config_json: Value) -> (tempfile::TempDir, ccr_rust::config::Config) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&config_json).unwrap()).unwrap();
+    let config = ccr_rust::config::Config::from_file(path.to_str().unwrap()).unwrap();
+    (dir, config)
+}
+
+/// An app exposing only `POST /v1/messages`, the narrow surface used by
+/// routing and usage tests.
+pub(crate) fn build_messages_app(config: ccr_rust::config::Config) -> Router {
+    let state = ccr_rust::router::AppState::from_config(config).unwrap();
+    Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .with_state(state)
+}
+
+/// An app exposing the Anthropic and OpenAI surfaces a client can pin
+/// (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`).
+pub(crate) fn build_responses_app(config: ccr_rust::config::Config) -> Router {
+    let state = ccr_rust::router::AppState::from_config(config).unwrap();
+    Router::new()
+        .route("/v1/messages", post(ccr_rust::router::handle_messages))
+        .route(
+            "/v1/chat/completions",
+            post(ccr_rust::router::handle_chat_completions),
+        )
+        .route("/v1/responses", post(ccr_rust::router::handle_responses))
+        .with_state(state)
+}
+
 /// Fixtures for the worker report reader: files, event offsets, one command event.
 pub(crate) mod worker_report {
     use super::*;

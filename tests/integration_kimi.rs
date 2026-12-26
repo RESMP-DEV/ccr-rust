@@ -10,11 +10,9 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::routing::post;
-use axum::Router;
 use serde_json::json;
 use std::io::Write;
-use support::skip_if_localhost_bind_unavailable;
+use support::{build_messages_app, skip_if_localhost_bind_unavailable};
 use tower::ServiceExt;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -53,14 +51,6 @@ fn make_kimi_config(mock_url: &str) -> serde_json::Value {
         },
         "API_TIMEOUT_MS": 5000
     })
-}
-
-/// Build the Axum app with test state.
-fn build_app(config: ccr_rust::config::Config) -> Router {
-    let state = ccr_rust::router::AppState::from_config(config).unwrap();
-    Router::new()
-        .route("/v1/messages", post(ccr_rust::router::handle_messages))
-        .with_state(state)
 }
 
 /// Helper to create Anthropic-style request for Kimi.
@@ -108,7 +98,7 @@ async fn test_kimi_direct_routing_with_provider_model() {
     let config_json = make_kimi_config(&mock_server.uri());
     let config_file = write_config_file(&config_json);
     let config = ccr_rust::config::Config::from_file(config_file.path().to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_messages_app(config);
 
     // Request with kimi,kimi-k2.5 (direct routing)
     let request = Request::builder()
@@ -159,7 +149,7 @@ async fn test_kimi_thinking_tokens_extracted() {
     let config_json = make_kimi_config(&mock_server.uri());
     let config_file = write_config_file(&config_json);
     let config = ccr_rust::config::Config::from_file(config_file.path().to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_messages_app(config);
 
     let request = Request::builder()
         .method("POST")
@@ -214,7 +204,7 @@ async fn test_kimi_429_rate_limit_passthrough() {
     let config_json = make_kimi_config(&mock_server.uri());
     let config_file = write_config_file(&config_json);
     let config = ccr_rust::config::Config::from_file(config_file.path().to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_messages_app(config);
 
     let request = Request::builder()
         .method("POST")
@@ -261,7 +251,7 @@ async fn test_kimi_anthropic_version_header_sent() {
     let config_json = make_kimi_config(&mock_server.uri());
     let config_file = write_config_file(&config_json);
     let config = ccr_rust::config::Config::from_file(config_file.path().to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_messages_app(config);
 
     let request = Request::builder()
         .method("POST")

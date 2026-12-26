@@ -90,6 +90,9 @@ pub struct AppState {
     /// Bounded routing-decision ring buffer and cumulative per-tier counters
     /// served by `/v1/routing/state`.
     pub routing_telemetry: Arc<RoutingTelemetry>,
+    /// Deprecated compatibility field retained for external consumers; use
+    /// the server-level shutdown timeout instead.
+    #[deprecated(since = "0.0.0", note = "retained for compatibility; no longer used by the router")]
     #[allow(dead_code)]
     pub shutdown_timeout: u64,
     /// Debug capture manager for recording raw API interactions.
@@ -124,6 +127,7 @@ impl AppState {
             thought_signatures: Arc::new(ThoughtSignatureCache::new()),
             quota_tracker: Arc::new(QuotaTracker::new()),
             routing_telemetry: Arc::new(RoutingTelemetry::new()),
+            #[allow(deprecated)]
             shutdown_timeout: 30,
             debug_capture: None,
         })
@@ -134,6 +138,7 @@ impl AppState {
         self
     }
 
+    #[deprecated(since = "0.0.0", note = "retained for compatibility")]
     pub fn with_active_streams(mut self, active_streams: Arc<AtomicUsize>) -> Self {
         self.active_streams = active_streams;
         self
@@ -154,16 +159,18 @@ impl AppState {
         self
     }
 
-    pub fn with_admission_tracker(mut self, admission_tracker: Arc<AdmissionTracker>) -> Self {
-        self.admission_tracker = admission_tracker;
-        self
-    }
-
     pub fn with_retry_budget(mut self, retry_budget: Arc<RetryBudget>) -> Self {
         self.retry_budget = retry_budget;
         self
     }
 
+    #[deprecated(since = "0.0.0", note = "retained for compatibility")]
+    pub fn with_admission_tracker(mut self, admission_tracker: Arc<AdmissionTracker>) -> Self {
+        self.admission_tracker = admission_tracker;
+        self
+    }
+
+    #[deprecated(since = "0.0.0", note = "retained for compatibility")]
     pub fn with_sticky_sessions(mut self, sticky_sessions: Arc<StickySessionTracker>) -> Self {
         self.sticky_sessions = sticky_sessions;
         self
@@ -174,11 +181,14 @@ impl AppState {
         self
     }
 
+    #[deprecated(since = "0.0.0", note = "retained for compatibility")]
     pub fn with_routing_telemetry(mut self, routing_telemetry: Arc<RoutingTelemetry>) -> Self {
         self.routing_telemetry = routing_telemetry;
         self
     }
 
+    #[deprecated(since = "0.0.0", note = "retained for compatibility")]
+    #[allow(deprecated)]
     pub fn with_shutdown_timeout(mut self, shutdown_timeout: u64) -> Self {
         self.shutdown_timeout = shutdown_timeout;
         self
@@ -294,6 +304,10 @@ pub struct OpenAIMessage {
     pub reasoning_blocks: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Router-internal preservation of Anthropic `tool_result.is_error`
+    /// for tool messages; never serialized into the upstream wire body.
+    #[serde(skip)]
+    pub is_error: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<OpenAIToolCall>>,
 }
@@ -306,7 +320,6 @@ pub struct OpenAIResponse {
     pub object: String,
     #[allow(dead_code)]
     pub created: i64,
-    #[allow(dead_code)]
     pub model: String,
     pub choices: Vec<OpenAIChoice>,
     pub usage: Option<OpenAIUsage>,

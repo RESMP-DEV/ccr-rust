@@ -197,7 +197,7 @@ Source evidence:
 - Codex Responses request struct/fields: `/Users/kearm/codex/codex-rs/codex-api/src/common.rs`
 - Required-field checks + `stream: true` + `tool_choice: "auto"`: `/Users/kearm/codex/codex-rs/codex-api/src/requests/responses.rs`
 - Responses endpoint path (`responses`) + SSE accept header: `/Users/kearm/codex/codex-rs/codex-api/src/endpoint/responses.rs`
-- ccr-rust chat-compat endpoint and OpenAI request struct (`model`, `messages`, `stream`, `tools`): `contrib/ccr-rust/src/main.rs` and `contrib/ccr-rust/src/router.rs`
+- ccr-rust chat-compat endpoint and OpenAI request struct (`model`, `messages`, `stream`, `tools`): `src/main.rs` and `src/router/` (formerly `contrib/ccr-rust/src/router.rs`)
 
 ---
 
@@ -235,7 +235,7 @@ Incremental output is carried in `choices[0].delta`:
 - `refusal`: optional refusal text deltas
 - `reasoning_content`: optional reasoning deltas on models that expose it
 
-In `ccr-rust`, the OpenAI chunk parser currently materializes `role`, `content`, and `reasoning_content` from `delta` (`contrib/ccr-rust/src/router.rs`) and ignores unknown delta keys safely.
+In `ccr-rust`, the OpenAI chunk parser currently materializes `role`, `content`, and `reasoning_content` from `delta` (`src/router/`) and ignores unknown delta keys safely.
 
 If `stream_options.include_usage` is enabled, an extra usage chunk may appear before stream termination, typically with `choices: []` plus aggregate `usage`.
 
@@ -253,11 +253,11 @@ The stream terminates with a sentinel event:
 data: [DONE]
 ```
 
-`[DONE]` is a literal sentinel string (not a JSON object). In `ccr-rust` parsing (`contrib/ccr-rust/src/router.rs`), both `data:` and `data: ` prefixes are accepted, and `[DONE]` plus empty `data:` payloads are explicitly treated as non-chunk terminal markers.
+`[DONE]` is a literal sentinel string (not a JSON object). In `ccr-rust` parsing (`src/router/`), both `data:` and `data: ` prefixes are accepted, and `[DONE]` plus empty `data:` payloads are explicitly treated as non-chunk terminal markers.
 
 ### 4. Parser Rules Used in ccr-rust
 
-`contrib/ccr-rust/src/router.rs` currently applies these stream parse rules for Codex/OpenAI-compatible chunks:
+`src/router/` currently applies these stream parse rules for Codex/OpenAI-compatible chunks:
 
 - Accept lines with `data:` or `data: ` prefix
 - Trim the payload after `data:`

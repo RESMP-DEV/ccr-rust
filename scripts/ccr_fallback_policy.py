@@ -156,16 +156,17 @@ MACHINE_REGISTERED_NOT_ROUTED: dict[str, str] = {
 
 MACHINE_CONSUMERS: dict[str, str] = {
     # 2026-12-04 user direction: main, auth, and OCR keep GLM-5.4 as the
-    # primary driver. Parallelizable task workers start on MiniMax-M3.1-Flash
-    # (15-17x more tokens per MiniMax quota unit than M4) with GLM-5.3-Flash
-    # and GLM-5.4 behind it for overflow and difficulty escalation; MiniMax M4
-    # stays a direct-only first judgment seat below.
+    # primary driver. 2026-12-24 operator direction: parallelizable task
+    # workers start on GLM-5.3-Flash, with MiniMax DeepSeek-Flash, GLM-5.4,
+    # and the M3.1-Flash reserve behind it for cheaper overflow and quota
+    # scarcity; MiniMax M4 stays a direct-only first judgment seat below.
     "config.json": "zai,glm-5.4",
     "config-auth.json": "zai,glm-5.4",
-    # 2026-12-22 Pass 2: the task-worker lane is GLM-5.3-Flash-first with an
-    # exact four-tier order (zai,glm-5.3-flash -> minimax,DeepSeek-Flash ->
-    # zai,glm-5.4 -> minimax,MiniMax-M3.1-Flash), dynamic tier ordering, and
-    # sticky sessions. The B550 Strata lanes (local-first on 2026-12-06) are
+    # 2026-12-24 operator direction: the task-worker lane is
+    # GLM-5.3-Flash-first with an exact four-tier order
+    # (zai,glm-5.3-flash -> minimax,DeepSeek-Flash -> zai,glm-5.4 ->
+    # minimax,MiniMax-M3.1-Flash), dynamic tier ordering, and sticky
+    # sessions. The B550 Strata lanes (local-first on 2026-12-06) are
     # registered-not-routed and are not in the automatic chain.
     "workers.json": "zai,glm-5.3-flash",
     # The reviewers lane keeps its distinct code-review route, but that route
@@ -192,11 +193,12 @@ MACHINE_CONSUMER_ADDITIONAL_ROUTES: dict[str, tuple[str, ...]] = {
     ),
     "workers.json": ("minimax,DeepSeek-Flash",),
 }
-# 2026-12-22 Pass 2: workers.json uses an explicit tier order instead of the
-# derive() candidate order. The route set is identical to the configured
-# primary + additional + shared-chain set, but GLM-5.4 now sits ahead of the
-# M3.1-Flash reserve fallback. derive() rejects an explicit list that adds or
-# drops a route, so this cannot silently widen or narrow the worker chain.
+# 2026-12-24 operator direction: workers.json uses an explicit tier order
+# instead of the derive() candidate order. The route set is identical to the
+# configured primary + additional + shared-chain set, with GLM-5.3-Flash
+# first and the M3.1-Flash reserve fallback last. derive() rejects an
+# explicit list that adds or drops a route, so this cannot silently widen or
+# narrow the chain.
 MACHINE_CONSUMER_TIERS: dict[str, tuple[str, ...]] = {
     "workers.json": (
         "zai,glm-5.3-flash",
@@ -205,13 +207,32 @@ MACHINE_CONSUMER_TIERS: dict[str, tuple[str, ...]] = {
         "minimax,MiniMax-M3.1-Flash",
     ),
 }
-# 2026-12-22 Pass 2: worker conversations stay on their last successful
-# provider family for one hour while eligible. Other consumers keep whatever
-# their on-disk config already carries; the policy does not touch them.
-MACHINE_CONSUMER_STICKY_SESSIONS: dict[str, dict[str, Any]] = {
-    "workers.json": {"enabled": True, "ttlMs": 3_600_000},
+# 2026-12-24 operator direction: hedging is explicitly gated off everywhere
+# pending live TTFT verification and fail-mode request plugin compatibility
+# (Rust validation rejects hedging while fail-mode request plugins are
+# configured). Declaring it per consumer keeps silent omission out of the
+# derived configs.
+MACHINE_CONSUMER_HEDGING: dict[str, dict[str, Any]] = {
+    "config.json": {"enabled": False, "ttftThresholdMs": 10_000},
+    "config-auth.json": {"enabled": False, "ttftThresholdMs": 10_000},
+    "workers.json": {"enabled": False, "ttftThresholdMs": 10_000},
+    "reviewers.json": {"enabled": False, "ttftThresholdMs": 10_000},
 }
-# 2026-12-22 Pass 2: dynamic tier ordering for the worker lane. The scorer
+# 2026-12-22 Pass 2: worker conversations stay on their last successful
+# provider family for one hour while eligible. 2026-12-24: main/auth/workers
+# explicitly enable it; reviewers are single-shot and explicitly disable it so
+# no consumer silently omits the field.
+MACHINE_CONSUMER_STICKY_SESSIONS: dict[str, dict[str, Any]] = {
+    "config.json": {"enabled": True, "ttlMs": 3_600_000},
+    "config-auth.json": {"enabled": True, "ttlMs": 3_600_000},
+    "workers.json": {"enabled": True, "ttlMs": 3_600_000},
+    "reviewers.json": {"enabled": False, "ttlMs": 3_600_000},
+}
+# 2026-12-24 operator direction: dynamic tier ordering for the worker lane.
+# Healthy Z.AI headroom makes GLM-5.3-Flash the scorer favorite (1.4 / 0.5 =
+# 2.8 post-cutover, ahead of DeepSeek-Flash at 1.2 / 1.0 = 1.2, GLM-5.4 at
+# 1.0 / 1.0 = 1.0, and M3.1-Flash at 0.6); quota-source scarcity and the
+# existing tier gates still fail over to the other seats. The scorer
 # multiplies the multiplier of every matching cost window and applies the last
 # matching baseCostOverride, so the schedule below is partitioned into
 # non-overlapping windows. In particular, the Friday 10:00Z off-peak window
@@ -219,6 +240,12 @@ MACHINE_CONSUMER_STICKY_SESSIONS: dict[str, dict[str, Any]] = {
 # 00:00-06:00Z tail is already covered by the weekend all-day window, and
 # matching both would multiply 0.5 twice (0.25) in effective_cost_at.
 MACHINE_CONSUMER_DYNAMIC_ORDER: dict[str, dict[str, Any]] = {
+    "config.json": {"enabled": False},
+    # 2026-12-24 operator direction: only the worker lane uses dynamic tier
+    # ordering; main, auth, and review lanes keep their static order and are
+    # explicitly disabled so nothing is silently omitted.
+    "config-auth.json": {"enabled": False},
+    "reviewers.json": {"enabled": False},
     "workers.json": {
         "enabled": True,
         "weights": {
@@ -376,7 +403,7 @@ MACHINE_CONSUMER_DYNAMIC_ORDER: dict[str, dict[str, Any]] = {
                 "cacheReadDiscount": 0.80,
             },
         ],
-    }
+    },
 }
 MACHINE_QUOTA_SOURCES: dict[str, dict[str, Any]] = {
     "minimax": {
@@ -940,7 +967,9 @@ MACHINE_SHARED_PROVIDERS: dict[str, dict[str, Any]] = {
             "glm-5.3-flashx": "glm-5.4",
         },
         "models": ["glm-5.4", "glm-5.3", "glm-5.3-flashx", "glm-5.3-flash"],
-        "maxInflight": 4,
+        # Z.AI concurrency is governed by real upstream feedback (429s) and
+        # dynamicOrder rather than an unmeasured local cap of 4, matching
+        # minimax.
         "honor_ratelimit_headers": False,
         # 2026-12-17: Z.AI publishes GLM-5.4 Coding Plan credit multipliers
         # input 4.6 / cached input 1.1 / output 16
@@ -1293,7 +1322,25 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # so dynamicOrder owns promotion cleanly across all worker tiers; reviewers
     # and main/auth keep their static promotion gates. Recomputed with
     # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "b3e011a93819db4c7166343ad5350a5cb12eabbf46a5745808feec4dd31f4468"
+    # 2026-12-24 operator direction: workers.json promotes zai,glm-5.4 to
+    # primary and explicit-tier leader, and the dynamic tier scorer moves it
+    # ahead of post-cutover GLM-5.3-Flash with baseWeight 2.5 / baseCost 1.0.
+    # The existing cost windows, gates, sticky sessions, quota sources, and
+    # every other consumer are unchanged. Recomputed with
+    # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    # 2026-12-24 (worker retune): drop the unmeasured Z.AI maxInflight 4 cap
+    # so concurrency follows real upstream 429 feedback and dynamicOrder like
+    # minimax, and move workers.json to a GLM-5.3-Flash-first order
+    # (zai,glm-5.3-flash -> minimax,DeepSeek-Flash -> zai,glm-5.4 ->
+    # minimax,MiniMax-M3.1-Flash) with scorer weights 1.4/1.2/1.0/0.6.
+    # Existing cost windows, gates, sticky sessions, quota sources, and
+    # every other consumer are unchanged. Recomputed with
+    # sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    # 2026-12-24 (dynamic-flag completion): explicitly declare Router.hedging
+    # (disabled, 10s TTFT threshold), stickySessions, and dynamicOrder for all
+    # four consumers so none silently inherits omitted settings. Recomputed
+    # with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "5bfb67baf617a6968ffb4fd1d5034366ace0c5be05d78d1fc970e4d6fd114dcf"
 )
 
 
@@ -1350,6 +1397,7 @@ def default_policy() -> dict[str, Any]:
             settings["tier_gates"] = copy.deepcopy(tier_gates)
         if name in MACHINE_CONSUMER_TIERS:
             settings["tiers"] = list(MACHINE_CONSUMER_TIERS[name])
+        settings["hedging"] = copy.deepcopy(MACHINE_CONSUMER_HEDGING[name])
         if name in MACHINE_CONSUMER_STICKY_SESSIONS:
             settings["sticky_sessions"] = copy.deepcopy(
                 MACHINE_CONSUMER_STICKY_SESSIONS[name]
@@ -1436,45 +1484,83 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
             or len(set(explicit_tiers)) != len(explicit_tiers)
         ):
             raise ValueError(f"Invalid explicit tiers for {name}")
+        hedging = settings.get("hedging")
+        if hedging is not None:
+            hedging_threshold = (
+                hedging.get("ttftThresholdMs") if isinstance(hedging, dict) else None
+            )
+            if (
+                not isinstance(hedging, dict)
+                or set(hedging) - {"enabled", "ttftThresholdMs"}
+                or type(hedging.get("enabled")) is not bool
+                or (
+                    "ttftThresholdMs" in hedging
+                    and (type(hedging_threshold) is not int or hedging_threshold <= 0)
+                )
+            ):
+                raise ValueError(f"Invalid hedging for {name}")
         sticky_sessions = settings.get("sticky_sessions")
-        if sticky_sessions is not None and (
-            not isinstance(sticky_sessions, dict)
-            or set(sticky_sessions) - {"enabled", "ttlMs"}
-            or type(sticky_sessions.get("enabled")) is not bool
-            or type(sticky_sessions.get("ttlMs")) is not int
-            or sticky_sessions["ttlMs"] <= 0
-        ):
-            raise ValueError(f"Invalid sticky sessions for {name}")
+        if sticky_sessions is not None:
+            sticky_ttl = (
+                sticky_sessions.get("ttlMs") if isinstance(sticky_sessions, dict) else None
+            )
+            if (
+                not isinstance(sticky_sessions, dict)
+                or set(sticky_sessions) - {"enabled", "ttlMs"}
+                or type(sticky_sessions.get("enabled")) is not bool
+                or (
+                    "ttlMs" in sticky_sessions
+                    and (type(sticky_ttl) is not int or sticky_ttl <= 0)
+                )
+            ):
+                raise ValueError(f"Invalid sticky sessions for {name}")
         dynamic_order = settings.get("dynamic_order")
         if dynamic_order is not None:
+            order_enabled = (
+                dynamic_order.get("enabled")
+                if isinstance(dynamic_order, dict)
+                else None
+            )
             if (
                 not isinstance(dynamic_order, dict)
-                or dynamic_order.get("enabled") is not True
+                or type(order_enabled) is not bool
+                or (order_enabled is False and set(dynamic_order) != {"enabled"})
+                or (
+                    order_enabled is True
+                    and set(dynamic_order) - {"enabled", "tiers", "weights"}
+                )
             ):
                 raise ValueError(f"Consumer {name} dynamic_order must be enabled")
-            order_tiers = dynamic_order.get("tiers")
-            if not isinstance(order_tiers, list) or not order_tiers:
-                raise ValueError(f"Consumer {name} dynamic_order requires tiers")
-            order_routes: list[str] = []
-            for entry in order_tiers:
-                if not isinstance(entry, dict):
-                    raise TypeError(f"Consumer {name} has invalid dynamic_order tier")
-                route = entry.get("route")
-                if not isinstance(route, str) or route.count(",") != 1:
+            elif dynamic_order.get("enabled") is True:
+                order_tiers = dynamic_order.get("tiers")
+                if not isinstance(order_tiers, list) or not order_tiers:
+                    raise ValueError(f"Consumer {name} dynamic_order requires tiers")
+                order_routes: list[str] = []
+                for entry in order_tiers:
+                    if not isinstance(entry, dict):
+                        raise TypeError(
+                            f"Consumer {name} has invalid dynamic_order tier"
+                        )
+                    route = entry.get("route")
+                    if not isinstance(route, str) or route.count(",") != 1:
+                        raise ValueError(
+                            f"Consumer {name} has invalid dynamic_order route:"
+                            f" {route!r}"
+                        )
+                    order_routes.append(route)
+                    source_name = entry.get("quotaSource")
+                    if source_name is not None and (
+                        not isinstance(source_name, str)
+                        or source_name not in quota_sources
+                    ):
+                        raise ValueError(
+                            f"Consumer {name} dynamic_order tier {route} references"
+                            f" unknown quota source: {source_name}"
+                        )
+                if len(set(order_routes)) != len(order_routes):
                     raise ValueError(
-                        f"Consumer {name} has invalid dynamic_order route: {route!r}"
+                        f"Consumer {name} has duplicate dynamic_order tiers"
                     )
-                order_routes.append(route)
-                source_name = entry.get("quotaSource")
-                if source_name is not None and (
-                    not isinstance(source_name, str) or source_name not in quota_sources
-                ):
-                    raise ValueError(
-                        f"Consumer {name} dynamic_order tier {route} references"
-                        f" unknown quota source: {source_name}"
-                    )
-            if len(set(order_routes)) != len(order_routes):
-                raise ValueError(f"Consumer {name} has duplicate dynamic_order tiers")
     if root.resolve() == MACHINE_ROOT.resolve():
         if tuple(routes) != MACHINE_ROUTE_CHAIN:
             raise ValueError(
@@ -1532,6 +1618,14 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
             elif consumers[name].get("tiers") != list(expected_tiers):
                 raise ValueError(
                     f"Consumer {name} tiers must remain {list(expected_tiers)}"
+                )
+            expected_hedging = MACHINE_CONSUMER_HEDGING.get(name)
+            if expected_hedging is None:
+                if "hedging" in consumers[name]:
+                    raise ValueError(f"Consumer {name} must not configure hedging")
+            elif consumers[name].get("hedging") != expected_hedging:
+                raise ValueError(
+                    f"Consumer {name} hedging must remain {expected_hedging}"
                 )
             expected_sticky = MACHINE_CONSUMER_STICKY_SESSIONS.get(name)
             if expected_sticky is None:
@@ -1800,6 +1894,9 @@ def derive(
     sticky_sessions = settings.get("sticky_sessions")
     if sticky_sessions is not None:
         router["stickySessions"] = copy.deepcopy(sticky_sessions)
+    hedging = settings.get("hedging")
+    if hedging is not None:
+        router["hedging"] = copy.deepcopy(hedging)
     dynamic_order = settings.get("dynamic_order")
     if dynamic_order is not None:
         order = copy.deepcopy(dynamic_order)

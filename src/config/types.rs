@@ -77,15 +77,6 @@ impl<'de> Deserialize<'de> for TransformerEntry {
     }
 }
 
-/// A `use` list: an ordered sequence of transformer entries applied in order.
-///
-/// Corresponds to e.g. `"use": ["deepseek", ["maxtoken", {"max_tokens": 65536}]]`.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[allow(dead_code)]
-pub struct TransformerUseList {
-    pub use_list: Vec<TransformerEntry>,
-}
-
 /// Model-specific transformer overrides.
 ///
 /// In the Node.js config, any key in the `transformer` object that is *not*
@@ -141,15 +132,6 @@ impl ProviderTransformer {
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.use_list.is_empty() && self.model_overrides.is_empty()
-    }
-
-    /// Check whether there is exactly one provider-level transformer and it
-    /// matches `name`, with no model overrides. Used by the bypass/passthrough
-    /// logic that mirrors the Node.js `shouldBypassTransformers`.
-    pub fn is_sole_transformer(&self, name: &str) -> bool {
-        self.use_list.len() == 1
-            && self.use_list[0].name() == name
-            && self.model_overrides.is_empty()
     }
 
     /// Check bypass eligibility for a specific model, matching the Node.js

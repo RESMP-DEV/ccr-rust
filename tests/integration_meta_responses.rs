@@ -3,25 +3,12 @@
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
-use axum::routing::post;
-use axum::Router;
 use serde_json::json;
+use support::build_responses_app;
 use tower::ServiceExt;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-fn build_app(config: ccr_rust::config::Config) -> Router {
-    let state = ccr_rust::router::AppState::from_config(config).unwrap();
-
-    Router::new()
-        .route("/v1/messages", post(ccr_rust::router::handle_messages))
-        .route(
-            "/v1/chat/completions",
-            post(ccr_rust::router::handle_chat_completions),
-        )
-        .route("/v1/responses", post(ccr_rust::router::handle_responses))
-        .with_state(state)
-}
+mod support;
 
 fn localhost_bind_available() -> bool {
     std::net::TcpListener::bind("127.0.0.1:0").is_ok()
@@ -70,7 +57,7 @@ async fn native_responses_rejects_transformers_before_upstream_dispatch() {
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, serde_json::to_vec(&config_json).unwrap()).unwrap();
     let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_responses_app(config);
     let request = json!({
         "model": "auto",
         "input": [{
@@ -153,7 +140,7 @@ async fn meta_muse_uses_responses_endpoint_and_returns_anthropic_json() {
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, serde_json::to_vec(&config_json).unwrap()).unwrap();
     let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_responses_app(config);
 
     let response = app
         .oneshot(
@@ -245,7 +232,7 @@ async fn native_background_response_preserves_queued_empty_envelope() {
     std::fs::write(&config_path, serde_json::to_vec(&config_json).unwrap()).unwrap();
     let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
 
-    let app = build_app(config);
+    let app = build_responses_app(config);
     let response = app
         .clone()
         .oneshot(
@@ -349,7 +336,7 @@ async fn native_failed_response_preserves_tracking_envelope() {
     std::fs::write(&config_path, serde_json::to_vec(&config_json).unwrap()).unwrap();
     let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
 
-    let response = build_app(config)
+    let response = build_responses_app(config)
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -421,7 +408,7 @@ async fn meta_muse_wraps_completed_response_for_streaming_clients() {
     std::fs::write(&config_path, serde_json::to_vec(&config_json).unwrap()).unwrap();
     let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
 
-    let response = build_app(config)
+    let response = build_responses_app(config)
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -535,7 +522,7 @@ async fn meta_muse_preserves_streaming_for_openai_frontends() {
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, serde_json::to_vec(&config_json).unwrap()).unwrap();
     let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_responses_app(config);
 
     for (uri, payload) in [
         (
@@ -971,7 +958,7 @@ async fn meta_muse_preserves_reasoning_refusal_and_incomplete_status() {
     let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, serde_json::to_vec(&config_json).unwrap()).unwrap();
     let config = ccr_rust::config::Config::from_file(config_path.to_str().unwrap()).unwrap();
-    let app = build_app(config);
+    let app = build_responses_app(config);
 
     for stream in [false, true] {
         let response = app

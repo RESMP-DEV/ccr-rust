@@ -13,6 +13,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Behavioral oracle, boundary test suites, dead-code cleanup, and worker
+  `zai,glm-5.4` promotion:
+  - Added canonical behavioral oracle specification (`docs/behavioral-oracle.md`,
+    31 invariants across 9 domains) and executable contract suites
+    (`tests/oracle_routing_gp.rs` with 32 tests and
+    `tests/oracle_parity_and_boundaries.rs` with 16 tests), plus real in-flight
+    graceful shutdown drain tests in `tests/test_shutdown.rs`.
+  - Fixed Anthropic `tool_result` request translation in
+    `src/router/translate_request.rs` so `tool_result` blocks are stripped from
+    the trailing user turn and tool_result-only turns no longer emit a phantom
+    duplicate `user` message.
+  - Promoted `zai,glm-5.4` to `workers.json` (`:3457`) primary and top
+    `Router.dynamicOrder` weight (`baseWeight: 2.5`) in
+    `scripts/ccr_fallback_policy.py` with updated tests.
+  - Cleaned dead code and stale annotations across `src/` (reducing nonblank
+    Rust SLOC to `71,405 / 71,533`), deduplicated shared test helpers into
+    `tests/support/mod.rs`, removed uncompiled `src/mcp/catalog_test.rs` and
+    `tests/mocks/claude_code_client.rs`, moved `tests/test_mcp_daemon.rs` to
+    ephemeral ports, and added real assertions to
+    `tests/provider_validation/validate_apis.py`.
+  - Reconciled stale references across `AGENTS.md` and `docs/`.
+
 - Pass 1A dynamic routing groundwork: added the `Router.dynamicOrder` config
   schema (`src/config/dynamic_order.rs`) with camelCase serde fields and
   strict dotted-path unknown-key rejection, weekday-aware tier-gate window
