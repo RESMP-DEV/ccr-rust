@@ -15,10 +15,9 @@
 //! Every test pairs a positive assertion with a negative control that a
 //! nearby wrong implementation would fail.
 //!
-//! `docs/behavioral-oracle.md` remains stale for empty `maxtoken` options:
-//! it says they are rejected, but `src/transformer/builtin.rs` defaults to
-//! `65536` when `max_tokens` is omitted. Reconciling the canonical document
-//! is product/docs work outside this test-only change.
+//! Per `docs/behavioral-oracle.md`, omitted `maxtoken` options default to
+//! `65536`, while invalid options are rejected by
+//! `create_with_options_checked`.
 
 use std::sync::Arc;
 use std::time::Duration;

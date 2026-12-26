@@ -26,6 +26,63 @@ class ValidationError(RuntimeError):
     """Raised when a provider response violates the expected contract."""
 
 
+def _request_zai_thinking(client: Any) -> dict[str, Any]:
+    """Issue the mocked Z.AI thinking request and return its response contract."""
+    response = client.chat.completions.create(
+        model="glm-5.1",
+        messages=[{"role": "user", "content": "What is 2+2? Think step by step."}],
+        max_tokens=500,
+        extra_body={"thinking": {"type": "enabled"}},
+        stream=False,
+    )
+    choices = response.get("choices") if isinstance(response, dict) else None
+    _expect(bool(choices), "Z.AI thinking request returned no choices")
+    message = choices[0].get("message")
+    _expect(message is not None, "Z.AI thinking request returned an empty message")
+    return {"choices": choices}
+
+
+def test_zai_thinking_request_mocked() -> None:
+    """Assert the mocked request passes extra_body and surfaces request failures."""
+
+    class _MockCompletions:
+        def __init__(self, response: dict[str, Any] | None = None) -> None:
+            self.response = response
+            self.kwargs: dict[str, Any] | None = None
+
+        def create(self, **kwargs: Any) -> dict[str, Any]:
+            self.kwargs = kwargs
+            if self.response is None:
+                raise RuntimeError("upstream request failed")
+            return self.response
+
+    def _client(response: dict[str, Any] | None) -> tuple[Any, _MockCompletions]:
+        completions = _MockCompletions(response)
+        client = type("_Client", (), {"chat": None})()
+        client.chat = type("_Chat", (), {"completions": completions})()
+        return client, completions
+
+    success_client, success = _client(
+        {"choices": [{"message": {"role": "assistant", "content": "4"}}]},
+    )
+    _request_zai_thinking(success_client)
+    _expect(
+        success.kwargs is not None
+        and success.kwargs["extra_body"] == {"thinking": {"type": "enabled"}},
+        "thinking request must pass extra_body={'thinking': {'type': 'enabled'}}",
+    )
+    failure_client, _ = _client(None)
+    try:
+        _request_zai_thinking(failure_client)
+    except RuntimeError as exc:
+        _expect(
+            str(exc) == "upstream request failed",
+            f"unexpected request failure: {exc}",
+        )
+    else:
+        raise ValidationError("expected the mocked request failure to propagate")
+
+
 def _require_openai() -> None:
     if not HAS_OPENAI:
         raise ValidationError(

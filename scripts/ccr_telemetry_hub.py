@@ -19,7 +19,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -55,9 +55,9 @@ MS_PER_HOUR = 3_600_000
 
 def _utc_now(now: datetime | None) -> datetime:
     if now is None:
-        return datetime.now(tz=UTC)
+        return datetime.now(tz=timezone.utc)
     if now.tzinfo is None:
-        return now.replace(tzinfo=UTC)
+        return now.replace(tzinfo=timezone.utc)
     return now
 
 
@@ -107,7 +107,7 @@ def _parse_iso8601(value: Any) -> tuple[datetime | None, str | None]:
     except ValueError as error:
         return None, f"ValueError: {error}"
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
+        parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed, None
 
 
@@ -236,16 +236,27 @@ def _collect_listener(
     fallback_policy_exists = fallback_path.is_file()
     fallback_policy_sha256, _ = _file_sha256(fallback_path)
 
-    if live_probes and reachable and isinstance(policy_sha256, str):
+    if live_probes and reachable:
         if not consumer_policy_present:
             expected_policy_sha256 = None
+            if isinstance(policy_sha256, str):
+                findings.append(
+                    _finding(
+                        "listener_policy_sha256_mismatch",
+                        "error",
+                        "listeners",
+                        f"{lane} listener policy {policy_sha256} is present, but {config_file} "
+                        "omits Router.policySha256",
+                    )
+                )
+        elif not isinstance(policy_sha256, str):
             findings.append(
                 _finding(
                     "listener_policy_sha256_mismatch",
                     "error",
                     "listeners",
-                    f"{lane} listener policy {policy_sha256} is present, but {config_file} "
-                    "omits Router.policySha256",
+                    f"{config_file} expects policy {expected_policy_sha256}, but the {lane} "
+                    "listener does not report a policy digest",
                 )
             )
         elif expected_policy_sha256 != policy_sha256:
@@ -416,20 +427,28 @@ def _collect_zai_quota(
     fresh = None
     if isinstance(captured_at, (int, float)) and not isinstance(captured_at, bool):
         try:
-            captured_dt = datetime.fromtimestamp(captured_at / 1000, tz=UTC)
+            captured_dt = datetime.fromtimestamp(captured_at / 1000, tz=timezone.utc)
             age = (now - captured_dt).total_seconds()
             fresh = age <= max_age_seconds
-        except (OverflowError, OSError):
-            fresh = None
-        if not fresh:
+        except (OverflowError, OSError, ValueError):
             findings.append(
                 _finding(
-                    "quota_snapshot_stale",
-                    "warn",
+                    "quota_snapshot_invalid_timestamp",
+                    "error",
                     "quota_and_reset_cards",
-                    f"Z.AI quota snapshot age {age:.1f}s exceeds {max_age_seconds:.1f}s",
+                    f"Z.AI quota snapshot has invalid captured_at: {captured_at!r}",
                 )
             )
+        else:
+            if not fresh:
+                findings.append(
+                    _finding(
+                        "quota_snapshot_stale",
+                        "warn",
+                        "quota_and_reset_cards",
+                        f"Z.AI quota snapshot age {age:.1f}s exceeds {max_age_seconds:.1f}s",
+                    )
+                )
     return {
         "path": str(path),
         "exists": True,
@@ -513,6 +532,7 @@ def _collect_reset_cards(
     zai: dict[str, Any],
     minimax: dict[str, Any],
     now_ms: int,
+    findings: list[dict[str, str]],
 ) -> dict[str, Any]:
     zai_data = zai.get("data")
     zai_data = zai_data if isinstance(zai_data, dict) else {}
@@ -551,8 +571,24 @@ def _collect_reset_cards(
     t_weekly_hours = _hours_until(t_weekly, now_ms)
     t_card_hours = _hours_until(t_card, now_ms)
     margin = None
-    if t_card is not None and t_weekly is not None:
-        margin = round((float(t_card) - float(t_weekly)) / MS_PER_HOUR, 4)
+    margin_values: list[float] = []
+    for label, value in (("card expiry", t_card), ("weekly end", t_weekly)):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            findings.append(
+                _finding(
+                    "reset_card_invalid_timestamp",
+                    "error",
+                    "quota_and_reset_cards",
+                    f"MiniMax card margin unavailable: {label} is not a finite numeric timestamp: {value!r}",
+                )
+            )
+            margin_values = []
+            break
+        margin_values.append(float(value))
+    if len(margin_values) == 2:
+        margin = round((margin_values[0] - margin_values[1]) / MS_PER_HOUR, 4)
     return {
         "t_5h_hours": t_5h_hours,
         "t_weekly_hours": t_weekly_hours,
@@ -623,6 +659,14 @@ def _collect_external_telemetry(
             }
             continue
         if not isinstance(wrapper, dict):
+            findings.append(
+                _finding(
+                    "telemetry_watch_invalid",
+                    "error",
+                    "external_telemetry",
+                    f"{name} telemetry watch is not an object: {path}",
+                )
+            )
             watches[name] = {
                 "path": str(path),
                 "exists": True,
@@ -655,6 +699,15 @@ def _collect_external_telemetry(
                         f"{name} telemetry watch age {age:.1f}s exceeds {watch_max_age_seconds:.1f}s",
                     )
                 )
+        else:
+            findings.append(
+                _finding(
+                    "telemetry_watch_invalid",
+                    "error",
+                    "external_telemetry",
+                    f"{name} telemetry watch is missing a valid recorded_at timestamp: {path}",
+                )
+            )
         watches[name] = {
             "path": str(path),
             "exists": True,
@@ -688,6 +741,24 @@ def _collect_external_telemetry(
                     "warn",
                     "external_telemetry",
                     f"JSONL telemetry file is missing: {path}",
+                )
+            )
+        elif error is not None:
+            findings.append(
+                _finding(
+                    f"{prefix}_unreadable",
+                    "warn",
+                    "external_telemetry",
+                    f"JSONL telemetry file is unreadable ({error}): {path}",
+                )
+            )
+        elif records and not has_time:
+            findings.append(
+                _finding(
+                    f"{prefix}_invalid_timestamp",
+                    "warn",
+                    "external_telemetry",
+                    f"JSONL telemetry has records but no valid timestamps: {path}",
                 )
             )
         elif has_time and not fresh and age_seconds is not None:
@@ -764,7 +835,7 @@ def collect_snapshot(
         live_probes,
         listener_timeout_seconds,
     )
-    reset_cards = _collect_reset_cards(zai_quota, minimax, now_ms)
+    reset_cards = _collect_reset_cards(zai_quota, minimax, now_ms, findings)
     external_telemetry = _collect_external_telemetry(
         state,
         current_time,

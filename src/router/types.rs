@@ -304,8 +304,9 @@ pub struct OpenAIMessage {
     pub reasoning_blocks: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
-    /// Preserved Anthropic `tool_result.is_error` status for tool messages.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Router-internal preservation of Anthropic `tool_result.is_error`
+    /// for tool messages; never serialized into the upstream wire body.
+    #[serde(skip)]
     pub is_error: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<OpenAIToolCall>>,

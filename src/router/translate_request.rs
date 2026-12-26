@@ -677,6 +677,14 @@ mod tests {
             .expect("tool message emitted");
         assert_eq!(tool.tool_call_id.as_deref(), Some("c"));
         assert_eq!(tool.is_error, Some(true));
+        assert!(
+            !serde_json::to_value(&tool)
+                .expect("message should serialize")
+                .as_object()
+                .expect("message should be an object")
+                .contains_key("is_error"),
+            "router-internal is_error must not leak into the wire body"
+        );
 
         let translated = translate_request_anthropic_to_openai(&make_request(false), "claude-3");
         let tool = translated
