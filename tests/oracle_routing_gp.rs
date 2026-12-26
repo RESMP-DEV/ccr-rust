@@ -18,7 +18,10 @@ use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use ccr_rust::config::{Config, GpAcquisitionStrategy, GpRoutingRuntimeConfig};
+use ccr_rust::config::Config;
+#[cfg(feature = "gp")]
+use ccr_rust::config::{GpAcquisitionStrategy, GpRoutingRuntimeConfig};
+#[cfg(feature = "gp")]
 use ccr_rust::gp_router::{GpRequestFeaturesInput, GpRequestRouter};
 use ccr_rust::ratelimit::RateLimitTracker;
 use serde_json::{json, Value};
@@ -392,6 +395,7 @@ fn sticky_config(first_url: &str, second_url: &str, third_url: &str) -> Value {
     })
 }
 
+#[cfg(feature = "gp")]
 fn gp_config() -> Config {
     support::load_config(&json!({
         "Providers": [{
@@ -404,6 +408,7 @@ fn gp_config() -> Config {
     }))
 }
 
+#[cfg(feature = "gp")]
 fn gp_input() -> GpRequestFeaturesInput<'static> {
     GpRequestFeaturesInput {
         max_tokens: Some(64),
@@ -416,10 +421,12 @@ fn gp_input() -> GpRequestFeaturesInput<'static> {
     }
 }
 
+#[cfg(feature = "gp")]
 fn gp_tiers(count: usize) -> Vec<String> {
     (0..count).map(|idx| format!("mock,m{idx}")).collect()
 }
 
+#[cfg(feature = "gp")]
 fn gp_ordered(count: usize) -> Vec<(String, String)> {
     (0..count)
         .map(|idx| (format!("mock,m{idx}"), format!("m{idx}")))
@@ -430,6 +437,7 @@ fn gp_ordered(count: usize) -> Vec<(String, String)> {
 /// `bad_index` and eight fast observations for `good_index`. The fit happens
 /// on the final observation, so the model has seen both routes before it is
 /// asked to rank them.
+#[cfg(feature = "gp")]
 fn fitted_router(
     canonical_tiers: &[String],
     max_candidates: usize,
@@ -1395,6 +1403,7 @@ async fn oracle_order_04_router_stays_functional_with_more_than_32_tiers() {
 /// ORACLE-ORDER-03 (GP mechanism, pinned_prefix_len = 2): the fitted
 /// surrogate may reorder only positions at or after the pinned prefix; the
 /// prefix itself is clamped and never moved.
+#[cfg(feature = "gp")]
 #[test]
 fn oracle_order_03_gp_pinned_prefix_is_clamped_and_never_moved() {
     let tiers = gp_tiers(12);
@@ -1421,6 +1430,7 @@ fn oracle_order_03_gp_pinned_prefix_is_clamped_and_never_moved() {
 /// ORACLE-ORDER-04 (positive): only the first 32 configured tiers receive a
 /// GP feature index. With 40 tiers the tail beyond slot 32 is never assigned
 /// an index and stays in fallback order even when the surrogate is fitted.
+#[cfg(feature = "gp")]
 #[test]
 fn oracle_order_04_gp_never_assigns_backend_index_past_32_slots() {
     let tiers = gp_tiers(40);
@@ -1451,6 +1461,7 @@ fn oracle_order_04_gp_never_assigns_backend_index_past_32_slots() {
 /// ORACLE-ORDER-04 (positive): `maxCandidates` caps the reranked window; a
 /// window smaller than the unpinned tail leaves every position beyond the
 /// cap untouched.
+#[cfg(feature = "gp")]
 #[test]
 fn oracle_order_04_gp_max_candidates_caps_reranked_window_cleanly() {
     let tiers = gp_tiers(40);
@@ -1487,6 +1498,7 @@ fn oracle_order_04_gp_max_candidates_caps_reranked_window_cleanly() {
 
 /// ORACLE-ORDER-04 (negative control): an unfitted surrogate returns the
 /// incoming order unchanged, so a cold process does not reorder.
+#[cfg(feature = "gp")]
 #[test]
 fn oracle_order_04_negative_unfitted_surrogate_keeps_incoming_order() {
     let tiers = gp_tiers(40);
@@ -1677,7 +1689,12 @@ async fn oracle_rl_02_retry_after_header_parsing_edges() {
         let (url, hits) = spawn_status_upstream(429, Some(header_value)).await;
         let (app, state) = app_with_state(support::load_config(&single_tier_config(&url)));
 
-        let (status, headers, body) = send(&app, &anthropic_body("test-model")).await;
+        let (status, headers, body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            send(&app, &anthropic_body("test-model")),
+        )
+        .await
+        .expect("the deferred request must be rejected, not waited on");
 
         assert_eq!(
             status,

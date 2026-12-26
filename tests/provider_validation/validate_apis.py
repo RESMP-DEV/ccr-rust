@@ -90,7 +90,7 @@ def test_zai_api() -> dict[str, Any]:
             model="glm-5.1",
             messages=[{"role": "user", "content": "What is 2+2? Think step by step."}],
             max_tokens=500,
-            thinking={"type": "enabled"},
+            extra_body={"thinking": {"type": "enabled"}},
             stream=False,
         )
         _expect(bool(response.choices), "Z.AI thinking request returned no choices")
@@ -167,9 +167,8 @@ def test_minimax_api() -> dict[str, Any]:
             )
             print(f"Reasoning present: {bool(reasoning)}")
             if reasoning:
-                print(
-                    f"Reasoning preview: {reasoning[:100] if len(str(reasoning)) > 100 else reasoning}..."
-                )
+                text = str(reasoning)
+                print(f"Reasoning preview: {text[:100]}...")
     except Exception as exc:
         failures.append(f"openai endpoint: {exc}")
 

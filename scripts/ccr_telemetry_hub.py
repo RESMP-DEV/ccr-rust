@@ -195,19 +195,27 @@ def _collect_listener(
         health, health_error = _http_json(base_url, "/health?details=1", timeout)
         usage, usage_error = _http_json(base_url, "/v1/usage", timeout)
         throughput, throughput_error = _http_json(base_url, "/v1/throughput", timeout)
-        probe_errors = [
-            item for item in (health_error, usage_error, throughput_error) if item
-        ]
+        secondary_errors = [item for item in (usage_error, throughput_error) if item]
         reachable = health is not None
-        if probe_errors:
+        if health_error:
             reachable = False
-            error = "; ".join(probe_errors)
+            error = health_error
             findings.append(
                 _finding(
                     "listener_unreachable",
                     "error",
                     "listeners",
                     f"{lane} listener at {base_url} is unreachable: {error}",
+                )
+            )
+        elif secondary_errors:
+            findings.append(
+                _finding(
+                    "secondary_probe_failed",
+                    "warn",
+                    "listeners",
+                    f"{lane} listener at {base_url} is reachable, but secondary probes failed: "
+                    + "; ".join(secondary_errors),
                 )
             )
 
@@ -407,9 +415,12 @@ def _collect_zai_quota(
     captured_at = data.get("captured_at")
     fresh = None
     if isinstance(captured_at, (int, float)) and not isinstance(captured_at, bool):
-        captured_dt = datetime.fromtimestamp(captured_at / 1000, tz=UTC)
-        age = (now - captured_dt).total_seconds()
-        fresh = age <= max_age_seconds
+        try:
+            captured_dt = datetime.fromtimestamp(captured_at / 1000, tz=UTC)
+            age = (now - captured_dt).total_seconds()
+            fresh = age <= max_age_seconds
+        except (OverflowError, OSError):
+            fresh = None
         if not fresh:
             findings.append(
                 _finding(
@@ -522,8 +533,10 @@ def _collect_reset_cards(
         if weekly_end is None and "week" in entry_id:
             weekly_end = window_end if isinstance(window_end, (int, float)) else None
 
-    t_5h = zai_data.get("end_time", interval_end)
-    t_weekly = zai_data.get("weekly_end_time", weekly_end)
+    t_5h = zai_data.get("end_time")
+    t_5h = interval_end if t_5h is None else t_5h
+    t_weekly = zai_data.get("weekly_end_time")
+    t_weekly = weekly_end if t_weekly is None else t_weekly
     status = minimax.get("status")
     status = status if isinstance(status, dict) else {}
     windows: list[Any] = []

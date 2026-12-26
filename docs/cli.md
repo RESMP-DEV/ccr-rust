@@ -173,7 +173,7 @@ ccr-rust mcp [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--level` | Compression level (`none`, `low`, `medium`/`light`, `minimal`/`min`/`high`/`aggressive`; default `low`) |
+| `--level` | Compression level (`none`, `low`, `medium`/`light`, `minimal`/`min`/`high`/`aggressive`; default `low`). `none` clears each tool's description and input schema; `low` preserves both. The client receives these altered fields in `tools/list`. |
 | `--wrap <backend>` | Wrap another MCP backend (repeatable; `num_args = 1`) |
 | `--include <tools>` | Comma-separated tool allowlist |
 | `--exclude <tools>` | Comma-separated tool denylist |

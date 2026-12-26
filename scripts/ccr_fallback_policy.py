@@ -1486,7 +1486,9 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
             raise ValueError(f"Invalid explicit tiers for {name}")
         hedging = settings.get("hedging")
         if hedging is not None:
-            hedging_threshold = hedging.get("ttftThresholdMs")
+            hedging_threshold = (
+                hedging.get("ttftThresholdMs") if isinstance(hedging, dict) else None
+            )
             if (
                 not isinstance(hedging, dict)
                 or set(hedging) - {"enabled", "ttftThresholdMs"}
@@ -1499,7 +1501,9 @@ def load_policy(root: Path = ROOT) -> dict[str, Any]:
                 raise ValueError(f"Invalid hedging for {name}")
         sticky_sessions = settings.get("sticky_sessions")
         if sticky_sessions is not None:
-            sticky_ttl = sticky_sessions.get("ttlMs")
+            sticky_ttl = (
+                sticky_sessions.get("ttlMs") if isinstance(sticky_sessions, dict) else None
+            )
             if (
                 not isinstance(sticky_sessions, dict)
                 or set(sticky_sessions) - {"enabled", "ttlMs"}

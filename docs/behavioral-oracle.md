@@ -69,17 +69,17 @@ narrower behavior rather than an aspirational one.
 
 - **Mechanism:** `provider_upstream_error` maps 400/401-404/422 (except
   context-window rejections) to `TryRequestError::Rejected`
-  (`src/router/dispatch.rs:642-646`). The dispatch arm records the tier in
+  (`src/router/dispatch.rs:644-648`). The dispatch arm records the tier in
   `rejected_tiers` and breaks out of the retry loop
-  (`src/router/mod.rs:1060-1086`). Later sweeps skip memoized rejected tiers
-  (`src/router/mod.rs:696`, `src/router/mod.rs:783`).
+  (`src/router/mod.rs:1067-1081`). Later sweeps skip memoized rejected tiers
+  (`src/router/mod.rs:695-698`, `src/router/mod.rs:782`).
 - **Positive assertion:** one deterministic 401 produces one upstream attempt
   for that tier per request, then the tier is skipped for the rest of the
   cascade, and a 401/402/404 is classified as `EndpointAuthOrMissing`
   (`src/router/dispatch.rs:669-673`).
 - **Negative control:** a context-window rejection is deliberately not
   memoized as a deterministic failure, so a later larger-context tier can
-  still serve it (`src/router/dispatch.rs:642-645`).
+  still serve it (`src/router/dispatch.rs:644-648`).
 
 ### ORACLE-ROUTE-05: Exhausted non-rate-limit failures return 503
 
@@ -320,8 +320,9 @@ narrower behavior rather than an aspirational one.
   includes `OPTION_ONLY_BUILTINS` (`src/transformer/mod.rs:766-771`).
 - **Positive assertion:** `maxtoken` with valid options constructs a working
   transformer instance.
-- **Negative control:** `maxtoken` with empty or invalid options is rejected
-  by `create_with_options_checked` (`src/transformer/tests.rs:120-126`,
+- **Negative control:** `maxtoken` with omitted options defaults to `65536`
+  (`src/transformer/builtin.rs:381`), while invalid options are rejected by
+  `create_with_options_checked` (`src/transformer/tests.rs:120-126`,
   `src/transformer/tests.rs:322-345`).
 
 ---
@@ -431,10 +432,10 @@ narrower behavior rather than an aspirational one.
 
 - **Mechanism:** `ccr-rust mcp` accepts `--level` (default `"low"`),
   repeatable `--wrap <backend>`, `--include`, and `--exclude`
-  (`src/main.rs:197-205`). `ToolCatalog::supported_levels()` and
-  `CompressionLevel::parse` map aliases (`none`, `low`, `medium`/`light`,
-  `minimal`/`min`/`high`/`aggressive`) in `src/mcp/catalog.rs:31-45`
-  (tested in `src/mcp/catalog_test.rs:44-60`).
+  (`src/main.rs:197-205`). `ToolCatalog::compress` maps aliases (`none`,
+  `low`, `medium`/`light`, `minimal`/`min`/`high`/`aggressive`) in
+  `src/mcp/catalog.rs:31-56` (tested in
+  `tests/oracle_parity_and_boundaries.rs:1624-1657`).
 - **Positive assertion:** documented level aliases compress the tool catalog
   deterministically without dropping supported entries.
 - **Negative control:** `mcp-daemon` refuses unauthenticated startup when

@@ -265,6 +265,7 @@ pub(super) fn translate_request_anthropic_to_openai(
                 reasoning_content: None,
                 reasoning_blocks: None,
                 tool_call_id: None,
+                is_error: None,
                 tool_calls: None,
             });
         }
@@ -310,10 +311,16 @@ pub(super) fn translate_request_anthropic_to_openai(
                         .and_then(|id| id.as_str())
                         .map(String::from);
 
+                    let is_error = block
+                        .get("is_error")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false);
+
                     messages.push(OpenAIMessage {
                         role: "tool".to_string(),
                         content: tool_content.map(serde_json::Value::String),
                         tool_call_id,
+                        is_error: Some(is_error),
                         ..Default::default()
                     });
                 }
@@ -438,6 +445,7 @@ pub(super) fn translate_request_anthropic_to_openai(
                 reasoning_content,
                 reasoning_blocks,
                 tool_call_id: msg.tool_call_id.clone(),
+                is_error: None,
                 tool_calls,
             });
         }
@@ -636,6 +644,47 @@ mod tests {
         );
         assert_eq!(converted.messages[0].content, Some(json!("")));
         assert_eq!(converted.messages[1].content, Some(json!("Visible answer")));
+    }
+
+    #[test]
+    fn tool_result_is_error_is_preserved_in_openai_tool_message() {
+        let make_request = |is_error: bool| {
+            serde_json::from_value::<AnthropicRequest>(json!({
+                "model": "claude-3",
+                "max_tokens": 1024,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "c",
+                                "content": "same",
+                                "is_error": is_error
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .expect("request parses")
+        };
+
+        let translated = translate_request_anthropic_to_openai(&make_request(true), "claude-3");
+        let tool = translated
+            .messages
+            .iter()
+            .find(|message| message.role == "tool")
+            .expect("tool message emitted");
+        assert_eq!(tool.tool_call_id.as_deref(), Some("c"));
+        assert_eq!(tool.is_error, Some(true));
+
+        let translated = translate_request_anthropic_to_openai(&make_request(false), "claude-3");
+        let tool = translated
+            .messages
+            .iter()
+            .find(|message| message.role == "tool")
+            .expect("tool message emitted");
+        assert_eq!(tool.is_error, Some(false));
     }
 }
 

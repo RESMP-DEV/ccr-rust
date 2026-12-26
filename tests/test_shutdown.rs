@@ -173,15 +173,18 @@ async fn oracle_cli_04_graceful_shutdown_drains_in_flight_stream() {
 
     let mut stream = response.bytes_stream();
     let mut collected = Vec::new();
-    let mut saw_head = false;
-    while !saw_head {
+    loop {
         let chunk = tokio::time::timeout(Duration::from_secs(20), stream.next())
             .await
             .expect("stream produced no head chunk")
             .expect("stream errored before the head chunk")
             .unwrap();
-        saw_head = String::from_utf8_lossy(&chunk).contains("stream-head");
         collected.push(chunk);
+        let bytes = collected.concat();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("stream-head") {
+            break;
+        }
     }
 
     shutdown_tx.send(()).unwrap();

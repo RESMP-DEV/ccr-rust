@@ -15,9 +15,10 @@
 //! Every test pairs a positive assertion with a negative control that a
 //! nearby wrong implementation would fail.
 //!
-//! `docs/behavioral-oracle.md` is stale for empty `maxtoken` options: it
-//! says they are rejected, but `src/transformer/builtin.rs` defaults to
-//! `65536` when `max_tokens` is omitted.
+//! `docs/behavioral-oracle.md` remains stale for empty `maxtoken` options:
+//! it says they are rejected, but `src/transformer/builtin.rs` defaults to
+//! `65536` when `max_tokens` is omitted. Reconciling the canonical document
+//! is product/docs work outside this test-only change.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +43,8 @@ use ccr_rust::sse::{SseFrameDecoder, StreamVerifyCtx};
 use ccr_rust::transformer::{Transformer, TransformerChain, TransformerRegistry};
 use futures::StreamExt;
 use serde_json::{json, Value};
+use std::env;
+use std::process::Command;
 use tower::ServiceExt;
 
 mod support;
@@ -1292,22 +1295,44 @@ async fn oracle_metrics_01_scrape_exposes_active_request_and_stream_gauges() {
 /// an unreachable Redis target errors instead of silently no-oping.
 #[tokio::test]
 async fn oracle_metrics_02_redis_persistence_fails_loudly_when_unconfigured() {
+    const CHILD_ENV: &str = "CCR_ORACLE_REDIS_MISSING_URL_CHILD";
+    if env::var(CHILD_ENV).as_deref() == Ok("1") {
+        let ewma_tracker = EwmaTracker::new();
+        let unconfigured = PersistenceConfig {
+            mode: PersistenceMode::Redis,
+            redis_url: None,
+            ..PersistenceConfig::default()
+        };
+        let error = init_persistence(&unconfigured, &ewma_tracker)
+            .expect_err("unconfigured Redis persistence must fail loudly")
+            .to_string();
+        assert!(
+            error.contains("Persistence.mode=redis requires Persistence.redis_url"),
+            "{error}"
+        );
+        return;
+    }
+
     let ewma_tracker = EwmaTracker::new();
     let disabled = PersistenceConfig::default();
     init_persistence(&disabled, &ewma_tracker)
         .expect("Persistence.mode=none is a valid no-op target");
 
-    let unconfigured = PersistenceConfig {
-        mode: PersistenceMode::Redis,
-        redis_url: None,
-        ..PersistenceConfig::default()
-    };
-    let error = init_persistence(&unconfigured, &ewma_tracker)
-        .expect_err("unconfigured Redis persistence must fail loudly")
-        .to_string();
+    // `init_persistence` reads `CCR_REDIS_URL` when `redis_url` is `None`,
+    // so exercise the truly missing-URL case in a child test process with
+    // that inherited setting removed rather than mutating shared process state.
+    let output = Command::new(env::current_exe().expect("locate current test executable"))
+        .arg("--exact")
+        .arg("oracle_metrics_02_redis_persistence_fails_loudly_when_unconfigured")
+        .arg("--nocapture")
+        .env_remove("CCR_REDIS_URL")
+        .env(CHILD_ENV, "1")
+        .output()
+        .expect("spawn isolated Redis URL child test process");
     assert!(
-        error.contains("Persistence.mode=redis requires Persistence.redis_url"),
-        "{error}"
+        output.status.success(),
+        "isolated missing-Redis-URL child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 
     let unreachable = PersistenceConfig {
