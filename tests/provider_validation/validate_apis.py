@@ -36,7 +36,8 @@ def _request_zai_thinking(client: Any) -> dict[str, Any]:
         stream=False,
     )
     choices = response.get("choices") if isinstance(response, dict) else None
-    _expect(bool(choices), "Z.AI thinking request returned no choices")
+    if not isinstance(choices, list) or not choices:
+        raise ValidationError("Z.AI thinking request returned no choices")
     message = choices[0].get("message")
     _expect(message is not None, "Z.AI thinking request returned an empty message")
     return {"choices": choices}
@@ -58,8 +59,8 @@ def test_zai_thinking_request_mocked() -> None:
 
     def _client(response: dict[str, Any] | None) -> tuple[Any, _MockCompletions]:
         completions = _MockCompletions(response)
-        client = type("_Client", (), {"chat": None})()
-        client.chat = type("_Chat", (), {"completions": completions})()
+        chat = type("_Chat", (), {"completions": completions})()
+        client = type("_Client", (), {"chat": chat})()
         return client, completions
 
     success_client, success = _client(
