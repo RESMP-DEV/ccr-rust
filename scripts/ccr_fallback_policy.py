@@ -124,7 +124,7 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # provider stays registered; see MACHINE_REGISTERED_NOT_ROUTED.
     # 2026-12-26: restore the keyed B550 Strata lane as the shared
     # lowest-priority spillover tier. Its context gate has no quota source, so
-    # only the model's 1,044,480-token ceiling can make it ineligible.
+    # only the model's 520,192-token ceiling can make it ineligible.
     "strata-b550,qwen4-35b-a3b-strata",
 )
 
@@ -1367,7 +1367,7 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # four consumers so none silently inherits omitted settings. Recomputed
     # with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
     # 2026-12-26: restore strata-b550,qwen4-35b-a3b-strata as the shared
-    # lowest-priority tail. Add its no-quota 1,044,480-token context gate to
+    # lowest-priority tail. Add its no-quota 520,192-token context gate to
     # every consumer and its 0.15-baseWeight dynamic tier to workers.json.
     # Recomputed with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
     "7ece85f3c525945aab5ad65bec0d0ca90d5bd668a293628c924a087ceff4f0c9"
