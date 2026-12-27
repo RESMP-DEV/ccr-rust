@@ -645,11 +645,12 @@ _M4_WORKER_DIRECT_TIER_GATE: dict[str, Any] = {
 # 2026-12-26: restore the keyed B550 Strata route with its model-context
 # gate. The gate deliberately has no quotaSource: cloud-plan reserve floors
 # must never remove this local spillover tier. The 1,044,480-token ceiling
-# still protects the server from an oversized prompt, and strict requests may
-# bypass that ceiling like the other machine tier gates.
+# protects the server from oversized prompts on every path (direct and strict
+# included), matching the prior Strata context gate.
 _STRATA_B550_QWEN4_35B_TIER_GATE: dict[str, Any] = {
     "maxPromptTokens": 1_044_480,
-    "bypassOnStrict": True,
+    "bypassOnDirect": False,
+    "bypassOnStrict": False,
 }
 # 2026-12-10 live :3456 logs proved Z.AI Responses API includes reasoning.effort
 # in its KV-cache prefix key: flipping effort mid-session between "low" (tool
@@ -1368,7 +1369,7 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # lowest-priority tail. Add its no-quota 1,044,480-token context gate to
     # every consumer and its 0.15-baseWeight dynamic tier to workers.json.
     # Recomputed with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "c01c77687e2d00784b50dd8d3e8f5758acf18a1263c4f15921b3730448ea63f5"
+    "7c3f091f93fa833122f4f995022c8f8b22bb242a5b5c9acd513a67156d207c17"
 )
 
 

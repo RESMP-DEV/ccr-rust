@@ -1166,7 +1166,11 @@ class PolicyTests(unittest.TestCase):
                 self.assertIn(restored, derived["Router"]["tiers"])
                 self.assertEqual(
                     derived["Router"]["tierGates"][restored],
-                    {"maxPromptTokens": 1_044_480, "bypassOnStrict": True},
+                    {
+                        "maxPromptTokens": 1_044_480,
+                        "bypassOnDirect": False,
+                        "bypassOnStrict": False,
+                    },
                 )
                 self.assertNotIn(
                     "quotaSource", derived["Router"]["tierGates"][restored]
@@ -1295,10 +1299,11 @@ class PolicyTests(unittest.TestCase):
             policy.MACHINE_CONSUMER_TIERS["workers.json"],
         )
         # Cloud-plan quota floors cannot gate the local seat out; only the
-        # model-context ceiling applies, and strict pins may bypass it.
+        # model-context ceiling applies on every path (direct and strict included).
         expected_gate = {
             "maxPromptTokens": 1_044_480,
-            "bypassOnStrict": True,
+            "bypassOnDirect": False,
+            "bypassOnStrict": False,
         }
         for consumer, gates in policy.MACHINE_CONSUMER_TIER_GATES.items():
             with self.subTest(consumer=consumer):
