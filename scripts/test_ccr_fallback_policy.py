@@ -486,9 +486,10 @@ class PolicyTests(unittest.TestCase):
         self,
     ) -> None:
         # 2026-12-04: MiniMax M4 is a direct-only first judgment seat (never in
-        # Router.tiers). 2026-12-07: both Strata routes left the automatic
-        # chains. 2026-12-24 operator direction: GLM-5.3-Flash is the
-        # task-worker primary with an explicit four-tier order.
+        # Router.tiers). 2026-12-26: keyed B550 Strata returned as the shared
+        # tail. 2026-12-24 operator direction: GLM-5.3-Flash is the
+        # task-worker primary with an explicit five-tier order including that
+        # tail.
         self.assertEqual(
             policy.MACHINE_CONSUMERS["workers.json"],
             "zai,glm-5.3-flash",
@@ -511,11 +512,10 @@ class PolicyTests(unittest.TestCase):
         )
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN[-1],
-            "zai,glm-5.4",
+            "strata-b550,qwen4-35b-a3b-strata",
         )
         self.assertNotIn("gemini-api,gemini-4-hydrogen", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn("minimax,MiniMax-M4", policy.MACHINE_ROUTE_CHAIN)
-        self.assertNotIn("strata-b550,qwen4-35b-a3b-strata", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn(
             "strata-b550-b,qwen4-35b-a3b-strata", policy.MACHINE_ROUTE_CHAIN
         )
@@ -595,10 +595,9 @@ class PolicyTests(unittest.TestCase):
         # but stay registered so a dated re-approval restores them.
         # 2026-12-04: Strata B550 first left the chain when its single-flight
         # FIFO (16384-token context) could not hold the observed 77K-token
-        # worker shape; 2026-12-07: both Strata Qwen4-35B routes left every
-        # automatic chain while their providers stayed registered. MiniMax M4
-        # remains a direct-only first judgment seat on main, auth, and worker
-        # consumers.
+        # worker shape; 2026-12-26: keyed B550 Strata returned as the shared
+        # tail while lane B stayed unrouted. MiniMax M4 remains a direct-only
+        # first judgment seat on main, auth, and worker consumers.
         # 2026-12-09: zai-alt and local35 left the chain because they could
         # not serve a request: the Z.AI weekly window behind the second key
         # was exhausted, and the resident MLX server could not start under
@@ -609,6 +608,7 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.4",
+                "strata-b550,qwen4-35b-a3b-strata",
             ),
         )
         self.assertNotIn("zai-alt,glm-5.4", policy.MACHINE_ROUTE_CHAIN)
@@ -617,7 +617,6 @@ class PolicyTests(unittest.TestCase):
             policy.MACHINE_ROUTE_CHAIN,
         )
         self.assertNotIn("minimax,MiniMax-M4", policy.MACHINE_ROUTE_CHAIN)
-        self.assertNotIn("strata-b550,qwen4-35b-a3b-strata", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn(
             "strata-b550-b,qwen4-35b-a3b-strata", policy.MACHINE_ROUTE_CHAIN
         )
@@ -695,19 +694,18 @@ class PolicyTests(unittest.TestCase):
         self,
     ) -> None:
         # 2026-12-04: GLM-5.4 stays the main/auth primary and the fourth
-        # shared tier; GLM-5.3-Flash is a real cheap route ahead of it. The
-        # Strata routes left the chain on 2026-12-07. 2026-12-09: the dead
-        # local35 crawl-back left the chain too, so no local tier remains and
-        # the paid-per-query Gemini tier is final after the 2026-11-23 Tetra
-        # cordon.
+        # shared tier; GLM-5.3-Flash is a real cheap route ahead of it.
+        # 2026-12-26: keyed B550 Strata is the lowest-priority shared tail.
+        # 2026-12-09: the dead local35 crawl-back stays out and the
+        # unfunded Gemini tier stays out after the 2026-11-23 Tetra cordon.
         self.assertNotIn("zai,glm-5.3-flashx", policy.MACHINE_ROUTE_CHAIN)
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN[-1],
-            "zai,glm-5.4",
+            "strata-b550,qwen4-35b-a3b-strata",
         )
         self.assertNotIn("gemini-api,gemini-4-hydrogen", policy.MACHINE_ROUTE_CHAIN)
         self.assertNotIn("tetra-vllm,", str(policy.MACHINE_ROUTE_CHAIN))
-        self.assertEqual(len(policy.MACHINE_ROUTE_CHAIN), 3)
+        self.assertEqual(len(policy.MACHINE_ROUTE_CHAIN), 4)
         self.assertFalse(
             [route for route in policy.MACHINE_ROUTE_CHAIN if route.startswith("local")]
         )
@@ -722,16 +720,16 @@ class PolicyTests(unittest.TestCase):
     ) -> None:
         # 2026-12-24 operator direction: GLM-5.3-Flash leads the task-worker
         # lane with the explicit order glm-5.3-flash -> DeepSeek-Flash ->
-        # glm-5.4 -> MiniMax-M3.1-Flash. MiniMax M4 remains a direct-only
-        # judgment seat.
-        # 2026-12-07: Strata left the automatic chain. 2026-12-09: zai-alt
-        # and local35 left the automatic chain too.
+        # glm-5.4 -> MiniMax-M3.1-Flash -> B550 Strata. MiniMax M4 remains a
+        # direct-only judgment seat.
+        # 2026-12-09: zai-alt and local35 stay out of the automatic chain.
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN,
             (
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.4",
+                "strata-b550,qwen4-35b-a3b-strata",
             ),
         )
         self.assertNotIn("zai,glm-5.3", policy.MACHINE_ROUTE_CHAIN)
@@ -748,6 +746,7 @@ class PolicyTests(unittest.TestCase):
                 "minimax,DeepSeek-Flash",
                 "zai,glm-5.4",
                 "minimax,MiniMax-M3.1-Flash",
+                "strata-b550,qwen4-35b-a3b-strata",
             ),
         )
 
@@ -787,9 +786,9 @@ class PolicyTests(unittest.TestCase):
         # The private Qwen Max seat left with the rest of the lane, so main and
         # auth now run the plain shared chain behind their GLM-5.4 primary.
         # The chain's own Z.AI tier collapses the duplicate GLM-5.4 route,
-        # while GLM-5.3-Flash stays as a real cheap route. 2026-12-09: the
-        # dead zai-alt and local35 seats left the chain, so they derive no
-        # tier here.
+        # while GLM-5.3-Flash stays as a real cheap route and keyed B550
+        # Strata is the local spillover tail. 2026-12-09: the dead zai-alt
+        # and local35 seats stay out, so they derive no tier here.
         self.assertEqual(
             derived["Router"]["tiers"],
             [
@@ -798,6 +797,7 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
+                "strata-b550,qwen4-35b-a3b-strata",
             ],
         )
         self.assertEqual(
@@ -833,6 +833,7 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
+                "strata-b550,qwen4-35b-a3b-strata",
             ],
             "config-auth.json": [
                 "zai,glm-5.4",
@@ -840,17 +841,20 @@ class PolicyTests(unittest.TestCase):
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M4",
                 "minimax,MiniMax-M3.1-Flash",
+                "strata-b550,qwen4-35b-a3b-strata",
             ],
             "reviewers.json": [
                 "zai,glm-5.4",
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
+                "strata-b550,qwen4-35b-a3b-strata",
             ],
             "workers.json": [
                 "zai,glm-5.3-flash",
                 "minimax,DeepSeek-Flash",
                 "zai,glm-5.4",
                 "minimax,MiniMax-M3.1-Flash",
+                "strata-b550,qwen4-35b-a3b-strata",
             ],
         }
         for consumer, tiers in expected.items():
@@ -1128,8 +1132,11 @@ class PolicyTests(unittest.TestCase):
                         self.assertNotIn("inherit", observed)
                         self.assertNotIn(None, observed)
 
-    def test_unrouted_tiers_carry_no_dead_gates(self) -> None:
-        # Unrouted Strata and Gemini routes carry no per-consumer tierGates.
+    def test_unrouted_tiers_carry_no_dead_gates_and_restored_tail_is_gated(
+        self,
+    ) -> None:
+        # Lane B and unfunded Gemini stay unrouted and carry no gates. The
+        # keyed B550 lane is reachable and carries exactly its context gate.
         machine_policy = policy.default_policy()
         expected_pin = hashlib.sha256(
             json.dumps(machine_policy, sort_keys=True).encode()
@@ -1144,7 +1151,6 @@ class PolicyTests(unittest.TestCase):
             },
         }
         dead_routes = (
-            "strata-b550,qwen4-35b-a3b-strata",
             "strata-b550-b,qwen4-35b-a3b-strata",
             "gemini-api,gemini-4-hydrogen",
         )
@@ -1156,6 +1162,19 @@ class PolicyTests(unittest.TestCase):
                 for route in dead_routes:
                     self.assertNotIn(route, derived["Router"]["tiers"])
                     self.assertNotIn(route, derived["Router"]["tierGates"])
+                restored = "strata-b550,qwen4-35b-a3b-strata"
+                self.assertIn(restored, derived["Router"]["tiers"])
+                self.assertEqual(
+                    derived["Router"]["tierGates"][restored],
+                    {
+                        "maxPromptTokens": 520_192,
+                        "bypassOnDirect": False,
+                        "bypassOnStrict": False,
+                    },
+                )
+                self.assertNotIn(
+                    "quotaSource", derived["Router"]["tierGates"][restored]
+                )
                 # Every remaining gate keys a reachable route.
                 reachable = (
                     set(derived["Router"]["tiers"])
@@ -1250,8 +1269,8 @@ class PolicyTests(unittest.TestCase):
         )
 
     def test_strata_b550_is_keyed_single_flight_and_nonthinking(self) -> None:
-        # Registered but unrouted since 2026-12-04; an explicit pin still
-        # resolves while the automatic shared chain stays cloud-first.
+        # Registered and restored as the shared local spillover tail; lane B
+        # remains registered but unrouted.
         strata = policy.MACHINE_SHARED_PROVIDERS["strata-b550"]
         self.assertEqual(strata["api_base_url"], "http://127.0.0.1:18081/v1")
         self.assertEqual(strata["api_key"], "${CCR_STRATA_B550_API_KEY}")
@@ -1262,6 +1281,55 @@ class PolicyTests(unittest.TestCase):
             strata["transformer"],
             {"use": [["maxtoken", {"max_tokens": 4096, "only_if_missing": True}]]},
         )
+
+    def test_strata_b550_is_ungated_tail_spillover_below_cloud_tiers(self) -> None:
+        route = "strata-b550,qwen4-35b-a3b-strata"
+        # The route is the exact shared and worker-order tail.
+        self.assertEqual(policy.MACHINE_ROUTE_CHAIN[-1], route)
+        self.assertEqual(
+            policy.MACHINE_CONSUMER_TIERS["workers.json"][-1],
+            route,
+        )
+        self.assertNotIn(
+            "strata-b550-b,qwen4-35b-a3b-strata",
+            policy.MACHINE_ROUTE_CHAIN,
+        )
+        self.assertNotIn(
+            "strata-b550-b,qwen4-35b-a3b-strata",
+            policy.MACHINE_CONSUMER_TIERS["workers.json"],
+        )
+        # Cloud-plan quota floors cannot gate the local seat out; only the
+        # live-probed 524,288 - 4,096 = 520,192 context ceiling applies on
+        # every path (direct and strict included).
+        expected_gate = {
+            "maxPromptTokens": 520_192,
+            "bypassOnDirect": False,
+            "bypassOnStrict": False,
+        }
+        for consumer, gates in policy.MACHINE_CONSUMER_TIER_GATES.items():
+            with self.subTest(consumer=consumer):
+                self.assertEqual(gates[route], expected_gate)
+                self.assertNotIn("quotaSource", gates[route])
+        # The scorer has no quotaSource or cost windows. Its base score is
+        # below every cloud coding-plan reserve, so healthy cloud tiers lead
+        # and Strata is only selected as spillover.
+        dynamic = policy.MACHINE_CONSUMER_DYNAMIC_ORDER["workers.json"]["tiers"]
+        self.assertEqual(
+            dynamic[-1],
+            {
+                "route": route,
+                "baseWeight": 0.15,
+                "baseCost": 1.0,
+            },
+        )
+        scores = {
+            tier["route"]: tier["baseWeight"] / tier["baseCost"] for tier in dynamic
+        }
+        strata_score = scores.pop(route)
+        self.assertLess(strata_score, 0.6)
+        for other_route, score in scores.items():
+            with self.subTest(cloud_tier=other_route):
+                self.assertGreater(score, strata_score)
 
     def test_tetra_vllm_is_registered_but_unrouted(self) -> None:
         provider = policy.MACHINE_SHARED_PROVIDERS["tetra-vllm"]
@@ -1463,13 +1531,14 @@ class PolicyTests(unittest.TestCase):
         # zai-alt is removed from every surface, registered or derived.
         self.assertNotIn("zai-alt", policy.MACHINE_SHARED_PROVIDERS)
         self.assertNotIn("zai-alt", policy.MACHINE_REGISTERED_NOT_ROUTED)
-        # The shared route order of the remaining tiers is unchanged.
+        # The shared route order retains B550 Strata as the local tail.
         self.assertEqual(
             policy.MACHINE_ROUTE_CHAIN,
             (
                 "zai,glm-5.3-flash",
                 "minimax,MiniMax-M3.1-Flash",
                 "zai,glm-5.4",
+                "strata-b550,qwen4-35b-a3b-strata",
             ),
         )
 
@@ -1840,6 +1909,7 @@ class PolicyTests(unittest.TestCase):
                 "minimax,DeepSeek-Flash",
                 "zai,glm-5.4",
                 "minimax,MiniMax-M3.1-Flash",
+                "strata-b550,qwen4-35b-a3b-strata",
             ],
         )
         self.assertEqual(
@@ -1868,6 +1938,7 @@ class PolicyTests(unittest.TestCase):
             "minimax,DeepSeek-Flash",
             "zai,glm-5.4",
             "minimax,MiniMax-M3.1-Flash",
+            "strata-b550,qwen4-35b-a3b-strata",
         ]
         self.assertEqual([tier["route"] for tier in order["tiers"]], routes)
         by_route = {tier["route"]: tier for tier in order["tiers"]}
@@ -1883,6 +1954,15 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(by_route["minimax,DeepSeek-Flash"]["baseCost"], 1.0)
         self.assertEqual(by_route["minimax,MiniMax-M3.1-Flash"]["baseWeight"], 0.6)
         self.assertNotIn("costWindows", by_route["minimax,MiniMax-M3.1-Flash"])
+        self.assertEqual(
+            by_route["strata-b550,qwen4-35b-a3b-strata"],
+            {
+                "route": "strata-b550,qwen4-35b-a3b-strata",
+                "baseWeight": 0.15,
+                "baseCost": 1.0,
+            },
+        )
+        self.assertNotIn("quotaSource", by_route["strata-b550,qwen4-35b-a3b-strata"])
         self.assertEqual(router["policySha256"], expected_sha)
 
         for consumer in machine_policy["consumers"]:
@@ -1995,10 +2075,10 @@ class PolicyTests(unittest.TestCase):
         # 2026-12-24 operator direction: with healthy Z.AI headroom and no
         # sticky bonus, base score is baseWeight / effective cost. After the
         # published cutover, GLM-5.3-Flash scores 2.8 and leads DeepSeek-Flash
-        # at 1.2, GLM-5.4 at 1.0, and M3.1-Flash at 0.6.
+        # at 1.2, GLM-5.4 at 1.0, M3.1-Flash at 0.6, and Strata at 0.15.
         # Scarcity failover remains structural: every eligible non-primary
-        # seat keeps its reserve-floor gate, and the M3.1-Flash reserve stays
-        # last in the explicit tier order.
+        # seat keeps its reserve-floor gate, and B550 Strata stays last in the
+        # explicit tier order as spillover.
         order = policy.MACHINE_CONSUMER_DYNAMIC_ORDER["workers.json"]
         tiers = order["tiers"]
         by_route = {tier["route"]: tier for tier in tiers}
@@ -2013,6 +2093,11 @@ class PolicyTests(unittest.TestCase):
                     by_route["minimax,MiniMax-M3.1-Flash"],
                     1.0,
                 ),
+                (
+                    "strata-b550,qwen4-35b-a3b-strata",
+                    by_route["strata-b550,qwen4-35b-a3b-strata"],
+                    1.0,
+                ),
             )
         }
         self.assertEqual(
@@ -2022,12 +2107,13 @@ class PolicyTests(unittest.TestCase):
                 "minimax,DeepSeek-Flash": 1.2,
                 "zai,glm-5.4": 1.0,
                 "minimax,MiniMax-M3.1-Flash": 0.6,
+                "strata-b550,qwen4-35b-a3b-strata": 0.15,
             },
         )
         top_route, top_score = max(scores.items(), key=lambda item: item[1])
         self.assertEqual((top_route, top_score), ("zai,glm-5.3-flash", 2.8))
         self.assertEqual(tiers[0]["route"], "zai,glm-5.3-flash")
-        self.assertEqual(tiers[-1]["route"], "minimax,MiniMax-M3.1-Flash")
+        self.assertEqual(tiers[-1]["route"], "strata-b550,qwen4-35b-a3b-strata")
         gates = policy.MACHINE_CONSUMER_TIER_GATES["workers.json"]
         self.assertEqual(
             gates["minimax,DeepSeek-Flash"]["minIntervalRemainingPct"], 20.0
