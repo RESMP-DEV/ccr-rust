@@ -1167,7 +1167,7 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(
                     derived["Router"]["tierGates"][restored],
                     {
-                        "maxPromptTokens": 1_044_480,
+                        "maxPromptTokens": 520_192,
                         "bypassOnDirect": False,
                         "bypassOnStrict": False,
                     },
@@ -1299,9 +1299,10 @@ class PolicyTests(unittest.TestCase):
             policy.MACHINE_CONSUMER_TIERS["workers.json"],
         )
         # Cloud-plan quota floors cannot gate the local seat out; only the
-        # model-context ceiling applies on every path (direct and strict included).
+        # live-probed 524,288 - 4,096 = 520,192 context ceiling applies on
+        # every path (direct and strict included).
         expected_gate = {
-            "maxPromptTokens": 1_044_480,
+            "maxPromptTokens": 520_192,
             "bypassOnDirect": False,
             "bypassOnStrict": False,
         }

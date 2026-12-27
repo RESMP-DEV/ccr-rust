@@ -169,9 +169,9 @@ MACHINE_CONSUMERS: dict[str, str] = {
     # 2026-12-24 operator direction: the task-worker lane is
     # GLM-5.3-Flash-first with an exact five-tier order
     # (zai,glm-5.3-flash -> minimax,DeepSeek-Flash -> zai,glm-5.4 ->
-    # minimax,MiniMax-M3.1-Flash), dynamic tier ordering, and sticky
-    # sessions. The keyed B550 Strata lane is the shared chain's
-    # lowest-priority spillover tier.
+    # minimax,MiniMax-M3.1-Flash -> strata-b550,qwen4-35b-a3b-strata),
+    # dynamic tier ordering, and sticky sessions. The keyed B550 Strata lane
+    # is the shared chain's lowest-priority spillover tier.
     "workers.json": "zai,glm-5.3-flash",
     # The reviewers lane keeps its distinct code-review route, but that route
     # is no longer the default: the lane now defaults to GLM-5.4 and the
@@ -200,9 +200,9 @@ MACHINE_CONSUMER_ADDITIONAL_ROUTES: dict[str, tuple[str, ...]] = {
 # 2026-12-24 operator direction: workers.json uses an explicit tier order
 # instead of the derive() candidate order. The route set is identical to the
 # configured primary + additional + shared-chain set, with GLM-5.3-Flash
-# first, MiniMax-M3.1-Flash next, and B550 Strata spillover last. derive() rejects an
-# explicit list that adds or drops a route, so this cannot silently widen or
-# narrow the chain.
+# first, MiniMax-M3.1-Flash fourth as the cloud reserve, and B550 Strata
+# spillover last. derive() rejects an explicit list that adds or drops a route,
+# so this cannot silently widen or narrow the chain.
 MACHINE_CONSUMER_TIERS: dict[str, tuple[str, ...]] = {
     "workers.json": (
         "zai,glm-5.3-flash",
@@ -642,13 +642,14 @@ _M4_WORKER_DIRECT_TIER_GATE: dict[str, Any] = {
         "bypassOnStrict": True,
     },
 }
-# 2026-12-26: restore the keyed B550 Strata route with its model-context
-# gate. The gate deliberately has no quotaSource: cloud-plan reserve floors
-# must never remove this local spillover tier. The 1,044,480-token ceiling
-# protects the server from oversized prompts on every path (direct and strict
-# included), matching the prior Strata context gate.
+# 2026-12-26: restore the keyed B550 Strata route with its live-probed
+# model-context gate (live /v1/models on 127.0.0.1:18081 advertises
+# max_model_len/n_ctx = 524,288 on the consolidated GPU-1 lane, minus 4,096
+# completion reserve = 520,192). The gate deliberately has no quotaSource:
+# cloud-plan reserve floors must never remove this local spillover tier, and
+# the context ceiling stays enforced on direct and strict paths alike.
 _STRATA_B550_QWEN4_35B_TIER_GATE: dict[str, Any] = {
-    "maxPromptTokens": 1_044_480,
+    "maxPromptTokens": 520_192,
     "bypassOnDirect": False,
     "bypassOnStrict": False,
 }
@@ -1369,7 +1370,7 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # lowest-priority tail. Add its no-quota 1,044,480-token context gate to
     # every consumer and its 0.15-baseWeight dynamic tier to workers.json.
     # Recomputed with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "7c3f091f93fa833122f4f995022c8f8b22bb242a5b5c9acd513a67156d207c17"
+    "7ece85f3c525945aab5ad65bec0d0ca90d5bd668a293628c924a087ceff4f0c9"
 )
 
 
