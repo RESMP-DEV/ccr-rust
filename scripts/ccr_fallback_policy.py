@@ -122,6 +122,10 @@ MACHINE_ROUTE_CHAIN: tuple[str, ...] = (
     # prepayment is unfunded, so every attempt answered 402 and was counted
     # as a tracked failure that pushed each 429 cascade on to a 503. The
     # provider stays registered; see MACHINE_REGISTERED_NOT_ROUTED.
+    # 2026-12-26: restore the keyed B550 Strata lane as the shared
+    # lowest-priority spillover tier. Its context gate has no quota source, so
+    # only the model's 1,044,480-token ceiling can make it ineligible.
+    "strata-b550,qwen4-35b-a3b-strata",
 )
 
 # Providers that stay registered in MACHINE_SHARED_PROVIDERS but are not
@@ -163,11 +167,11 @@ MACHINE_CONSUMERS: dict[str, str] = {
     "config.json": "zai,glm-5.4",
     "config-auth.json": "zai,glm-5.4",
     # 2026-12-24 operator direction: the task-worker lane is
-    # GLM-5.3-Flash-first with an exact four-tier order
+    # GLM-5.3-Flash-first with an exact five-tier order
     # (zai,glm-5.3-flash -> minimax,DeepSeek-Flash -> zai,glm-5.4 ->
     # minimax,MiniMax-M3.1-Flash), dynamic tier ordering, and sticky
-    # sessions. The B550 Strata lanes (local-first on 2026-12-06) are
-    # registered-not-routed and are not in the automatic chain.
+    # sessions. The keyed B550 Strata lane is the shared chain's
+    # lowest-priority spillover tier.
     "workers.json": "zai,glm-5.3-flash",
     # The reviewers lane keeps its distinct code-review route, but that route
     # is no longer the default: the lane now defaults to GLM-5.4 and the
@@ -196,7 +200,7 @@ MACHINE_CONSUMER_ADDITIONAL_ROUTES: dict[str, tuple[str, ...]] = {
 # 2026-12-24 operator direction: workers.json uses an explicit tier order
 # instead of the derive() candidate order. The route set is identical to the
 # configured primary + additional + shared-chain set, with GLM-5.3-Flash
-# first and the M3.1-Flash reserve fallback last. derive() rejects an
+# first, MiniMax-M3.1-Flash next, and B550 Strata spillover last. derive() rejects an
 # explicit list that adds or drops a route, so this cannot silently widen or
 # narrow the chain.
 MACHINE_CONSUMER_TIERS: dict[str, tuple[str, ...]] = {
@@ -205,6 +209,7 @@ MACHINE_CONSUMER_TIERS: dict[str, tuple[str, ...]] = {
         "minimax,DeepSeek-Flash",
         "zai,glm-5.4",
         "minimax,MiniMax-M3.1-Flash",
+        "strata-b550,qwen4-35b-a3b-strata",
     ),
 }
 # 2026-12-24 operator direction: hedging is explicitly gated off everywhere
@@ -231,8 +236,9 @@ MACHINE_CONSUMER_STICKY_SESSIONS: dict[str, dict[str, Any]] = {
 # 2026-12-24 operator direction: dynamic tier ordering for the worker lane.
 # Healthy Z.AI headroom makes GLM-5.3-Flash the scorer favorite (1.4 / 0.5 =
 # 2.8 post-cutover, ahead of DeepSeek-Flash at 1.2 / 1.0 = 1.2, GLM-5.4 at
-# 1.0 / 1.0 = 1.0, and M3.1-Flash at 0.6); quota-source scarcity and the
-# existing tier gates still fail over to the other seats. The scorer
+# 1.0 / 1.0 = 1.0, M3.1-Flash at 0.6, and Strata spillover at 0.15); quota
+# source scarcity and the existing tier gates still fail over to the other
+# seats. The scorer
 # multiplies the multiplier of every matching cost window and applies the last
 # matching baseCostOverride, so the schedule below is partitioned into
 # non-overlapping windows. In particular, the Friday 10:00Z off-peak window
@@ -401,6 +407,11 @@ MACHINE_CONSUMER_DYNAMIC_ORDER: dict[str, dict[str, Any]] = {
                 "baseWeight": 0.6,
                 "baseCost": 1.0,
                 "cacheReadDiscount": 0.80,
+            },
+            {
+                "route": "strata-b550,qwen4-35b-a3b-strata",
+                "baseWeight": 0.15,
+                "baseCost": 1.0,
             },
         ],
     },
@@ -631,12 +642,15 @@ _M4_WORKER_DIRECT_TIER_GATE: dict[str, Any] = {
         "bypassOnStrict": True,
     },
 }
-# 2026-12-14: the Strata Qwen4-35B context gates (1,044,480-token ceiling
-# on strata-b550 and strata-b550-b) left every consumer's tierGates. Both
-# routes left the automatic chains on 2026-12-07 and no consumer names
-# them in direct_routes, so the gate keyed a tier the router could never
-# dispatch. The providers stay registered; restoring a Strata route must
-# reintroduce its gate in the same source change.
+# 2026-12-26: restore the keyed B550 Strata route with its model-context
+# gate. The gate deliberately has no quotaSource: cloud-plan reserve floors
+# must never remove this local spillover tier. The 1,044,480-token ceiling
+# still protects the server from an oversized prompt, and strict requests may
+# bypass that ceiling like the other machine tier gates.
+_STRATA_B550_QWEN4_35B_TIER_GATE: dict[str, Any] = {
+    "maxPromptTokens": 1_044_480,
+    "bypassOnStrict": True,
+}
 # 2026-12-10 live :3456 logs proved Z.AI Responses API includes reasoning.effort
 # in its KV-cache prefix key: flipping effort mid-session between "low" (tool
 # continuation) and "medium" (user turn) caused full 349K-621K cache misses
@@ -880,19 +894,23 @@ MACHINE_CONSUMER_TIER_GATES: dict[str, dict[str, dict[str, Any]]] = {
         "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_MAIN_TIER_GATE),
         "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_MAIN_TIER_GATE),
         "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_MAIN_TIER_GATE),
+        "strata-b550,qwen4-35b-a3b-strata": copy.deepcopy(
+            _STRATA_B550_QWEN4_35B_TIER_GATE
+        ),
     }
     for name in ("config.json", "config-auth.json")
 }
 # Every gate here keys a route the consumer actually reaches through its
-# primary, additional, or direct routes; gates for unrouted tiers (the two
-# Strata routes and gemini-api,gemini-4-hydrogen) were removed 2026-12-14.
+# primary, additional, direct, or shared-chain routes. The restored keyed
+# B550 Strata route is the shared-chain tail, so every consumer carries its
+# context gate; lane B and gemini-api,gemini-4-hydrogen remain unrouted.
 # Main/auth carry the full M4 + M3.1-Flash gates, workers.json carries
 # its priority-stratified M3.1-Flash gate, the dynamic DeepSeek-Flash gate
 # (reserve floors without static promoteToFront), and
 # _M4_WORKER_DIRECT_TIER_GATE (bypassOnDirect=False) for its direct-only M4
 # seat, and reviewers.json carries M3.1-Flash only (no M4 gate). All four
 # consumers carry reasoningPolicy-only gates for Z.AI glm-5.4 and
-# glm-5.3-flash.
+# glm-5.3-flash, plus the Strata context gate.
 MACHINE_CONSUMER_TIER_GATES.update(
     {
         "workers.json": {
@@ -903,11 +921,17 @@ MACHINE_CONSUMER_TIER_GATES.update(
             "minimax,MiniMax-M4": copy.deepcopy(_M4_WORKER_DIRECT_TIER_GATE),
             "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_WORKER_TIER_GATE),
             "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_WORKER_TIER_GATE),
+            "strata-b550,qwen4-35b-a3b-strata": copy.deepcopy(
+                _STRATA_B550_QWEN4_35B_TIER_GATE
+            ),
         },
         "reviewers.json": {
             "minimax,MiniMax-M3.1-Flash": copy.deepcopy(_M31_OCR_TIER_GATE),
             "zai,glm-5.4": copy.deepcopy(_ZAI_GLM54_REVIEWER_TIER_GATE),
             "zai,glm-5.3-flash": copy.deepcopy(_ZAI_GLM53_FLASH_WORKER_TIER_GATE),
+            "strata-b550,qwen4-35b-a3b-strata": copy.deepcopy(
+                _STRATA_B550_QWEN4_35B_TIER_GATE
+            ),
         },
     }
 )
@@ -1340,7 +1364,11 @@ MACHINE_POLICY_INTEGRITY_SHA256 = (
     # (disabled, 10s TTFT threshold), stickySessions, and dynamicOrder for all
     # four consumers so none silently inherits omitted settings. Recomputed
     # with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
-    "5bfb67baf617a6968ffb4fd1d5034366ace0c5be05d78d1fc970e4d6fd114dcf"
+    # 2026-12-26: restore strata-b550,qwen4-35b-a3b-strata as the shared
+    # lowest-priority tail. Add its no-quota 1,044,480-token context gate to
+    # every consumer and its 0.15-baseWeight dynamic tier to workers.json.
+    # Recomputed with sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest().
+    "c01c77687e2d00784b50dd8d3e8f5758acf18a1263c4f15921b3730448ea63f5"
 )
 
 
@@ -1680,12 +1708,11 @@ def derive(
     chain = policy["routes"]
     primary = settings["primary"]
     direct_routes = settings.get("direct_routes", [])
-    # 2026-12-14: gemini-api,gemini-4-hydrogen left the shared chain, so the
-    # final fallback is now zai,glm-5.4, which is also the main, auth, and
-    # OCR primary. A consumer whose primary is the final fallback is allowed:
-    # deduplication keeps that tier first and the remaining chain follows it.
-    # What stays forbidden is an additional route pushing a different tier
-    # behind the final fallback.
+    # B550 Strata is the shared final fallback. Main, auth, and OCR use
+    # zai,glm-5.4 as their primary. A consumer whose primary is the final
+    # fallback is allowed: deduplication keeps that tier first and the
+    # remaining chain follows it. What stays forbidden is an additional route
+    # pushing a different tier behind the final fallback.
     candidates = [
         primary,
         *settings.get("additional_routes", []),
